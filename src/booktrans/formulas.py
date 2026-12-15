@@ -50,6 +50,7 @@ class Printed:
     formulas: tuple[str, ...] = ()  # each formula as printed, e.g. p(A|B)
     strokes: tuple[Stroke, ...] = ()  # the strokes that went into `text`
     standalone: str | None = None  # "formula" when only formulas are printed, "code" for a block of code
+    inexact: bool = False  # a stroke had to move past a placeholder, so a formula may not read as printed
 
 
 def classify(drawing: dict) -> str | None:
@@ -132,12 +133,15 @@ def _paragraph_chars(raw: str) -> tuple[str, list[int]]:
     return "".join(raw[i] for i in idx), idx
 
 
-def _put_back(raw: str, chars: list[str], marks: list[tuple[int, Stroke, bool]], start: int) -> tuple[str, list[Stroke]] | None:
+def _put_back(raw: str, chars: list[str], marks: list[tuple[int, Stroke, bool]],
+              start: int) -> tuple[str, list[Stroke], bool] | None:
     """Insert into `raw` the strokes that fall inside the paragraph that starts at `chars[start]`.
 
     `chars` are the block's printed characters without blanks; each mark is a stroke with the number of
     those characters before it and whether it stood on a printed space. The paragraph's own characters
     are aligned with the stream because a placeholder stands for printed characters its text lacks.
+    The last item is True when a stroke had to go after a placeholder: BabelDOC hides a subscript or an
+    equals sign inside one, and no place for the bracket prints the formula as it was.
     """
     pchars, pidx = _paragraph_chars(raw)
     wtext = "".join(chars[start:start + len(pchars) * 2 + 50])
@@ -151,6 +155,7 @@ def _put_back(raw: str, chars: list[str], marks: list[tuple[int, Stroke, bool]],
     if len(matched) < max(1, len(pchars) // 2):
         return None
     edits: list[tuple[int, str, bool, Stroke]] = []
+    moved = False
     for pos, stroke, on_space in marks:
         rel = pos - start
         if not 0 <= rel <= matched[-1] + 1:
@@ -169,11 +174,12 @@ def _put_back(raw: str, chars: list[str], marks: list[tuple[int, Stroke, bool]],
             # Beside or inside the printed characters of a placeholder, whose text cannot be cut: the stroke
             # goes after them, near its place; left on the page it would be drawn over the translation.
             j, after_placeholders = a_next, True
+            moved = True
         g_start = pidx[j - 1] + 1 if j > 0 else 0
         g_end = pidx[j] if j < len(pidx) else len(raw)
         edits.append((g_end if after_placeholders else g_start, stroke.char, on_space, stroke))
     if not edits:
-        return raw, []
+        return raw, [], False
     text = raw
     # Right to left, so earlier positions stay valid; strokes at one position keep their printed order.
     by_pos: dict[int, list[tuple[str, bool]]] = {}
@@ -191,7 +197,7 @@ def _put_back(raw: str, chars: list[str], marks: list[tuple[int, Stroke, bool]],
             elif left > 0 and text[left - 1].isspace():
                 left -= 1
         text = text[:left] + "".join(_MARK[ch] for ch, _ in group) + text[right:]
-    return text, [e[3] for e in edits]
+    return text, [e[3] for e in edits], moved
 
 
 _WORD = re.compile(r"[^\W_]|['’]")
@@ -234,8 +240,7 @@ def _only_formulas(marked: str) -> bool:
 def read(pdf: Path, paragraphs: list[str], locations: list) -> list[Printed | None]:
     """What each paragraph looks like on the page; None for a paragraph the page could not place.
 
-    `locations` is the engine's answer for each paragraph: an object with page (1-based), box, offset
-    and length, or None.
+    `locations` is the engine's answer for each paragraph: an object with page (1-based), box and offset, or None.
     """
     result: list[Printed | None] = [None] * len(paragraphs)
     by_page: dict[int, list[int]] = {}
@@ -292,11 +297,11 @@ def _read_one(page: pymupdf.Page, blocks, strokes: list[Stroke], raw: str, loc) 
     placed = _put_back(raw, chars, marks, _start_in_stream(block, loc.offset))
     if placed is None or not placed[1]:
         return Printed()
-    marked, used = placed
+    marked, used, moved = placed
     formulas = _formulas(marked)
     text = "".join(_UNMARK.get(c, c) for c in marked)
     kind = "formula" if formulas and _only_formulas(marked) else None
-    return Printed(text, tuple(formulas), tuple(used), kind)
+    return Printed(text, tuple(formulas), tuple(used), kind, moved and bool(formulas))
 
 
 def _start_in_stream(block: list[_Char], offset: int) -> int:
@@ -322,7 +327,8 @@ def erase(pdf: Path, out: Path, strokes: dict[int, Iterable[tuple[float, float, 
         for pno, rects in strokes.items():
             page = doc[pno]
             for r in rects:
-                page.add_redact_annot(pymupdf.Rect(r) + (-ERASE_GROW, -ERASE_GROW, ERASE_GROW, ERASE_GROW))
+                # fill=False: the default redaction fill is a white box drawn over the page.
+                page.add_redact_annot(pymupdf.Rect(r) + (-ERASE_GROW, -ERASE_GROW, ERASE_GROW, ERASE_GROW), fill=False)
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
                                   graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                                   text=pymupdf.PDF_REDACT_TEXT_NONE)

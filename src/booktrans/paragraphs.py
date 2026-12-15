@@ -26,6 +26,7 @@ class Piece:
     formulas: tuple[str, ...] = ()  # each formula as printed, which the translation must repeat exactly
     standalone: str | None = None  # "formula" for a formula on a line of its own, "code" for a block of code
     strokes: tuple[tuple[int, float, float, float, float], ...] = ()  # (page from 0, box) of the strokes in `shown`
+    inexact: bool = False  # a drawn bracket had to go after a placeholder: a formula may not print as it was
     interrupted: bool = False  # something printed that no paragraph holds lies between it and the next paragraph
 
 
@@ -134,7 +135,7 @@ def group(paragraphs: list[str], pieces: list[Piece | None] | None = None) -> li
         pc = pieces[i]
         located = pc is None or pc.located
         if pc is not None and pc.standalone and located:
-            units.append({"idx": [i], "seams": [], "dropcap": False, "verbatim": True})
+            units.append({"idx": [i], "seams": [], "dropcap": False, "verbatim": pc.standalone == "formula"})
             between = open_unit is not None
             continue
         last = units[-1] if units else None

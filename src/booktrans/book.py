@@ -64,6 +64,7 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[
     paragraphs = engine.extract(book.pdf, book.work, pages)
     pieces = engine.read_pieces(book.pdf, paragraphs)
     book.work.mkdir(parents=True, exist_ok=True)
+    (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
     book.paragraphs_file.write_text(json.dumps(
         {"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs, "pieces": [asdict(p) for p in pieces]},
         ensure_ascii=False))
@@ -73,6 +74,12 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[
 def fingerprint(pdf: Path) -> str:
     """Identifies the PDF's content, so a corrected file or another book with the same name is re-read."""
     return hashlib.sha256(pdf.read_bytes()).hexdigest()
+
+
+def is_prepared(book: Book) -> bool:
+    """True when the book was read with what the page says about each paragraph; a file written before
+    that was read has no pieces and counts as not read, so it is read again."""
+    return book.paragraphs_file.exists() and "pieces" in json.loads(book.paragraphs_file.read_text())
 
 
 def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None) -> list[str]:
@@ -95,7 +102,7 @@ def load_pieces(book: Book) -> list[Piece] | None:
     if stored is None:
         return None
     return [Piece(p["located"], p["shown"], tuple(p["formulas"]), p["standalone"],
-                  tuple(tuple(s) for s in p["strokes"]), p["interrupted"]) for p in stored]
+                  tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"]) for p in stored]
 
 
 def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list[tuple[float, float, float, float]]]:

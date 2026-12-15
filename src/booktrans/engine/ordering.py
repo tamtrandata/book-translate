@@ -76,7 +76,6 @@ def _place(pdf: Path, paragraphs: list[str]):
         return None
 
     placed: dict[int, float] = {}  # paragraph index -> offset in the stream
-    lengths: dict[int, int] = {}  # paragraph index -> characters of the stream it covers
     for i, p in enumerate(paragraphs):
         norm = _norm(p)
         if len(norm) < 6:
@@ -92,7 +91,6 @@ def _place(pdf: Path, paragraphs: list[str]):
         if at is not None:
             placed[i] = at
             claim(at, len(norm))
-            lengths[i] = len(norm)
 
     # A short piece (BabelDOC cuts blocks anywhere, e.g. '"Ta' | 'ke some more tea') belongs directly
     # before the located paragraph whose text it runs into.
@@ -104,7 +102,6 @@ def _place(pdf: Path, paragraphs: list[str]):
         if at is not None:
             placed[i] = at
             claim(at, len(norm))
-            lengths[i] = len(norm)
 
     # A drop cap is a one-letter block beside the first lines of the paragraph that starts mid-word.
     # The paragraph's left edge sits anywhere from the letter's left edge to just past its right edge
@@ -139,11 +136,11 @@ def _place(pdf: Path, paragraphs: list[str]):
         if i not in placed and p.strip() in OPENING_QUOTES and openers:
             placed[i] = openers.pop(0) - 0.5
 
-    return blocks, placed, block_at, lengths, taken
+    return blocks, placed, block_at, taken
 
 
 def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
-    _, placed, _, _, _ = _place(pdf, paragraphs)
+    _, placed, _, _ = _place(pdf, paragraphs)
     # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-offset key)
     # never serves as the anchor, so stray fragments cannot land between a big letter and its paragraph.
     keyed: list[tuple[float, int]] = []
@@ -165,14 +162,13 @@ class Location:
     page: int  # 1-based
     box: tuple[float, float, float, float]  # the PDF text block the paragraph sits in, in points
     offset: int = 0  # where the paragraph starts in the block's text, counted in letters and digits
-    length: int = 0  # letters and digits of the block's text the paragraph covers
     interrupted: bool = False  # a text block no paragraph holds (a displayed formula, code) lies between this
     # paragraph and the next one on the same page: a sentence that goes on after it was cut there
 
 
 def locate(pdf: Path, paragraphs: list[str]) -> list[Location | None]:
     """Page and block of each paragraph, in the order given (None where the text cannot be found)."""
-    blocks, placed, block_at, lengths, taken = _place(pdf, paragraphs)
+    blocks, placed, block_at, taken = _place(pdf, paragraphs)
     out: list[Location | None] = []
     where: list[int | None] = []  # index of each paragraph's block
     for i in range(len(paragraphs)):
@@ -181,7 +177,7 @@ def locate(pdf: Path, paragraphs: list[str]) -> list[Location | None]:
             where.append(None)
             continue
         b = block_at(math.ceil(placed[i]))  # a drop cap or opening quote sorts half a character early
-        out.append(Location(b.page + 1, b.box, max(0, math.ceil(placed[i]) - b.start), lengths.get(i, 0)))
+        out.append(Location(b.page + 1, b.box, max(0, math.ceil(placed[i]) - b.start)))
         where.append(blocks.index(b))
 
     def unheld(k: int) -> bool:

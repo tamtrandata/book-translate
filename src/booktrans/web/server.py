@@ -97,7 +97,7 @@ class App:
         report = work / "layout-report.json"
         return {
             "id": entry.id, "name": entry.meta["name"], "pair": entry.meta["pair"], "pages": entry.meta["pages"],
-            "settings": entry.meta["settings"], "prepared": book.paragraphs_file.exists(),
+            "settings": entry.meta["settings"], "prepared": bk.is_prepared(book),
             "translated": (work / "translations.json").exists() and mono.exists(), "spent_usd": spent,
             "glossary": glossary, "job": job.to_json() if job else None,
             "files": sorted(p.name for p in entry.out.glob("*.pdf")) if entry.out.exists() else [],
@@ -135,7 +135,7 @@ class App:
 
     def quote(self, entry) -> dict:
         book = entry.book
-        if not book.paragraphs_file.exists():
+        if not bk.is_prepared(book):
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
         s = entry.meta["settings"]
         provider = self.provider(s["model"])
@@ -170,7 +170,7 @@ class App:
         provider = self.provider(s["model"])
         formats = ["print"] if s["mode"] == "bilingual" and s["layout"] == "print" else \
                   ["side-by-side"] if s["mode"] == "bilingual" else []
-        if not entry.book.paragraphs_file.exists():
+        if not bk.is_prepared(entry.book):
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
 
         def work(job: Job) -> None:
@@ -201,7 +201,7 @@ class App:
 
     def start_glossary_extract(self, entry, replace: bool) -> Job:
         book = entry.book
-        if not book.paragraphs_file.exists():
+        if not bk.is_prepared(book):
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
         if book.glossary_file.exists() and Glossary.load(book.glossary_file).entries and not replace:
             raise Refused(409, "Đã có bảng tên; trích lại sẽ ghi đè phần bạn đã sửa.")
@@ -476,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._review(entry, rest[1])
         if key == ("GET", "flagged-pages", 1):
             return self._json(200, review.flagged_pages(entry.book, app.engine(entry))
-                              if entry.book.paragraphs_file.exists() else [])
+                              if bk.is_prepared(entry.book) else [])
         if key == ("PUT", "paragraph", 1):
             body = self._body()
             issues = review.save_edit(entry.book, str(body.get("source", "")), str(body.get("translation", "")))
@@ -493,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _review(self, entry, page: str) -> None:
         app = self.server.app
-        if not entry.book.paragraphs_file.exists():
+        if not bk.is_prepared(entry.book):
             raise Refused(409, "Sách chưa đọc xong.")
         self._json(200, review.page_view(entry.book, app.engine(entry), entry.out, int(page)))
 

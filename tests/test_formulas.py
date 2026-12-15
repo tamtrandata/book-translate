@@ -60,6 +60,11 @@ def test_a_sentence_with_a_formula_is_not_a_formula_on_its_own():
     assert printed[0].standalone is None
 
 
+def test_a_bracket_among_the_characters_of_a_placeholder_is_marked_inexact():
+    _, printed = pieces()
+    assert printed[3].inexact and not printed[0].inexact and not printed[4].inexact
+
+
 def test_a_formula_printed_between_two_halves_of_a_sentence_is_noticed():
     found, _ = pieces()
     assert found[1].interrupted
@@ -76,6 +81,7 @@ def test_erasing_the_strokes_keeps_text_and_pictures(tmp_path):
     with pymupdf.open(FIXTURE) as a, pymupdf.open(out) as b:
         assert len(page_strokes(a[0])) - len(page_strokes(b[0])) == 3
         assert len(page_strokes(a[1])) == len(page_strokes(b[1]))  # untouched page keeps every stroke
+        assert len(a[0].get_drawings()) - len(b[0].get_drawings()) == 3  # nothing painted over them
         assert a[0].get_text() == b[0].get_text()
         assert len(a[0].get_images()) == len(b[0].get_images())
 
@@ -103,10 +109,10 @@ def test_a_formula_paragraph_between_two_halves_is_not_sent_and_leaves_a_marker(
     assert units[0].seams == ("{cut1}",)
 
 
-def test_a_code_block_between_two_halves_is_not_sent_either():
+def test_a_code_block_between_two_halves_is_a_cut_point_but_is_sent_on_its_own_as_before():
     units = group(["The result we get", "x = 1\ny = 2", "is the same as before."],
                   [Piece(), Piece(standalone="code"), Piece()])
-    assert units[0].seams == ("{cut1}",) and units[1].verbatim
+    assert units[0].seams == ("{cut1}",) and not units[1].verbatim and units[1].parts == ("x = 1\ny = 2",)
 
 
 def test_a_paragraph_the_page_could_not_place_is_never_joined_to_the_sentence_before():
@@ -156,7 +162,7 @@ def run(standin, tmp_path, **kw):
     provider = DeepSeekProvider(api_key="k", base_url=standin.url)
     bt = BookTranslator(provider, Cache(tmp_path / "c.sqlite"), PAIR, workers=1, **kw)
     found, printed = pieces()
-    ps = [Piece(True, p.text, p.formulas, p.standalone, (), loc.interrupted) for p, loc in zip(printed, found)]
+    ps = [Piece(True, p.text, p.formulas, p.standalone, interrupted=loc.interrupted) for p, loc in zip(printed, found)]
     return bt.run(ASKED, pieces=ps)
 
 
@@ -174,10 +180,23 @@ def test_a_formula_alone_on_its_line_is_answered_with_itself_and_costs_no_reques
     assert not any("p(vanilla" in t for t in sent)
 
 
-def test_a_paragraph_without_formulas_gets_the_same_request_as_before(standin, tmp_path):
-    run(standin, tmp_path)
-    plain = next(r["body"]["messages"][1]["content"] for r in standin.chat_requests() if "<translate>\nIn general" in r["body"]["messages"][1]["content"])
-    assert "<formulas>" not in plain and "<markers>" in plain  # only the marker is explained, and only where one stands
+def test_a_paragraph_without_formulas_or_marker_gets_the_same_request_as_before(standin, tmp_path):
+    provider = DeepSeekProvider(api_key="k", base_url=standin.url)
+    BookTranslator(provider, Cache(tmp_path / "c.sqlite"), PAIR, workers=1).run(
+        ["The bowls hold fifty vanilla cookies and thirty chocolate cookies between them."], pieces=[Piece()])
+    (request,) = standin.chat_requests()
+    assert "<formulas>" not in request["body"]["messages"][1]["content"]
+    assert "<markers>" not in request["body"]["messages"][1]["content"]
+
+
+def test_a_bracket_that_went_past_a_placeholder_is_flagged_when_the_paragraph_is_translated(standin, tmp_path):
+    provider = DeepSeekProvider(api_key="k", base_url=standin.url)
+    text = "The bowls hold fifty vanilla cookies, so p B {v1}/2 is what we assume."
+    bt = BookTranslator(provider, Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    result = bt.run([text], pieces=[Piece(shown="The bowls hold fifty vanilla cookies, so p(B{v1})/2 is what we assume.",
+                                         formulas=("p(B{v1})",), inexact=True)])
+    (flag,) = result.flags
+    assert [(i.kind, i.severity) for i in flag.issues] == [("formulas", "warn")] and "p(B{v1})" in flag.issues[0].detail
 
 
 def test_a_model_that_rewrites_a_formula_gets_one_retry_and_a_good_second_answer_is_not_flagged(standin, tmp_path):
@@ -198,11 +217,12 @@ def test_a_formula_still_rewritten_after_the_retry_is_flagged_and_the_translatio
     assert len(tried) == 2
 
 
-def test_the_two_halves_of_a_sentence_are_translated_together_and_cut_at_the_marker(standin, tmp_path):
+def test_the_two_halves_of_a_sentence_are_sent_once_together_never_alone(standin, tmp_path):
     result = run(standin, tmp_path)
     assert "{cut1}" not in result.translations[IN_GENERAL] + result.translations[FOR_ANY]
-    together = [r for r in standin.chat_requests() if "{cut1}" in r["body"]["messages"][1]["content"]]
-    assert len(together) == 1 and IN_GENERAL in together[0]["body"]["messages"][1]["content"]
+    sent = [r["body"]["messages"][1]["content"].split("<translate>\n")[1] for r in standin.chat_requests()]
+    assert len([t for t in sent if "{cut1}" in t]) == 1
+    assert not [t for t in sent if (IN_GENERAL in t or FOR_ANY in t) and "{cut1}" not in t]
 
 
 # ---- the page: which strokes go
@@ -210,10 +230,45 @@ def test_the_two_halves_of_a_sentence_are_translated_together_and_cut_at_the_mar
 def test_strokes_are_erased_only_for_translated_paragraphs(tmp_path):
     found, printed = pieces()
     book = bk.Book(FIXTURE, tmp_path / "work", PAIR)
-    book.work.mkdir()
+    book.work.mkdir(parents=True)
     stored = [Piece(True, p.text, p.formulas, p.standalone, tuple((s.page, *s.rect) for s in p.strokes)) for p in printed]
     book.paragraphs_file.write_text(json.dumps({"paragraphs": ASKED, "pieces": [asdict(p) for p in stored]}))
     translations = {NOTATION: "Ký hiệu p(A|B) ...", ALONE: ALONE, SADLY: SADLY}
     erase_map = bk.strokes_to_erase(book, translations)
     assert sum(len(v) for v in erase_map.values()) == 3  # NOTATION's three; the kept ones keep their drawing
     assert bk.strokes_to_erase(book, {NOTATION: NOTATION}) == {}
+
+
+# ---- a book read before pieces existed, and a hand edit
+
+def _book(tmp_path, with_pieces=True):
+    book = bk.Book(FIXTURE, tmp_path / "work", PAIR)
+    book.work.mkdir(parents=True)
+    data = {"paragraphs": ASKED}
+    if with_pieces:
+        data["pieces"] = [asdict(Piece(formulas=("p(A|B)",) if t == NOTATION else ())) for t in ASKED]
+    book.paragraphs_file.write_text(json.dumps(data))
+    return book
+
+
+def test_a_book_read_before_pieces_existed_counts_as_not_read(tmp_path):
+    assert not bk.is_prepared(_book(tmp_path / "old", with_pieces=False))
+    assert bk.is_prepared(_book(tmp_path / "new"))
+
+
+def test_an_edit_that_loses_a_formula_keeps_its_formulas_mark(tmp_path):
+    from booktrans import review
+    book = _book(tmp_path)
+    lost = ("Ký hiệu thông thường của xác suất có điều kiện là p(A và B), là xác suất của A khi biết B đúng. Trong ví dụ "
+            "này, A là dự đoán rằng tôi sẽ bị đau tim trong năm tới, còn B là tập các điều kiện tôi đã liệt kê.")
+    assert [i["kind"] for i in review.save_edit(book, NOTATION, lost)] == ["formulas"]
+    assert review.save_edit(book, NOTATION, lost.replace("p(A và B)", "p(A|B)")) == []
+
+
+def test_the_marks_of_an_edited_paragraph_keep_its_formulas_check(tmp_path):
+    from booktrans import review
+    book = _book(tmp_path)
+    book.edits_file.write_text(json.dumps({NOTATION: "Ký hiệu thông thường của xác suất có điều kiện là p(A và B), là xác suất "
+        "của A khi biết B đúng. Trong ví dụ này, A là dự đoán rằng tôi sẽ bị đau tim trong năm tới, còn B là tập các điều kiện "
+        "tôi đã liệt kê."}))
+    assert [i["kind"] for i in review._marks(book)[NOTATION]["issues"]] == ["formulas"]

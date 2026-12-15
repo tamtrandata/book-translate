@@ -105,7 +105,10 @@ inside each paragraph and puts them back into the text the model receives, and t
 copy each formula exactly as printed. The check `formulas` in `flags.json` flags a translation that
 lost or changed one (it asks once more before flagging). When a paragraph is translated, the strokes
 inside it are erased from a copy of the PDF given to BabelDOC, so they do not print over the new
-text; standalone formulas, tables and code blocks keep their strokes and are returned unchanged
-without a model request. A sentence cut in two by a standalone formula or code block is sent with a
-`{cutN}` marker at that spot and the translation is cut exactly there. `strokes_over_text` in
+text; a formula on a line of its own keeps its strokes and is returned unchanged without a model
+request (table cells with words are translated as before). A code block is sent as any paragraph is.
+A sentence cut in two by a standalone formula or code block is sent with a `{cutN}` marker at that
+spot and the translation is cut exactly there. When BabelDOC hides part of a formula in a
+placeholder (a subscript, an equals sign), the bracket cannot go back in its place: that paragraph
+gets a `formulas` warning naming its formulas, to check by hand. `strokes_over_text` in
 `layout-report.json` counts strokes left over printed text.

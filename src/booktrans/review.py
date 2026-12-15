@@ -47,14 +47,21 @@ def _flags(book: bk.Book) -> dict[str, dict]:
     return {f["source"]: f for f in json.loads(path.read_text())} if path.exists() else {}
 
 
+def _formulas_of(book: bk.Book) -> dict[str, tuple[str, ...]]:
+    """The formulas printed in each paragraph, which an edited translation must still repeat."""
+    pieces = bk.load_pieces(book) or []
+    return {text: piece.formulas for text, piece in zip(bk.load_paragraphs(book), pieces) if piece.formulas}
+
+
 def _marks(book: bk.Book) -> dict[str, dict]:
     """The checks' marks per source text. A paragraph the owner edited is checked again on its edited text,
     so its marks always describe what is printed, whatever the last translation run flagged."""
     marks = _flags(book)
     if book.edits_file.exists():
         glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
+        formulas = _formulas_of(book)
         for source, text in json.loads(book.edits_file.read_text()).items():
-            issues = check(source, text, book.pair, glossary)
+            issues = check(source, text, book.pair, glossary, formulas.get(source, ()))
             marks.pop(source, None)
             if issues:
                 marks[source] = {"source": source, "kept_source": False, "issues": [asdict(i) for i in issues]}
@@ -171,7 +178,7 @@ def save_edit(book: bk.Book, source: str, text: str) -> list[dict]:
     if source not in set(bk.load_paragraphs(book)):
         raise EditRefused("this paragraph is not in the book")
     glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
-    issues = check(source, text, book.pair, glossary)
+    issues = check(source, text, book.pair, glossary, _formulas_of(book).get(source, ()))
     fatal = [i for i in issues if i.severity == "error" and i.kind in FATAL_KINDS]
     if fatal:
         raise EditRefused("; ".join(i.detail for i in fatal))

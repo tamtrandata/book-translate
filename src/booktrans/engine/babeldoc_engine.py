@@ -80,7 +80,7 @@ class BabelDocEngine(LayoutEngine):
         read = formulas.read(pdf, paragraphs, located)
         return [Piece(False) if p is None else
                 Piece(True, p.text, p.formulas, p.standalone, tuple((s.page, *s.rect) for s in p.strokes),
-                      loc.interrupted)
+                      p.inexact, loc.interrupted)
                 for p, loc in zip(read, located)]
 
     def locate(self, pdf: Path, paragraphs: list[str]):

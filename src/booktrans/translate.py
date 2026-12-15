@@ -183,6 +183,14 @@ class BookTranslator:
             list(pool.map(work, range(len(units))))
         finally:
             pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
+        for i, piece in enumerate(pieces or []):
+            # A bracket that had to move past a placeholder: the model copied the formula as shown, which is
+            # not exactly as printed, so no formulas check can see it.
+            source = paragraphs[i]
+            if piece is not None and piece.inexact and result.translations.get(source, source) != source:
+                result.flags.append(Flag(source, result.translations[source], [Issue(
+                    "formulas", "warn", "a bracket was placed beside a placeholder: check "
+                    + ", ".join(piece.formulas))], False))
         if state["fatal"] is not None:
             raise state["fatal"]
         if state["last_error"] and not state["answered"] and not result.cache_hits:

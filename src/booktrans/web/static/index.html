@@ -210,7 +210,7 @@ function vTranslate(){
   const mode = ["full","bilingual"].map(v=>el("label",{},el("input",{type:"radio",name:"mode",value:v,checked:s.mode===v,onchange:async()=>{await save({mode:v});draw();}}),
     v==="full"?"Dịch toàn bộ cuốn sách sang ngôn ngữ mới":"Song ngữ từng trang (gốc và bản dịch)"));
   const layout = s.mode==="bilingual"?el("div",{style:"display:flex;flex-direction:column;gap:6px;margin:6px 0 0 28px"},["print","side-by-side"].map(v=>el("label",{},el("input",{type:"radio",name:"layout",value:v,checked:s.layout===v,onchange:()=>save({layout:v})}),
-    v==="print"?"Sách in: trang trái là bản gốc, trang phải là bản dịch":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
+    v==="print"?"Sách in: mỗi trang gốc theo sau là trang dịch của nó":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
   const picker = modelPicker(s.model, v=>{ if (v!==s.model) save({model:v}); });
   const genre = el("select",{onchange:e=>save({genre:e.target.value||null})},el("option",{value:""},"(không chọn)"),S.state.genres.map(g=>el("option",{value:g,selected:s.genre===g},{children:"Truyện thiếu nhi",novel:"Tiểu thuyết","self-help":"Sách kỹ năng",textbook:"Giáo trình"}[g])));
   const ceiling = el("input",{type:"number",min:"0",step:"any",value:s.max_usd??"",style:"width:100px",onchange:e=>save({max_usd:e.target.value===""?null:Number(e.target.value)})});
@@ -404,7 +404,7 @@ function vExport(){
   return el("div",{},el("div",{class:"card"},el("h2",{},"Tệp đã xuất"),
     b.translated?null:msg("Chưa dịch xong cuốn này."),
     b.files.length?el("table",{},files):el("p",{class:"muted"},"Chưa có tệp."),
-    el("div",{class:"row"},mk("print","Xuất sách in (trái gốc, phải dịch)"),mk("side-by-side","Xuất hai trang ngang")),out),
+    el("div",{class:"row"},mk("print","Xuất sách in (trang gốc rồi trang dịch)"),mk("side-by-side","Xuất hai trang ngang")),out),
     el("p",{class:"muted"},"Chỉ bán bản dịch của sách hết bản quyền, có giấy phép cho phép, hoặc bạn nắm quyền dịch. Phần mềm không kiểm tra được điều này."),
     layoutReport(b));
 }
