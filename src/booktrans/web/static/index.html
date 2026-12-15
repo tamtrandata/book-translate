@@ -231,8 +231,8 @@ function vTranslate(){
   const reading = !!(b.job && b.job.state==="running");
   const reread = !b.prepared && !reading ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
     el("button",{class:"btn",onclick:async()=>{ try{ const j = await api("POST",`books/${b.id}/prepare`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
+  if (reread) root.append(reread);  // a native append would print a null as the text "null"
   root.append(
-    reread,
     el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout),
     el("div",{class:"card"},el("h2",{},"2. Model"),picker.node,
       el("div",{class:"row"},el("label",{},"Thể loại: ",genre)),
