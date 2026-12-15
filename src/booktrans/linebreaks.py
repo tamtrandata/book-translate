@@ -16,8 +16,12 @@ from pathlib import Path
 
 import pymupdf
 
-NUDGE = "\u00a0 "  # a wider gap before the cut word moves where BabelDOC breaks; a zero-width space glues words instead
+from .placeholders import PLACEHOLDER, strip_placeholders
+
+NUDGE = "\u00a0 \u00a0 "  # two wider gaps move the break far enough on Alice; one cured fewer. A zero-width space glues words instead
 _PUNCT = ".,;:!?\"'“”‘’()[]—–-"
+_CONTEXT = (6, 4, 3, 2)  # printed words on each side used to find the one place a cut came from
+_SEP = r"(?:\s|" + PLACEHOLDER.pattern + r")+"
 
 
 @dataclass
@@ -26,20 +30,18 @@ class BrokenWord:
     before: str  # last words of the line a cut word starts on, ending with its first piece
     after: str  # first words of the next line, starting with the rest of the word
 
+    @property
+    def key(self) -> tuple[str, str]:
+        """The cut word and the word before it: stable when the page reflows."""
+        before = self.before.split()
+        return (before[-2] if len(before) > 1 else "", before[-1] + self.after.split()[0])
+
 
 @dataclass
 class Gap:
-    """Two translated words printed as one."""
+    """A fault inside a printed line: two translated words printed as one, or a wide hole between words."""
     page: int
     text: str
-
-
-def _flat(texts) -> str:
-    return "\n".join(re.sub(r"\s+", " ", t) for t in texts)
-
-
-def _has(text: str, phrase: str) -> bool:
-    return re.search(r"(?<!\S)" + re.escape(phrase), text) is not None
 
 
 def _lines(pdf: Path) -> list[tuple[int, list[str]]]:
@@ -56,22 +58,26 @@ def _lines(pdf: Path) -> list[tuple[int, list[str]]]:
 def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[BrokenWord], list[Gap]]:
     """Words cut across a line end and words glued together, judged against the translations.
 
-    A word is cut when the end of one line joined to the start of the next, with no space, is in a
-    translation and the same two with a space are not. Two words are glued when a printed word is
-    not a word of any translation but is two of them run together.
+    A line end is a cut when its last word joined to the first word of the next line is a word of
+    the translations and the two words side by side are never. Two words are glued when a printed
+    word is not a word of any translation but is two of them run together.
     """
-    text = _flat(translations.values())
-    vocabulary = {w.strip(_PUNCT) for w in text.split()}
+    words: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for text in translations.values():
+        tokens = strip_placeholders(text).split()
+        words.update(tokens)
+        pairs.update(zip(tokens, tokens[1:]))
+    vocabulary = {w.strip(_PUNCT) for w in words}
     cut: list[BrokenWord] = []
     glued: list[Gap] = []
     for pno, lines in _lines(pdf):
         for a, b in zip(lines, lines[1:]):
-            left, right = a.split()[-3:], b.split()[0]
-            if left[-1].endswith(("-", "—", "–")):
+            last, first = a.split()[-1], b.split()[0]
+            if last.endswith(("-", "—", "–")):
                 continue  # a break after a dash is ordinary
-            joined, spaced = "".join(left[-1:]) + right, " ".join(left[-1:]) + " " + right
-            if _has(text, joined) and not _has(text, spaced):
-                cut.append(BrokenWord(pno, " ".join(left), " ".join(b.split()[:3])))
+            if last + first in words and (last, first) not in pairs:
+                cut.append(BrokenWord(pno, " ".join(a.split()[-_CONTEXT[0]:]), " ".join(b.split()[:_CONTEXT[0]])))
         for line in lines:
             for word in line.split():
                 w = word.strip(_PUNCT)
@@ -81,26 +87,45 @@ def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[Bro
     return cut, glued
 
 
-def nudge(translations: dict[str, str], broken: list[BrokenWord], strength: int = 1) -> tuple[dict[str, str], int]:
-    """Copy of the translations with a wider gap before each cut word; and how many were placed.
+def find_wide_gaps(pdf: Path) -> list[Gap]:
+    """Runs of two or more spaces inside a printed line, with the words around them.
 
-    The cut word is located by the words around it, so a phrase that occurs in several paragraphs
-    is changed only in the one the page showed.
+    A widened gap whose word moved to the next line sits at the end of a line and prints as nothing;
+    one whose word did not move prints as a hole.
+    """
+    return [Gap(pno, line[max(0, m.start() - 20):m.end() + 20].strip())
+            for pno, lines in _lines(pdf) for line in lines for m in re.finditer(r"[ \u00a0]{2,}", line)]
+
+
+def _gap_pattern(before: list[str], after: list[str]) -> re.Pattern:
+    """Matches the printed words around a cut, with a gap group before the cut word."""
+    word = before[-1] + after[0]
+    lead = _SEP.join(re.escape(w) for w in before[:-1])
+    tail = _SEP.join(re.escape(w) for w in [word] + after[1:])
+    return re.compile(f"{lead}(?:{PLACEHOLDER.pattern})*(?P<gap>[ \u00a0]+){tail}")
+
+
+def nudge(translations: dict[str, str], cuts: list[BrokenWord]) -> tuple[dict[str, str], list[BrokenWord]]:
+    """Copy of the translations with a wider gap before each cut word; and the cuts that got one.
+
+    A gap is placed only where the printed words around the cut match exactly one place in all the
+    translations (the widest context that still matches, down to two words each side); a phrase
+    that occurs twice is left alone, and so is a full stop or closing mark that starts a line.
     """
     out = dict(translations)
-    placed = 0
-    for b in broken:
-        before, after = b.before.split(), b.after.split()
-        word = before[-1] + after[0]
-        words = before[:-1] + [word] + after[1:]
-        if len(before) < 2:
+    placed: list[BrokenWord] = []
+    for cut in cuts:
+        before, after = cut.before.split(), cut.after.split()
+        if len(before) < 2 or not any(c.isalnum() for c in after[0]):
             continue
-        pattern = re.compile(r"\s+".join(re.escape(w) for w in words))
-        lead = " ".join(before[:-1])
-        for src, dst in out.items():
-            if pattern.search(dst):
-                tail = " ".join([word] + after[1:])
-                out[src] = pattern.sub(lambda _: f"{lead}{NUDGE * strength}{tail}", dst, count=1)
-                placed += 1
+        for k in _CONTEXT:
+            pattern = _gap_pattern(before[-k:], after[:k])
+            hits = [(src, m) for src, dst in out.items() for m in pattern.finditer(dst)]
+            if len(hits) == 1:
+                src, m = hits[0]
+                out[src] = out[src][:m.start("gap")] + NUDGE + out[src][m.end("gap"):]
+                placed.append(cut)
+                break
+            if len(hits) > 1:
                 break
     return out, placed

@@ -168,7 +168,7 @@ def _dispatch(args) -> int:
         lr = _json.loads((book.work / "layout-report.json").read_text())
         print(f"layout: {len(lr['overlaps'])} overlaps, {len(lr['cut_off'])} cut off, "
               f"{len(lr['shrunk_over_15_percent'])} shrunk >15%, {len(lr['source_left'])} source lines left, "
-              f"{len(lr['broken_words'])} cut words, {len(lr['glued_words'])} glued words "
+              f"{len(lr['broken_words'])} cut words, {len(lr['glued_words'])} glued words, {len(lr['wide_gaps'])} wide gaps "
               f"-> {book.work / 'layout-report.json'}")
         for k, v in out.items():
             print(f"{k}: {v}")

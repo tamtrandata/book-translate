@@ -38,6 +38,11 @@ BabelDOC also splits Vietnamese words across line ends without a hyphen. After r
 compares the printed lines with the translations to find cut words and two words printed as one. For
 each cut word it widens the gap before the word in a copy of the translations and renders again, at
 most twice, with no new translation request (BabelDOC drops a forced line break and glues the words,
-so none is used). A re-render is kept only if it has fewer defects and no more glued words. The
-`broken_words` and `glued_words` of the final render are in `layout-report.json` and counted in the
+so none is used). A gap goes in only where the printed words around the cut match exactly one place
+in the translations; a full stop or closing mark that starts a line gets none. A gap that did not
+cure its cut is taken out again on the next render. A gap can still print as a hole inside a line:
+when it was placed on the last render and did not cure its cut, or when its word is no longer cut
+but the line reflowed around it. A re-render is kept only if it has fewer defects, or as many with
+fewer gaps, and no more glued words. The `broken_words`, `glued_words` and `wide_gaps` (holes of
+two or more spaces inside a line) of the final render are in `layout-report.json` and counted in the
 `layout:` line.

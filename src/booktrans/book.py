@@ -12,7 +12,7 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
-from .linebreaks import BrokenWord, Gap, find_line_defects, nudge
+from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudge
 from .providers.base import Provider
 from .quote import Quote
 from .translate import BookTranslator, Result
@@ -126,20 +126,27 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
     engine.render(book.pdf, translations, mono, book.work, pages)
     broken, glued = find_line_defects(mono, translations)
-    nudge_passes, current = 0, translations
+    nudge_passes, gapped = 0, []  # gapped: cuts that have a wider gap in the render on disk
     while broken and nudge_passes < MAX_NUDGE_PASSES:
-        current, placed = nudge(current, broken, nudge_passes + 1)
+        # A gap that cured its cut stays; one that did not is taken out, so a cut that is still listed
+        # prints with its ordinary space; every cut not yet tried gets a gap.
+        still_cut = {c.key for c in broken}
+        tried = {c.key for c in gapped}
+        wanted = [c for c in gapped if c.key not in still_cut] + [c for c in broken if c.key not in tried]
+        current, placed = nudge(translations, wanted)
         if not placed:
             break
         trial = mono.with_name(mono.name + ".try")
         engine.render(book.pdf, current, trial, book.work, pages)
         trial_broken, trial_glued = find_line_defects(trial, translations)
-        # BabelDOC may print two words as one after a nudge; a render that is not strictly better is dropped.
-        if len(trial_glued) > len(glued) or len(trial_broken) + len(trial_glued) >= len(broken) + len(glued):
+        # BabelDOC may print two words as one after a nudge; a render is kept only if it has fewer defects,
+        # or as many with fewer gaps, and no more glued words.
+        before, after = len(broken) + len(glued), len(trial_broken) + len(trial_glued)
+        if len(trial_glued) > len(glued) or after > before or (after == before and len(placed) >= len(gapped)):
             trial.unlink()
             break
         trial.replace(mono)
-        broken, glued, nudge_passes = trial_broken, trial_glued, nudge_passes + 1
+        broken, glued, gapped, nudge_passes = trial_broken, trial_glued, placed, nudge_passes + 1
     outputs = {"full": mono}
     original = book.pdf if pages is None else _slice(book, pages)
     write_layout_report(book, original, mono, translations, broken, glued, nudge_passes)
@@ -176,7 +183,8 @@ def _slice(book: Book, pages: str) -> Path:
 
 def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
                         broken: list[BrokenWord], glued: list[Gap], nudge_passes: int) -> dict:
-    """Measure the rendered book: text over text, text cut off, words cut at a line end, font shrink above 15%, source left behind.
+    """Measure the rendered book: text over text, text cut off, words cut or glued at a line end, wide holes
+    in a line, font shrink above 15%, source left behind.
 
     BabelDOC's own typesetter picks sizes, so the 15% limit is checked here after the render and the
     paragraphs beyond it are listed for the owner, never silently accepted. `original` holds exactly the
@@ -191,6 +199,7 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
         "shrunk_over_15_percent": [vars(s) for s in font_shrinks(original, translated)],
         "broken_words": [vars(b) for b in broken],
         "glued_words": [vars(g) for g in glued],
+        "wide_gaps": [vars(g) for g in find_wide_gaps(translated)],
         "broken_word_render_passes": nudge_passes,
         "source_left": [{"page": p, "text": t[:80]} for p, t in leftover_source_lines(translated, book.pair)],
     }

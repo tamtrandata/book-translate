@@ -1,6 +1,5 @@
 """Intent: the captain chose to find words cut at a line end, re-lay the page and list what is left
-(review of DISS-4, 'từ tiếng Việt bị cắt đôi ở cuối dòng'). Reviewer measurement that shaped these
-tests: BabelDOC drops a "\\n" in the text together with its space and prints two words as one."""
+(review of DISS-4, 'từ tiếng Việt bị cắt đôi ở cuối dòng')."""
 import json
 import re
 from pathlib import Path
@@ -10,14 +9,16 @@ import pytest
 
 from booktrans import book as bk
 from booktrans.languages import parse_pair
-from booktrans.linebreaks import BrokenWord, NUDGE, find_line_defects, nudge
+from booktrans.linebreaks import BrokenWord, NUDGE, find_line_defects, find_wide_gaps, nudge
 
 
-def pdf_with_lines(path, *lines):
+def pdf_with_lines(path, *lines, footer=""):
     doc = pymupdf.open()
     page = doc.new_page(width=420, height=595)
     for i, line in enumerate(lines):
         page.insert_text((50, 100 + 14 * i), line, fontsize=11)
+    if footer:
+        page.insert_text((50, 500), footer, fontsize=11)
     doc.save(path)
     return path
 
@@ -31,9 +32,21 @@ def test_a_word_cut_at_a_line_end_is_found_by_the_translation(tmp_path):
     assert [(b.page, b.before.split()[-1], b.after.split()[0]) for b in cut] == [(1, "t", "hay")] and glued == []
 
 
-def test_a_cut_piece_that_is_capitalised_or_ends_in_a_vowel_is_found(tmp_path):
-    cut, _ = defects(tmp_path, ["Roi no thay D", "ong va ngu", "Mot c", "on tho"], "Roi no thay Dong va ngu", "Mot con tho")
-    assert [b.before.split()[-1] for b in cut] == ["D", "c"]
+def test_cut_pieces_that_are_capitalised_or_end_in_a_vowel_are_found(tmp_path):
+    cut, _ = defects(tmp_path, ["Roi no thay D", "ong va ngu", "Dong de", "u ma", "Mot c", "on tho"],
+                     "Roi no thay Dong va ngu", "Dong deu ma", "Mot con tho")
+    assert [b.before.split()[-1] for b in cut] == ["D", "de", "c"]
+
+
+def test_a_cut_word_is_found_although_the_two_words_side_by_side_start_the_same_way(tmp_path):
+    """'la' / 'm' is a cut of 'lam' even when 'la mot' is in the book."""
+    cut, _ = defects(tmp_path, ["Anh se la", "m viec ngay", "Toi la mot nguoi"], "Anh se lam viec ngay", "Toi la mot nguoi")
+    assert [(b.before.split()[-1], b.after.split()[0]) for b in cut] == [("la", "m")]
+
+
+def test_a_word_touching_a_placeholder_is_still_recognised(tmp_path):
+    cut, glued = defects(tmp_path, ["Roi kip thay c", "on tho di"], "Roi <style id='2'>kip thay</style>con tho di")
+    assert [b.before.split()[-1] for b in cut] == ["c"] and glued == []
 
 
 def test_a_quote_left_alone_at_a_line_end_is_found(tmp_path):
@@ -58,28 +71,53 @@ def test_two_words_printed_as_one_are_found(tmp_path):
     assert [g.text for g in glued] == ["haithay"]
 
 
+def test_a_wide_hole_inside_a_line_is_found_and_a_gap_at_a_line_end_is_not(tmp_path):
+    holes = find_wide_gaps(pdf_with_lines(tmp_path / "h.pdf", f"noi cua{NUDGE}Minh. Roi", f"Alice khong kip{NUDGE}", "thay con tho"))
+    assert [(h.page, h.text) for h in holes] == [(1, "noi cua    Minh. Roi")]  # the PDF's text gives each gap as a space
+
+
 def test_nudge_widens_the_gap_before_the_cut_word_and_never_adds_a_newline():
     broken = [BrokenWord(1, "Alice đã không kịp t", "hấy con thỏ chạy")]
     out, placed = nudge({"b": "Alice đã không kịp thấy con thỏ chạy qua."}, broken)
-    assert placed == 1 and out["b"] == f"Alice đã không kịp{NUDGE}thấy con thỏ chạy qua." and "\n" not in out["b"]
+    assert placed == broken and out["b"] == f"Alice đã không kịp{NUDGE}thấy con thỏ chạy qua." and "\n" not in out["b"]
 
 
 def test_nudge_changes_only_the_paragraph_whose_words_after_the_cut_match():
-    """Review: the first paragraph holding the same words used to be changed, whichever it was."""
     same_start = "Alice đã không kịp thấy gì cả."
     mine = "Alice đã không kịp thấy con thỏ chạy qua."
     out, placed = nudge({"a": same_start, "b": mine}, [BrokenWord(1, "Alice đã không kịp t", "hấy con thỏ chạy")])
-    assert placed == 1 and out["a"] == same_start and NUDGE in out["b"]
+    assert len(placed) == 1 and out["a"] == same_start and NUDGE in out["b"]
+
+
+def test_a_phrase_that_occurs_twice_is_left_alone_and_stays_listed():
+    twice = {"a": "Nó nói của Mình. Rồi đi.", "b": "Nó nói của Mình. Rồi về."}
+    out, placed = nudge(twice, [BrokenWord(1, "Nó nói của M", "ình. Rồi")])
+    assert placed == [] and out == twice
+    out, placed = nudge(twice, [BrokenWord(1, "Nó nói của M", "ình. Rồi đi.")])
+    assert len(placed) == 1 and NUDGE in out["a"] and NUDGE not in out["b"]  # longer context tells them apart
+
+
+def test_a_full_stop_that_starts_a_line_is_never_nudged():
+    out, placed = nudge({"s": "Nó nói của Mình."}, [BrokenWord(1, "Nó nói của Mình", ".")])
+    assert placed == [] and out == {"s": "Nó nói của Mình."}
 
 
 def test_a_cut_word_that_is_in_no_translation_places_nothing():
     out, placed = nudge({"s": "một câu khác"}, [BrokenWord(1, "Alice đã không kịp t", "hấy gì")])
-    assert placed == 0 and out == {"s": "một câu khác"}
+    assert placed == [] and out == {"s": "một câu khác"}
+
+
+def test_a_gap_goes_before_a_word_that_touches_a_placeholder_without_losing_it():
+    out, placed = nudge({"s": "Alice đã không <style id='2'>kịp</style> thấy con thỏ"},
+                        [BrokenWord(1, "Alice đã không kịp t", "hấy con thỏ")])
+    assert len(placed) == 1 and "<style id='2'>kịp</style>" in out["s"]
 
 
 class LayoutEngine:
     """Behaves as BabelDOC 0.8.2 was measured: a newline is dropped with its space (words print glued);
-    a wider gap before 'thay' moves the break before it, or, when `glues`, prints the words as one."""
+    'thay' is cut after its first letter unless a wider gap precedes it; with `glues`, the first wider gap
+    prints its word glued to the one before; 'quen' is always cut. The page footer says how many wider
+    gaps the text it was rendered from holds."""
     def __init__(self, obeys=True, glues=False):
         self.obeys, self.glues = obeys, glues
         self.texts = []
@@ -87,25 +125,50 @@ class LayoutEngine:
     def render(self, pdf, translations, out_pdf, work, pages=None):
         text = next(iter(translations.values()))
         self.texts.append(text)
-        text = re.sub(r"\s*\n\s*", "", text)
-        if self.glues and NUDGE in text:
-            lines = [text.replace(NUDGE, "")]
-        elif self.obeys and NUDGE in text:
-            lines = text.split(NUDGE)
-        else:
-            cut = text.index("thay") + 1
-            lines = [text[:cut], text[cut:]]
-        pdf_with_lines(out_pdf, *lines)
+        glue_left = [self.glues]
+
+        def place(m):
+            if m.group(0).startswith(NUDGE) and glue_left[0]:
+                glue_left[0] = False
+                return "thay"
+            if m.group(0).startswith(NUDGE) and self.obeys:
+                return "\0thay"
+            return m.group(0)[:-len("thay")] + "t\0hay"
+
+        laid = re.sub(r"\s*\n\s*", "", text).replace("quen", "q\0uen")
+        laid = re.sub(f"(?:{re.escape(NUDGE)})?thay", place, laid)
+        pdf_with_lines(out_pdf, *[ln.strip(" \u00a0") for ln in laid.split("\0")], footer=f"gaps={text.count(NUDGE)}")
 
 
-
-def render(tmp_path, engine):
+def render(tmp_path, engine, text="mot hai ba thay bon nam"):
     src = pdf_with_lines(tmp_path / "b.pdf", "EN")
     book = bk.Book(src, tmp_path / "work", parse_pair("en-vi"))
     book.work.mkdir()
-    (book.work / "translations.json").write_text(json.dumps({"EN": "mot hai ba thay bon nam"}))
+    (book.work / "translations.json").write_text(json.dumps({"EN": text}))
     out = bk.render_outputs(book, engine, tmp_path / "out", [])
     return json.loads((book.work / "layout-report.json").read_text()), out["full"]
+
+
+def test_a_gap_that_cured_its_cut_stays_and_one_that_did_not_is_taken_out(tmp_path):
+    engine = LayoutEngine()
+    (tmp_path / "w").mkdir()
+    src = pdf_with_lines(tmp_path / "b.pdf", "EN")
+    book = bk.Book(src, tmp_path / "work", parse_pair("en-vi"))
+    book.work.mkdir()
+    (book.work / "translations.json").write_text(json.dumps({"EN": "mot hai ba thay bon nam sau sau sau quen cuoi"}))
+    bk.render_outputs(book, engine, tmp_path / "out", [])
+    report = json.loads((book.work / "layout-report.json").read_text())
+    assert [b["before"].split()[-1] for b in report["broken_words"]] == ["q"] and report["wide_gaps"] == []
+    assert engine.texts[1].count(NUDGE) == 2 and engine.texts[-1].count(NUDGE) == 1
+    assert "sau quen" in engine.texts[-1] and f"ba{NUDGE}thay" in engine.texts[-1]
+    assert "gaps=1" in pymupdf.open(tmp_path / "out" / "b.vi.pdf")[0].get_text()  # and that is the render kept
+
+
+def test_a_gap_left_before_a_word_still_cut_after_the_last_render_is_listed(tmp_path, monkeypatch):
+    monkeypatch.setattr(bk, "MAX_NUDGE_PASSES", 1)
+    report, _ = render(tmp_path, LayoutEngine(), "mot hai ba thay bon nam sau sau sau quen cuoi")
+    assert report["broken_word_render_passes"] == 1 and [b["before"].split()[-1] for b in report["broken_words"]] == ["q"]
+    assert [g["text"] for g in report["wide_gaps"]] == ["bon nam sau sau sau    q"]
 
 
 def test_a_cut_word_is_re_laid_and_the_report_is_clean(tmp_path):
@@ -113,6 +176,7 @@ def test_a_cut_word_is_re_laid_and_the_report_is_clean(tmp_path):
     report, full = render(tmp_path, engine)
     assert len(engine.texts) == 2 and "\n" not in engine.texts[1] and NUDGE in engine.texts[1]
     assert report["broken_words"] == [] and report["glued_words"] == [] and report["broken_word_render_passes"] == 1
+    assert report["wide_gaps"] == []
     assert "mot hai ba" in pymupdf.open(full)[0].get_text()
 
 
@@ -124,16 +188,17 @@ def test_a_word_the_engine_keeps_cutting_is_listed_and_the_first_render_kept(tmp
     assert not full.with_name(full.name + ".try").exists()
 
 
-def test_a_render_that_glues_words_is_dropped_and_never_shipped(tmp_path):
-    report, full = render(tmp_path, LayoutEngine(glues=True))
-    assert report["glued_words"] == [] and len(report["broken_words"]) == 1 and report["broken_word_render_passes"] == 0
-    assert pymupdf.open(full)[0].get_text().splitlines()[:2] == ["mot hai ba t", "hay bon nam"]  # first render kept
-
+def test_a_render_that_glues_words_is_dropped_even_when_it_cures_more_than_it_glues(tmp_path):
+    engine = LayoutEngine(glues=True)
+    report, full = render(tmp_path, engine, "mot hai ba thay bon nam sau sau thay lam")
+    assert len(engine.texts) == 2  # the gapped render was tried and dropped
+    assert report["glued_words"] == [] and len(report["broken_words"]) == 2 and report["broken_word_render_passes"] == 0
+    assert "gaps=0" in pymupdf.open(full)[0].get_text()  # the file kept is the first render
 
 
 @pytest.mark.e2e
 def test_real_babeldoc_cut_words_on_alice_pages_are_re_laid_without_gluing_words(tmp_path):
-    """Alice pages 7 and 35 with real Vietnamese saved from a run: BabelDOC cuts words there at the first render."""
+    """Alice pages 7 and 35 with the stand-in's word-for-word text saved from a run: BabelDOC cuts words there at the first render."""
     from booktrans.engine.babeldoc_engine import BabelDocEngine
 
     pair = parse_pair("en-vi")
