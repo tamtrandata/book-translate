@@ -41,7 +41,10 @@ class Quote:
 
 
 class OverCeiling(RuntimeError):
-    def __init__(self, quote: Quote, ceiling: float):
-        super().__init__(f"Quote ${quote.usd:.2f} is above the ceiling ${ceiling:.2f}; nothing was sent.")
+    def __init__(self, quote: Quote, ceiling: float, spent: float = 0.0):
+        earlier = f" plus ${spent:.2f} already billed for this book" if spent else ""
+        super().__init__(f"Quote ${quote.usd:.2f}{earlier} is above the ceiling ${ceiling:.2f} "
+                         f"for the whole book; nothing was sent.")
         self.quote = quote
         self.ceiling = ceiling
+        self.spent = spent

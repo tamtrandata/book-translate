@@ -14,7 +14,7 @@ from .glossary import Glossary
 from .languages import Pair
 from .paragraphs import Unit, group, keep_as_is, split_translation
 from .placeholders import strip_placeholders
-from .providers.base import Provider, ProviderError, ProviderRejected
+from .providers.base import Provider, ProviderError, ProviderRefused, ProviderRejected
 from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
 
 MAX_CONSECUTIVE_FAILURES = 5
@@ -40,8 +40,13 @@ class Result:
     cost_usd: float = 0.0
     stopped_by_ceiling: bool = False
     skipped: int = 0  # paragraphs not sent because the ceiling stopped the run
+    spent_before_usd: float = 0.0  # billed for this book by earlier runs
     prompt_tokens: int = 0  # billed counts as the provider reported them
     completion_tokens: int = 0
+
+    @property
+    def book_cost_usd(self) -> float:
+        return self.spent_before_usd + self.cost_usd
 
     @property
     def replaced_ratio(self) -> float:
@@ -97,10 +102,11 @@ class BookTranslator:
     def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None) -> Result:
         units, reqs = self.plan(paragraphs)
         quote = self.quote(paragraphs)
-        if self.max_usd is not None and quote.usd > self.max_usd:
-            raise OverCeiling(quote, self.max_usd)
-        result = Result(total=len(paragraphs))
-        state = {"failures": 0, "fatal": None, "done": 0}
+        spent = self.cache.spent()
+        if self.max_usd is not None and spent + quote.usd > self.max_usd:
+            raise OverCeiling(quote, self.max_usd, spent)
+        result = Result(total=len(paragraphs), spent_before_usd=spent)
+        state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": ""}
 
         # BabelDOC asks for a translation by source text only, so every lone "A" gets one answer.
         # When any "A" is a drop cap the answer must be the blank, or it would be drawn over its paragraph.
@@ -131,13 +137,18 @@ class BookTranslator:
                     result.skipped += 1
             except ProviderRejected as exc:
                 state["fatal"] = exc
-            except ProviderError:
+            except ProviderError as exc:
                 with self._lock:
-                    state["failures"] += 1
+                    state["last_error"] = str(exc)
+                    # A refused paragraph says nothing about the next one once the provider has answered;
+                    # before that it may be a wrong model name, so it counts like any other failure.
+                    if not (isinstance(exc, ProviderRefused) and state["answered"]):
+                        state["failures"] += 1
                     if state["failures"] >= MAX_CONSECUTIVE_FAILURES:
-                        state["fatal"] = ProviderError("too many consecutive provider failures; run stopped, progress is saved")
+                        state["fatal"] = ProviderError(
+                            f"too many consecutive provider failures; run stopped, progress is saved. Last: {exc}")
                     for part in units[i].parts:
-                        result.flags.append(Flag(part, "", [Issue("provider", "error", "provider failed")], True))
+                        result.flags.append(Flag(part, "", [Issue("provider", "error", f"provider failed: {exc}")], True))
             with self._lock:
                 state["done"] += 1
                 if progress:
@@ -150,17 +161,20 @@ class BookTranslator:
             pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
         if state["fatal"] is not None:
             raise state["fatal"]
+        if state["last_error"] and not state["answered"] and not result.cache_hits:
+            raise ProviderError(f"the provider answered nothing: {state['last_error']}")
         return result
 
     def _call(self, system: str, user: str, result: Result) -> tuple[str, int, int]:
         with self._lock:
-            if self.max_usd is not None and result.cost_usd >= self.max_usd:
+            if self.max_usd is not None and result.book_cost_usd >= self.max_usd:
                 result.stopped_by_ceiling = True
                 raise CeilingReached()
         completion = self.provider.complete(system, user)
         with self._lock:
             result.requests += 1
             result.cost_usd += completion.cost_usd
+            self.cache.add_spend(completion.cost_usd)
             result.prompt_tokens += completion.prompt_tokens
             result.completion_tokens += completion.completion_tokens
         return prompts.clean_answer(completion.text), completion.prompt_tokens, completion.completion_tokens
@@ -189,6 +203,7 @@ class BookTranslator:
         translated, issues = self._translate_text(unit.text, req, result)
         with self._lock:
             state["failures"] = 0
+            state["answered"] += 1
         pieces = split_translation(translated, unit.parts, unit.dropcap)
         if pieces is None:
             # No cut keeps placeholders with their owners: translate the fragments separately instead.
@@ -196,16 +211,25 @@ class BookTranslator:
                 sub, sub_issues = self._translate_text(part, self._request(units, i, part), result)
                 self._record(part, sub, sub_issues, result)
             return
+        body_kept = False
         for part, piece in zip(unit.parts, pieces):
             if unit.dropcap and part is unit.parts[0]:
-                with self._lock:  # the big first letter is not a paragraph of its own
-                    result.translations[part] = piece
-                    result.total -= 1
                 continue
             part_issues = check(part, piece, self.pair, self.glossary) if len(unit.parts) > 1 else issues
-            self._record(part, piece, part_issues, result)
+            body_kept = self._record(part, piece, part_issues, result)
+        if unit.dropcap:
+            letter, blank = unit.parts[0], pieces[0]
+            with self._lock:  # the big first letter is not a paragraph of its own
+                if body_kept:
+                    # The body stays in the source language and still starts mid-word: keep its letter,
+                    # unless another drop cap of the same letter already asked for the blank.
+                    result.translations.setdefault(letter, letter)
+                else:
+                    result.translations[letter] = blank
+                result.total -= 1
 
-    def _record(self, source: str, translated: str, issues: list[Issue], result: Result) -> None:
+    def _record(self, source: str, translated: str, issues: list[Issue], result: Result) -> bool:
+        """Store one paragraph's answer; True when the source text was kept instead."""
         errors = [i for i in issues if i.severity == "error"]
         keep_source = any(i.kind in FATAL_KINDS for i in errors)
         with self._lock:
@@ -216,3 +240,4 @@ class BookTranslator:
                 result.replaced += 1
             if issues:
                 result.flags.append(Flag(source, translated, issues, keep_source))
+        return keep_source

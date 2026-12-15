@@ -2,7 +2,9 @@
 
 BabelDOC does not ask for paragraphs in page order (on the Alice sample, page 3's text came
 before page 2's), and gives no position. Context and the joining of cut sentences need the
-true order, so each paragraph is located in the PDF's own text by its first characters.
+true order, so each paragraph is located in the PDF's own text by its first characters. One PDF
+text block can reach BabelDOC as several pieces, so a paragraph claims the stretch of text it
+covers, not the whole block.
 """
 
 from __future__ import annotations
@@ -22,27 +24,34 @@ def _norm(text: str) -> str:
     return re.sub(r"[\W_]+", "", strip_placeholders(text).lower())
 
 
-def _blocks(pdf: Path) -> list[tuple[int, str, int, tuple[float, float], bool]]:
-    """(block number across the book, normalised text, page, (x0, y0), starts with a quote mark)
-    in the PDF's own text order."""
-    out: list[tuple[int, str, int, tuple[float, float], bool]] = []
+class _Block:
+    __slots__ = ("start", "text", "page", "box", "opens_with_quote")
+
+    def __init__(self, start: int, text: str, page: int, box: tuple[float, float, float, float], quote: bool):
+        self.start, self.text, self.page, self.box, self.opens_with_quote = start, text, page, box, quote
+
+
+def _blocks(pdf: Path) -> list[_Block]:
+    """Text blocks in the PDF's own order, each with its offset in the book's normalised text stream."""
+    out: list[_Block] = []
+    pos = 0
     with pymupdf.open(pdf) as doc:
         for pno, page in enumerate(doc):
             for b in page.get_text("blocks"):
                 if b[6] == 0:
-                    out.append((len(out), _norm(b[4]), pno, (b[0], b[1]), b[4].lstrip()[:1] in OPENING_QUOTES))
+                    t = _norm(b[4])
+                    out.append(_Block(pos, t, pno, (b[0], b[1], b[2], b[3]), b[4].lstrip()[:1] in OPENING_QUOTES))
+                    pos += len(t)
     return out
 
 
 def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
     blocks = _blocks(pdf)
-    stream = "".join(b[1] for b in blocks)
-    starts, pos = [], 0
-    for _, t, *_ in blocks:
-        starts.append(pos)
-        pos += len(t)
+    stream = "".join(b.text for b in blocks)
+    taken = bytearray(len(stream))  # characters of the stream a paragraph already covers
+    starts = [b.start for b in blocks]
 
-    def block_of(offset: int) -> int:
+    def block_at(offset: int) -> _Block:
         lo, hi = 0, len(starts) - 1
         while lo < hi:
             mid = (lo + hi + 1) // 2
@@ -50,49 +59,74 @@ def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
                 lo = mid
             else:
                 hi = mid - 1
-        return lo
+        return blocks[lo]
 
-    placed: dict[int, int] = {}  # paragraph index -> block index
-    used: set[int] = set()
-    for i, p in enumerate(paragraphs):
-        key = _norm(p)[:PREFIX]
-        if len(key) < 6:
-            continue
+    def claim(offset: int, length: int) -> None:
+        taken[offset:offset + length] = b"\x01" * len(taken[offset:offset + length])
+
+    def find(key: str, wanted_end: set[int] | None = None) -> int | None:
         for m in re.finditer(re.escape(key), stream):
-            b = block_of(m.start())
-            if b not in used:
-                placed[i] = b
-                used.add(b)
-                break
+            if taken[m.start()]:
+                continue
+            if wanted_end is None or m.start() + len(key) in wanted_end:
+                return m.start()
+        return None
 
-    # A drop cap is a one-letter block at the top-left corner of the block that starts mid-word.
-    # It is not always next to it in the PDF's text order (a heading can sit between), so use position.
+    placed: dict[int, float] = {}  # paragraph index -> offset in the stream
+    for i, p in enumerate(paragraphs):
+        norm = _norm(p)
+        if len(norm) < 6:
+            continue
+        at = find(norm[:PREFIX])
+        if at is not None:
+            placed[i] = at
+            claim(at, len(norm))
+
+    # A short piece (BabelDOC cuts blocks anywhere, e.g. '"Ta' | 'ke some more tea') belongs directly
+    # before the located paragraph whose text it runs into.
+    for i, p in enumerate(paragraphs):
+        norm = _norm(p)
+        if i in placed or not 2 <= len(norm) < 6:
+            continue
+        at = find(norm, {int(o) for o in placed.values()})
+        if at is not None:
+            placed[i] = at
+            claim(at, len(norm))
+
+    # A drop cap is a one-letter block beside the first lines of the paragraph that starts mid-word.
+    # The paragraph's left edge sits anywhere from the letter's left edge to just past its right edge
+    # (a body of three lines or fewer sits wholly beside the letter), so compare with the letter's box.
     for i, p in enumerate(paragraphs):
         letter = _norm(p)
         if i in placed or len(letter) != 1 or not p.strip().isupper():
             continue
-        for j, b in sorted(placed.items(), key=lambda kv: kv[1]):
+        for j, off in sorted(placed.items(), key=lambda kv: kv[1]):
             if not paragraphs[j].lstrip()[:1].islower():
                 continue
-            _, _, page, (x0, y0), _ = blocks[b]
-            cand = next((c for c in blocks if c[1] == letter and c[2] == page and c[0] not in used
-                         and abs(c[3][0] - x0) <= 15 and abs(c[3][1] - y0) <= 25), None)
+            body = block_at(int(off))
+            if int(off) != body.start:
+                continue  # a later piece of its block is not the paragraph that opens beside a letter
+            cand = next((c for c in blocks if c.text == letter and c.page == body.page and not taken[c.start]
+                         and c.box[0] - 5 <= body.box[0] <= c.box[2] + 15 and abs(c.box[1] - body.box[1]) <= 25), None)
             if cand:
-                # Sort key just before its paragraph: a heading between them in the PDF's order does not matter.
-                placed[i] = b - 0.5
-                used.add(cand[0])
+                # Sort just before its paragraph: a heading between them in the PDF's order does not matter.
+                placed[i] = off - 0.5
+                claim(cand.start, len(cand.text))
                 break
 
-    # BabelDOC hands an opening quote over as a paragraph of its own: it belongs to a located paragraph
-    # whose PDF block starts with a quote mark that the paragraph's own text lacks. The marks are
-    # identical, so the k-th lone mark simply takes the k-th such block.
-    openers = [b for j, b in sorted(placed.items(), key=lambda kv: kv[1])
-               if float(b).is_integer() and blocks[b][4] and paragraphs[j].lstrip()[:1] not in OPENING_QUOTES]
+    # BabelDOC hands an opening quote over as a paragraph of its own: it belongs to the first piece of a
+    # PDF block that starts with a quote mark which that piece's own text lacks. The marks are identical,
+    # so the k-th lone mark simply takes the k-th such block.
+    openers = []
+    for j, off in sorted(placed.items(), key=lambda kv: kv[1]):
+        if float(off).is_integer() and block_at(int(off)).start == off and block_at(int(off)).opens_with_quote \
+                and paragraphs[j].lstrip()[:1] not in OPENING_QUOTES:
+            openers.append(off)
     for i, p in enumerate(paragraphs):
         if i not in placed and p.strip() in OPENING_QUOTES and openers:
             placed[i] = openers.pop(0) - 0.5
 
-    # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-block key)
+    # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-offset key)
     # never serves as the anchor, so stray fragments cannot land between a big letter and its paragraph.
     keyed: list[tuple[float, int]] = []
     last = -1.0

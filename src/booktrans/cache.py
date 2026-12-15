@@ -30,7 +30,18 @@ class Cache:
             self._db.execute(
                 "create table if not exists t (k text primary key, v text not null, pt int, ct int)"
             )
+            self._db.execute("create table if not exists spend (usd real not null)")
             self._db.commit()
+
+    def spent(self) -> float:
+        """Money billed so far for this book, across every earlier run."""
+        with self._lock:
+            return float(self._db.execute("select coalesce(sum(usd), 0) from spend").fetchone()[0])
+
+    def add_spend(self, usd: float) -> None:
+        with self._lock:
+            self._db.execute("insert into spend values (?)", (usd,))
+            self._db.commit()  # an interrupted run still counts what it was billed
 
     def get(self, key: str) -> str | None:
         with self._lock:

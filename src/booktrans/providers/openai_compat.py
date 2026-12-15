@@ -1,7 +1,8 @@
 """HTTP client for OpenAI-style chat endpoints, with retries.
 
-Retry only on 429 and 5xx and on network errors; a 4xx other than 429 is the
-caller's mistake (bad key, bad model) and repeating it would only cost time.
+Retry on 408, 429, 5xx and network errors. 400/403/413/422 refuse one paragraph (moderation, too
+long) and are raised as ProviderRefused so the book goes on; any other 4xx (bad key, unknown model,
+no credit) is the caller's mistake and stops the run, since repeating it would only cost time.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import time
 import httpx
 
 from ..secrets import redact
-from .base import Completion, Price, Provider, ProviderError, ProviderRejected
+from .base import Completion, Price, Provider, ProviderError, ProviderRefused, ProviderRejected
 
 
 RETRYABLE = (408, 429)
@@ -44,7 +45,7 @@ class OpenAICompatProvider(Provider):
 
     def _headers(self) -> dict[str, str]:
         if not self._api_key:
-            raise ProviderError(f"No API key stored for {self.name}. Run: booktrans keys set {self.name}")
+            raise ProviderRejected(f"No API key stored for {self.name}. Run: booktrans keys set {self.name}")
         return {"Authorization": f"Bearer {self._api_key}", **self._extra_headers}
 
     def complete(self, system: str, user: str) -> Completion:
@@ -72,7 +73,7 @@ class OpenAICompatProvider(Provider):
                 last = redact(f"HTTP {resp.status_code}: {resp.text[:300]}")
                 if resp.status_code in PER_REQUEST_REFUSALS:
                     # Concerns this paragraph only (moderation, too long): flag it, keep the book going.
-                    raise ProviderError(f"{self.name} refused this request ({last})")
+                    raise ProviderRefused(f"{self.name} refused this request ({last})")
                 if resp.status_code not in RETRYABLE and resp.status_code < 500:
                     raise ProviderRejected(f"{self.name} rejected the request ({last})")
             if attempt < self._max_retries:

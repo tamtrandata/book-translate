@@ -8,13 +8,22 @@ text, and each call is one turn with no saved session.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 
-from .base import Completion, Price, Provider, ProviderError
+from .base import Completion, Price, Provider, ProviderError, ProviderRejected
 
 MODELS = ("sonnet", "opus")
+
+# With -p the official program bills these to the account behind them, not to the signed-in plan,
+# while booktrans would quote and report $0. They are removed from the environment it is started with.
+BILLING_VARIABLES = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY",
+)
 
 
 class ClaudePlanProvider(Provider):
@@ -32,7 +41,7 @@ class ClaudePlanProvider(Provider):
 
     def command(self, system: str) -> list[str]:
         if not self._exe:
-            raise ProviderError("The official `claude` program was not found on PATH.")
+            raise ProviderRejected("The official `claude` program was not found on PATH.")
         return [
             self._exe, "-p",
             "--model", self.model,
@@ -48,10 +57,11 @@ class ClaudePlanProvider(Provider):
     def complete(self, system: str, user: str) -> Completion:
         command = self.command(system)
         # An empty working folder, so no project CLAUDE.md is found from where booktrans was started.
+        env = {k: v for k, v in os.environ.items() if k not in BILLING_VARIABLES}
         with tempfile.TemporaryDirectory() as cwd:
             try:
                 proc = subprocess.run(
-                    command, input=user, capture_output=True, text=True, timeout=self._timeout, cwd=cwd
+                    command, input=user, capture_output=True, text=True, timeout=self._timeout, cwd=cwd, env=env
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ProviderError(f"claude gave no answer within {self._timeout:.0f} s") from exc

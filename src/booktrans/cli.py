@@ -62,12 +62,14 @@ def build_parser() -> argparse.ArgumentParser:
     ge = gs.add_parser("extract")
     _common(ge)
     _model(ge)
+    ge.add_argument("--pages")
     ga = gs.add_parser("approve")
     _common(ga)
 
     q = sub.add_parser("quote", help="price estimate before translating")
     _common(q)
     _model(q)
+    q.add_argument("--pages", help="only these pages, e.g. 5-7")
 
     t = sub.add_parser("translate", help="translate and export")
     _common(t)
@@ -121,6 +123,7 @@ def _dispatch(args) -> int:
         print(f"{n} paragraphs -> {book.paragraphs_file}")
     elif args.cmd == "glossary":
         if args.action == "extract":
+            bk.ensure_prepared(book, engine, args.pages)
             g = bk.build_glossary(book, make_provider(args.model))
             print(f"{len(g.entries)} entries written to {book.glossary_file}. Review it, then run: booktrans glossary approve")
         else:
@@ -130,6 +133,7 @@ def _dispatch(args) -> int:
             g.save(book.glossary_file)
             print("Glossary approved.")
     elif args.cmd == "quote":
+        bk.ensure_prepared(book, engine, args.pages)
         print(bk.quote(book, make_provider(args.model), args.genre).line())
     elif args.cmd == "translate":
         provider = make_provider(args.model)
@@ -149,9 +153,11 @@ def _dispatch(args) -> int:
               f"{result.requests} requests, {result.cache_hits} cache hits, ${result.cost_usd:.4f}, "
               f"{len(result.flags)} flagged -> {book.work / 'flags.json'}")
         if result.stopped_by_ceiling:
-            print(f"Stopped: the ${args.max_usd:.2f} ceiling was reached after ${result.cost_usd:.4f}; "
+            print(f"Stopped: the ${args.max_usd:.2f} ceiling for this book was reached with "
+                  f"${result.book_cost_usd:.4f} billed in total (${result.cost_usd:.4f} in this run); "
                   f"{result.skipped} paragraph(s) are not translated. Nothing was rendered. "
-                  f"Run again with a higher --max-usd: finished paragraphs come from the cache.", file=sys.stderr)
+                  f"Run again with --max-usd above ${result.book_cost_usd:.2f}, the total for the whole book, "
+                  f"not the extra: finished paragraphs come from the cache.", file=sys.stderr)
             return 3
         if result.requests:
             print(f"quoted ~${quote.usd:.4f}, billed ${result.cost_usd:.4f} "

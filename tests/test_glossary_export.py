@@ -82,26 +82,43 @@ def test_chunk_text_samples_a_long_book_to_a_bounded_number_of_chunks():
     assert len(chunk_text(book, max_chars=12000, max_chunks=8)) == 8
 
 
+def numbered_book(path, n=6):
+    doc = pymupdf.open()
+    for i in range(n):
+        doc.new_page(width=420, height=595).insert_text((50, 100), f"EN-{i + 1}")
+    doc.save(path)
+    return path
+
+
 class SliceEngine:
-    """Renders 'translated' pages for exactly the requested pages, as BabelDOC does."""
+    """Renders 'translated' pages the way BabelDOC does, from page numbers typed in the test:
+    each selected page once, in book order, labelled VI-<page>."""
+    def __init__(self, selected):
+        self.selected = selected
+
     def render(self, pdf, translations, out_pdf, work, pages=None):
-        import shutil
-        shutil.copy(bk._slice(bk.Book(pdf, work, parse_pair("en-vi")), pages), out_pdf)
+        doc = pymupdf.open()
+        for n in self.selected:
+            doc.new_page(width=420, height=595).insert_text((50, 100), f"VI-{n}")
+        doc.save(out_pdf)
 
 
-@pytest.mark.parametrize("pages,count", [("-2", 2), ("1,3", 2), ("2-3", 2)])
-def test_partial_page_lists_render_exports_and_layout_report(tmp_path, pages, count):
-    """A page spec such as '-2' crashed after the paid translation; lists were measured against the wrong pages."""
-    book = bk.Book(__import__("pathlib").Path(FIXTURE).resolve(), tmp_path / "work", parse_pair("en-vi"))
+@pytest.mark.parametrize("pages,selected", [
+    ("-2", [1, 2]), ("1,3", [1, 3]), ("2-3", [2, 3]),
+    ("3,1", [1, 3]),        # BabelDOC writes book order whatever the list order
+    ("5-6,6", [5, 6]),      # repeats collapse
+    ("5-9", [5, 6]),        # past the end is ignored
+])
+def test_partial_page_lists_pair_the_right_original_and_translated_pages(tmp_path, pages, selected):
+    """Review findings: '10,5-7' paired wrong pages without a word; '-7' crashed after the paid translation."""
+    book = bk.Book(numbered_book(tmp_path / "b.pdf"), tmp_path / "work", parse_pair("en-vi"))
     book.work.mkdir()
     (book.work / "translations.json").write_text("{}")
-    out = bk.render_outputs(book, SliceEngine(), tmp_path / "out", ["print", "side-by-side"], pages)
-    with pymupdf.open(out["print"]) as d:
-        assert len(d) == 2 * count + 2  # blank first page, a pair per page, closing blank
+    out = bk.render_outputs(book, SliceEngine(selected), tmp_path / "out", ["print", "side-by-side"], pages)
+    texts, _ = page_texts(out["print"])
+    assert texts[0] == ""  # blank first page keeps the original on even pages
+    assert texts[1:-1] == [t for n in selected for t in (f"EN-{n}", f"VI-{n}")]
     with pymupdf.open(out["side-by-side"]) as d:
-        assert len(d) == count
+        assert [p.get_text().split() for p in d] == [[f"EN-{n}", f"VI-{n}"] for n in selected]
     report = json.loads((book.work / "layout-report.json").read_text())
-    from booktrans.verify import font_shrinks
-    sliced = book.work / "original-slice.pdf"  # original and render hold the same pages: measure them in step
-    assert report["shrunk_over_15_percent"] == [vars(s) for s in font_shrinks(sliced, sliced)]
-    assert all(s["page"] <= count for s in report["shrunk_over_15_percent"])
+    assert report["shrunk_over_15_percent"] == []

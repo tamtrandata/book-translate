@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,15 +44,20 @@ class Book:
 def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[str]:
     paragraphs = engine.extract(book.pdf, book.work, pages)
     book.work.mkdir(parents=True, exist_ok=True)
-    book.paragraphs_file.write_text(json.dumps({"pages": pages, "paragraphs": paragraphs}, ensure_ascii=False))
+    book.paragraphs_file.write_text(json.dumps({"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs}, ensure_ascii=False))
     return paragraphs
 
 
+def fingerprint(pdf: Path) -> str:
+    """Identifies the PDF's content, so a corrected file or another book with the same name is re-read."""
+    return hashlib.sha256(pdf.read_bytes()).hexdigest()
+
+
 def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None) -> list[str]:
-    """Reuse the stored paragraphs only when they were extracted from the same pages."""
+    """Reuse the stored paragraphs only when they came from this PDF's content and the same pages."""
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
-        if stored.get("pages") == pages:
+        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf):
             return stored["paragraphs"]
     return prepare(book, engine, pages)
 
@@ -117,19 +123,23 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
 
 
 def _slice(book: Book, pages: str) -> Path:
-    """Original restricted to `pages` (BabelDOC syntax like 5-7), so it lines up with a partial render."""
+    """Original restricted to `pages` (BabelDOC syntax like 5-7), so it lines up with a partial render.
+
+    BabelDOC writes each selected page once, in book order, whatever order or repeats the list has,
+    and ignores page numbers past the end; the same set is taken here.
+    """
     import pymupdf
 
-    wanted: list[int] = []
     with pymupdf.open(book.pdf) as src:
+        wanted: set[int] = set()
         for part in pages.split(","):
-            a, _, b = part.partition("-")
-            lo, hi = int(a or 1), int(b or len(src)) if "-" in part else int(a)
-            wanted += list(range(lo - 1, hi))
+            a, _, b = part.strip().partition("-")
+            lo, hi = (int(a or 1), int(b or len(src))) if "-" in part else (int(a), int(a))
+            wanted.update(range(lo, hi + 1))
         out = book.work / "original-slice.pdf"
         with pymupdf.open() as doc:
-            for p in wanted:
-                doc.insert_pdf(src, from_page=p, to_page=p)
+            for p in sorted(n for n in wanted if 1 <= n <= len(src)):
+                doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
             doc.save(out)
     return out
 

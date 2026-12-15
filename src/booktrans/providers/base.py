@@ -10,6 +10,10 @@ class ProviderError(RuntimeError):
     """A failure the caller may report; never carries a key in its message."""
 
 
+class ProviderRefused(ProviderError):
+    """The service refused this one paragraph (moderation, too long): the book can go on without it."""
+
+
 class ProviderRejected(ProviderError):
     """The service refused the request itself (bad key, unknown model); retrying cannot help."""
 

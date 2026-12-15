@@ -20,13 +20,13 @@ class Overlap:
     b: str
 
 
-def _lines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str, int]]:
+def _lines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
     out = []
-    for bi, block in enumerate(page.get_text("dict")["blocks"]):
+    for block in page.get_text("dict")["blocks"]:
         for line in block.get("lines", []):
             text = "".join(s["text"] for s in line["spans"]).strip()
             if text:
-                out.append((pymupdf.Rect(line["bbox"]), text, bi))
+                out.append((pymupdf.Rect(line["bbox"]), text))
     return out
 
 
@@ -36,8 +36,8 @@ def find_overlaps(pdf: Path, pages: list[int] | None = None) -> list[Overlap]:
     with pymupdf.open(pdf) as doc:
         for pno in pages if pages is not None else range(len(doc)):
             lines = _lines(doc[pno])
-            for i, (ra, ta, _) in enumerate(lines):
-                for rb, tb, _ in lines[i + 1:]:
+            for i, (ra, ta) in enumerate(lines):
+                for rb, tb in lines[i + 1:]:
                     inter = ra & rb
                     if inter.is_empty:
                         continue
@@ -52,7 +52,7 @@ def leftover_source_lines(pdf: Path, pair: Pair) -> list[tuple[int, str]]:
     out = []
     with pymupdf.open(pdf) as doc:
         for pno, page in enumerate(doc):
-            for _, text, _ in _lines(page):
+            for _, text in _lines(page):
                 if _sentence_untranslated(text, pair):
                     out.append((pno + 1, text))
     return out

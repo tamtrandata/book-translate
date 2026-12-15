@@ -6,7 +6,8 @@ from booktrans.cache import Cache
 from booktrans.glossary import Entry, Glossary
 from booktrans.languages import parse_pair
 from booktrans import book as bk
-from booktrans.providers import DeepSeekProvider, ProviderRejected
+from booktrans.providers import DeepSeekProvider, ProviderError, ProviderRejected
+from booktrans.providers.base import Completion, Price, Provider
 from booktrans.quote import OverCeiling
 from booktrans.translate import BookTranslator
 from booktrans.trial import run_trial
@@ -159,11 +160,116 @@ class FakeEngine:
         return [f"paragraph of {pages}"]
 
 
-def test_stored_paragraphs_are_reused_only_for_the_same_pages(tmp_path):
-    """Translating pages 5-7 and then the whole book must not render the whole book from pages 5-7."""
+def test_stored_paragraphs_are_reused_only_for_the_same_pages_and_the_same_pdf(tmp_path):
+    """Translating pages 5-7 and then the whole book must not render the whole book from pages 5-7;
+    a corrected PDF, or another book with the same file name, must be read again."""
+    (tmp_path / "b.pdf").write_bytes(b"%PDF first edition")
     book = bk.Book(tmp_path / "b.pdf", tmp_path / "work", PAIR)
     eng = FakeEngine()
     assert bk.ensure_prepared(book, eng, "5-7") == ["paragraph of 5-7"]
     assert bk.ensure_prepared(book, eng, "5-7") == ["paragraph of 5-7"]
     assert bk.ensure_prepared(book, eng, None) == ["paragraph of None"]
     assert eng.extracted == ["5-7", None]
+    (tmp_path / "b.pdf").write_bytes(b"%PDF corrected edition")
+    bk.ensure_prepared(book, eng, None)
+    assert eng.extracted == ["5-7", None, None]
+
+
+class Stub(Provider):
+    """A provider that answers from a function, to make the failure and drop-cap cases exact."""
+    name, model = "stub", "m"
+
+    def __init__(self, answer):
+        self.answer, self.calls = answer, 0
+
+    def complete(self, system, user):
+        self.calls += 1
+        return Completion(self.answer(user), 10, 10, 0.0)
+
+    def price(self):
+        return Price(0.0, 0.0)
+
+
+SENTENCES = [f"Sentence number {n} walks slowly down the long garden path." for n in range(8)]
+
+
+def test_ceiling_counts_what_the_book_was_billed_in_earlier_runs(standin, tmp_path):
+    """The plan's ceiling is per book: a second run with the same --max-usd must not pay another full ceiling."""
+    from dataclasses import replace
+
+    def billing(max_usd):
+        p = DeepSeekProvider(api_key="k", base_url=standin.url)
+        real = p.complete
+        p.complete = lambda s, u: replace(real(s, u), cost_usd=1.0)
+        return BookTranslator(p, Cache(tmp_path / "c.sqlite"), PAIR, workers=1, max_usd=max_usd)
+
+    first = billing(2.5).run(PARAS)
+    assert first.stopped_by_ceiling and first.cost_usd == 3.0 and first.book_cost_usd == 3.0
+    with pytest.raises(OverCeiling, match=r"\$3.00 already billed"):
+        billing(3.0).run(PARAS)  # the same ceiling again: $3 spent, more still to pay
+    n = len(standin.chat_requests())
+    second = billing(4.0).run(PARAS)
+    assert len(standin.chat_requests()) - n == 1  # one more $1 answer reaches the $4 book total
+    assert second.spent_before_usd == 3.0 and second.book_cost_usd == 4.0 and second.replaced == second.total
+
+
+def test_a_missing_key_stops_before_anything_is_sent_and_says_why(standin, tmp_path):
+    bt = BookTranslator(DeepSeekProvider(api_key=None, base_url=standin.url), Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    with pytest.raises(ProviderRejected, match="booktrans keys set deepseek"):
+        bt.run(PARAS)
+    assert standin.chat_requests() == []
+
+
+def test_a_short_run_where_the_provider_never_answers_fails_with_the_reason(tmp_path):
+    """Two paragraphs, fewer than the five-failure limit: the run used to finish with PDFs in the source language."""
+    def signed_out(user):
+        raise ProviderError("claude exited with 1: not logged in")
+
+    bt = BookTranslator(Stub(signed_out), Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    with pytest.raises(ProviderError, match="not logged in"):
+        bt.run(SENTENCES[:2])
+
+
+def test_five_failures_in_a_row_stop_the_run_and_name_the_last_reason(tmp_path):
+    def broken(user):
+        raise ProviderError("claude gave no answer within 300 s")
+
+    bt = BookTranslator(Stub(broken), Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    with pytest.raises(ProviderError, match="too many consecutive.*no answer within 300 s"):
+        bt.run(SENTENCES)
+
+
+def test_refusals_after_the_first_answer_are_flagged_and_the_book_goes_on(standin, tmp_path):
+    """One sensitive scene (six refused paragraphs in a row) must not stop the book on every rerun."""
+    standin.fail_next = [200] + [400] * 6
+    bt, _ = make(standin, tmp_path, workers=1)
+    r = bt.run(SENTENCES)
+    assert r.replaced == 2 and len([f for f in r.flags if f.issues[0].kind == "provider"]) == 6
+    assert "refused this request" in r.flags[0].issues[0].detail
+
+
+def test_refusals_before_any_answer_still_stop_the_run(standin, tmp_path):
+    """A wrong model name is answered with 400 on every call: stop rather than flag the whole book."""
+    standin.fail_next = [400] * 10
+    bt, _ = make(standin, tmp_path, workers=1)
+    with pytest.raises(ProviderError, match="too many consecutive"):
+        bt.run(SENTENCES)
+    assert len(standin.chat_requests()) == 5
+
+
+DROP_BODY = "lice was {v1}beginning to get very tired of sitting by her sister on the bank,"
+
+
+def test_drop_cap_letter_stays_when_its_paragraph_is_kept_in_english(tmp_path):
+    """Review finding: the big letter was erased and the English body then began 'lice was...'."""
+    stub = Stub(lambda user: "Alice đã chán ngồi bên chị trên bờ sông,")  # loses the {v1} placeholder
+    bt = BookTranslator(stub, Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    r = bt.run(["A", DROP_BODY])
+    assert r.translations[DROP_BODY] == DROP_BODY and r.translations["A"] == "A"
+
+
+def test_drop_cap_letter_is_blanked_when_its_paragraph_is_translated(tmp_path):
+    stub = Stub(lambda user: "{v1}Alice đã chán ngồi bên chị trên bờ sông,")
+    bt = BookTranslator(stub, Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    r = bt.run(["A", DROP_BODY])
+    assert r.translations["A"] == "\u200b" and r.translations[DROP_BODY].startswith("{v1}Alice")

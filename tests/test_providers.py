@@ -133,6 +133,7 @@ def test_parse_models_skips_entries_without_pricing():
 FAKE_CLAUDE = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_ARGV"
 pwd > "$FAKE_CWD"
+env > "$FAKE_ENV"
 cat > "$FAKE_STDIN"
 printf '{"result":"Xin chào","is_error":false,"usage":{"input_tokens":12,"output_tokens":3}}'
 """
@@ -146,7 +147,9 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     monkeypatch.setenv("FAKE_ARGV", str(tmp_path / "argv"))
     monkeypatch.setenv("FAKE_STDIN", str(tmp_path / "stdin"))
     monkeypatch.setenv("FAKE_CWD", str(tmp_path / "cwd"))
+    monkeypatch.setenv("FAKE_ENV", str(tmp_path / "env"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-be-needed")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
     p = ClaudePlanProvider("opus", executable=str(exe))
     c = p.complete("system text", "Hello")
     argv = (tmp_path / "argv").read_text().split("\n")
@@ -158,6 +161,10 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     assert argv[argv.index("--system-prompt") + 1] == "system text"
     assert not any("token" in a.lower() or "should-not" in a for a in argv)
     assert (tmp_path / "stdin").read_text() == "Hello"
+    seen = (tmp_path / "env").read_text()
+    # An API key in the environment would make the program bill that key, not the signed-in plan,
+    # while booktrans reported $0.
+    assert "ANTHROPIC_API_KEY" not in seen and "CLAUDE_CODE_USE_BEDROCK" not in seen and "PATH=" in seen
     assert (c.text, c.prompt_tokens, c.completion_tokens, c.cost_usd) == ("Xin chào", 12, 3, 0.0)
 
 
@@ -192,3 +199,9 @@ def test_key_store_is_owner_only_outside_project(tmp_path, monkeypatch):
     assert secrets.get_key("deepseek") == "sk-abcdefghijkl"
     assert "sk-abcdefghijkl" not in secrets.redact("failed with key sk-abcdefghijkl and Bearer abcdefgh12345")
     assert "[redacted]" in secrets.redact("Bearer abcdefgh12345")
+
+
+def test_missing_claude_program_stops_the_run_before_anything_is_sent(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))  # no claude here
+    with pytest.raises(ProviderRejected, match="not found on PATH"):
+        ClaudePlanProvider().complete("s", "u")

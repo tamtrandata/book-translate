@@ -78,7 +78,7 @@ def run(job: dict) -> dict:
         working_dir=job["work"],
         auto_extract_glossary=False,
         save_auto_extracted_glossary=False,
-        pool_max_workers=1 if collect else 4,  # one worker keeps collected paragraphs in reading order
+        pool_max_workers=1 if collect else 4,  # keeps run-to-run order stable; the true reading order comes from engine/ordering.py
         only_include_translated_page=bool(job.get("pages")),  # partial runs yield only those pages
     )
     getattr(layout, "init_font_mapper", lambda _c: None)(config)

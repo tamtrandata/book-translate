@@ -30,7 +30,7 @@ RATIO_BAND = (0.5, 2.0)
 
 @dataclass(frozen=True)
 class Issue:
-    kind: str  # placeholders | numbers | terms | untranslated | length | empty
+    kind: str  # placeholders | numbers | terms | untranslated | length | empty | provider | blanked
     severity: str  # error | warn
     detail: str
 
