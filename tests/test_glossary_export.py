@@ -63,7 +63,8 @@ def test_glossary_extract_is_unapproved_and_blocks_translation_until_approved(st
     book = bk.Book(tmp_path / "b.pdf", tmp_path / "work", pair)
     book.work.mkdir()
     book.paragraphs_file.write_text(json.dumps({"paragraphs": [P1, "The White Rabbit ran."]}))
-    g = bk.build_glossary(book, DeepSeekProvider(api_key="k", base_url=standin.url))
+    g, cost = bk.build_glossary(book, DeepSeekProvider(api_key="k", base_url=standin.url))
+    assert cost > 0 and book.cache.spent() == pytest.approx(cost)  # counted toward the book's ceiling
     assert not g.approved and {e.kind for e in g.entries} == {"name", "address"}
     with pytest.raises(bk.GlossaryNotApproved):
         bk.approved_glossary(book)

@@ -30,8 +30,6 @@ class OpenAICompatProvider(Provider):
         client: httpx.Client | None = None,
         max_retries: int = 4,
         backoff: float = 1.5,
-        extra_headers: dict[str, str] | None = None,
-        extra_body: dict | None = None,
     ):
         self.name = name
         self.model = model
@@ -40,13 +38,11 @@ class OpenAICompatProvider(Provider):
         self._client = client or httpx.Client(timeout=httpx.Timeout(120.0, connect=15.0))
         self._max_retries = max_retries
         self._backoff = backoff
-        self._extra_headers = extra_headers or {}
-        self._extra_body = extra_body or {}
 
     def _headers(self) -> dict[str, str]:
         if not self._api_key:
             raise ProviderRejected(f"No API key stored for {self.name}. Run: booktrans keys set {self.name}")
-        return {"Authorization": f"Bearer {self._api_key}", **self._extra_headers}
+        return {"Authorization": f"Bearer {self._api_key}"}
 
     def complete(self, system: str, user: str) -> Completion:
         body = {
@@ -57,7 +53,6 @@ class OpenAICompatProvider(Provider):
             ],
             "temperature": 0.3,
             "stream": False,
-            **self._extra_body,
         }
         last = "no attempt made"
         for attempt in range(self._max_retries + 1):

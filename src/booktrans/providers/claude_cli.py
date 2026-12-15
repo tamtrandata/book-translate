@@ -19,11 +19,14 @@ MODELS = ("sonnet", "opus")
 
 # With -p the official program bills these to the account behind them, not to the signed-in plan,
 # while booktrans would quote and report $0. They are removed from the environment it is started with.
-BILLING_VARIABLES = (
-    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY",
-)
+# By prefix, because new provider switches keep appearing; CLAUDE_CODE_OAUTH_TOKEN is the plan's own
+# sign-in and matches neither prefix.
+BILLING_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
+BILLING_VARIABLES = ("AWS_BEARER_TOKEN_BEDROCK",)
+
+
+def _bills_elsewhere(name: str) -> bool:
+    return name.startswith(BILLING_PREFIXES) or name in BILLING_VARIABLES
 
 
 class ClaudePlanProvider(Provider):
@@ -57,7 +60,7 @@ class ClaudePlanProvider(Provider):
     def complete(self, system: str, user: str) -> Completion:
         command = self.command(system)
         # An empty working folder, so no project CLAUDE.md is found from where booktrans was started.
-        env = {k: v for k, v in os.environ.items() if k not in BILLING_VARIABLES}
+        env = {k: v for k, v in os.environ.items() if not _bills_elsewhere(k)}
         with tempfile.TemporaryDirectory() as cwd:
             try:
                 proc = subprocess.run(
@@ -79,7 +82,9 @@ class ClaudePlanProvider(Provider):
         usage = data.get("usage") or {}
         return Completion(
             text=str(text),
-            prompt_tokens=int(usage.get("input_tokens") or 0),
+            # Cached prompt text is reported apart from input_tokens, which is then only the uncached tail.
+            prompt_tokens=sum(int(usage.get(k) or 0) for k in
+                              ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")),
             completion_tokens=int(usage.get("output_tokens") or 0),
             cost_usd=0.0,
         )

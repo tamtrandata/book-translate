@@ -11,6 +11,7 @@ import json
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .languages import Pair
 from .providers.base import Provider
@@ -45,9 +46,6 @@ class Glossary:
         """Entries whose source appears in `text`, plus every form of address (they are global)."""
         low = text.lower()
         return [e for e in self.entries if e.kind == "address" or e.source.lower() in low]
-
-    def fingerprint(self) -> str:
-        return json.dumps([asdict(e) for e in self.entries], ensure_ascii=False, sort_keys=True)
 
 
 def _parse_entries(raw: str) -> list[Entry]:
@@ -85,7 +83,8 @@ def chunk_text(paragraphs: list[str], max_chars: int = 12000, max_chunks: int = 
     return [chunks[int(i * step)] for i in range(max_chunks)]
 
 
-def extract(provider: Provider, paragraphs: list[str], pair: Pair) -> Glossary:
+def extract(provider: Provider, paragraphs: list[str], pair: Pair,
+            on_cost: Callable[[float], None] = lambda usd: None) -> Glossary:
     system = (
         f"You prepare a translation glossary for a book translated from {pair.src_name} to {pair.dst_name}. "
         "Answer with one JSON object only: "
@@ -96,6 +95,7 @@ def extract(provider: Provider, paragraphs: list[str], pair: Pair) -> Glossary:
     merged: dict[str, Entry] = {}
     for chunk in chunk_text(paragraphs):
         answer = provider.complete(system, f"Extract the glossary from this excerpt:\n\n{chunk}")
+        on_cost(answer.cost_usd)
         for e in _parse_entries(answer.text):
             merged.setdefault(e.source.lower(), e)
     return Glossary(False, sorted(merged.values(), key=lambda e: (e.kind, e.source.lower())))

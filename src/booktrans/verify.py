@@ -30,11 +30,11 @@ def _lines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
     return out
 
 
-def find_overlaps(pdf: Path, pages: list[int] | None = None) -> list[Overlap]:
+def find_overlaps(pdf: Path) -> list[Overlap]:
     """Pairs of lines (from any blocks, one block included) whose boxes cover each other: text over text."""
     found: list[Overlap] = []
     with pymupdf.open(pdf) as doc:
-        for pno in pages if pages is not None else range(len(doc)):
+        for pno in range(len(doc)):
             lines = _lines(doc[pno])
             for i, (ra, ta) in enumerate(lines):
                 for rb, tb in lines[i + 1:]:
@@ -83,7 +83,7 @@ def _block_sizes(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, float, str]]:
     return out
 
 
-def font_shrinks(original: Path, translated: Path, first_page: int = 1) -> list[Shrink]:
+def font_shrinks(original: Path, translated: Path) -> list[Shrink]:
     """Paragraph boxes whose translated text is set more than MAX_SHRINK smaller than the original.
 
     BabelDOC chooses the size; this measures it afterwards by pairing each output block with the
@@ -92,14 +92,14 @@ def font_shrinks(original: Path, translated: Path, first_page: int = 1) -> list[
     found: list[Shrink] = []
     with pymupdf.open(original) as a, pymupdf.open(translated) as b:
         for i in range(len(b)):
-            src = _block_sizes(a[first_page - 1 + i])
+            src = _block_sizes(a[i])
             for rect, size, text in _block_sizes(b[i]):
                 best = max(src, key=lambda s: (s[0] & rect).get_area(), default=None)
                 if best is None or (best[0] & rect).get_area() < 0.5 * min(best[0].get_area(), rect.get_area()):
                     continue
                 ratio = 1 - size / best[1]
                 if ratio > MAX_SHRINK:
-                    found.append(Shrink(first_page + i, text[:40], ratio))
+                    found.append(Shrink(i + 1, text[:40], ratio))
     return found
 
 

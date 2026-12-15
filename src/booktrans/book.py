@@ -66,10 +66,21 @@ def load_paragraphs(book: Book) -> list[str]:
     return json.loads(book.paragraphs_file.read_text())["paragraphs"]
 
 
-def build_glossary(book: Book, provider: Provider) -> Glossary:
-    g = extract_glossary(provider, load_paragraphs(book), book.pair)
+def build_glossary(book: Book, provider: Provider) -> tuple[Glossary, float]:
+    """The glossary and what extracting it cost; the cost counts toward the book's money ceiling."""
+    cache = book.cache
+    spent = [0.0]
+
+    def pay(usd: float) -> None:
+        spent[0] += usd
+        cache.add_spend(usd)
+
+    try:
+        g = extract_glossary(provider, load_paragraphs(book), book.pair, pay)
+    finally:
+        cache.close()
     g.save(book.glossary_file)
-    return g
+    return g, spent[0]
 
 
 def approved_glossary(book: Book) -> Glossary | None:

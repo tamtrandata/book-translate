@@ -14,8 +14,9 @@ landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `bookt
     booktrans trial book.pdf --models deepseek:deepseek-flash,claude:sonnet --pages 5-7
 
 Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (DeepSeek charges half outside 8-11h and 13-17h Vietnam time on weekdays and all weekend; `--offpeak` waits until the full-price window ends), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the
-signed-in official `claude -p`. `ANTHROPIC_API_KEY` and the other variables that bill another account are removed
-from the environment `claude` is started with, so it always draws on the plan.
+signed-in official `claude -p`. Every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` variable is removed from the environment `claude` is
+started with, so those cannot move it off the plan. An `apiKeyHelper` in your own Claude settings still takes priority over the
+sign-in; remove it if you want the plan used.
 
 `--max-usd` is the ceiling for the whole book: money billed by earlier runs of the same work folder counts
 toward it, so to continue a stopped run set it above the total printed, not above the extra.

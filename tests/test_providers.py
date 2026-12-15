@@ -135,7 +135,7 @@ printf '%s\\n' "$@" > "$FAKE_ARGV"
 pwd > "$FAKE_CWD"
 env > "$FAKE_ENV"
 cat > "$FAKE_STDIN"
-printf '{"result":"Xin chào","is_error":false,"usage":{"input_tokens":12,"output_tokens":3}}'
+printf '{"result":"Xin chào","is_error":false,"usage":{"input_tokens":12,"cache_read_input_tokens":100,"cache_creation_input_tokens":5,"output_tokens":3}}'
 """
 
 
@@ -150,6 +150,9 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     monkeypatch.setenv("FAKE_ENV", str(tmp_path / "env"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-be-needed")
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("CLAUDE_CODE_USE_MANTLE", "1")  # switches named in Claude Code's docs after this test was written
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "other-account")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "plan-sign-in")  # the plan's own sign-in stays
     p = ClaudePlanProvider("opus", executable=str(exe))
     c = p.complete("system text", "Hello")
     argv = (tmp_path / "argv").read_text().split("\n")
@@ -164,8 +167,9 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     seen = (tmp_path / "env").read_text()
     # An API key in the environment would make the program bill that key, not the signed-in plan,
     # while booktrans reported $0.
-    assert "ANTHROPIC_API_KEY" not in seen and "CLAUDE_CODE_USE_BEDROCK" not in seen and "PATH=" in seen
-    assert (c.text, c.prompt_tokens, c.completion_tokens, c.cost_usd) == ("Xin chào", 12, 3, 0.0)
+    assert "PATH=" in seen and "CLAUDE_CODE_OAUTH_TOKEN=plan-sign-in" in seen
+    assert not any(n in seen for n in ("ANTHROPIC_", "CLAUDE_CODE_USE_"))
+    assert (c.text, c.prompt_tokens, c.completion_tokens, c.cost_usd) == ("Xin chào", 117, 3, 0.0)
 
 
 def test_claude_plan_nonzero_exit_is_an_error(tmp_path):

@@ -1,5 +1,7 @@
 """Intent: the command line enforces the book's money ceiling and prices only what it will translate
 (captain's words: quote and ceiling before and during a run; DISS-3 spec: 'trần tiền mỗi cuốn')."""
+from pathlib import Path
+
 import pytest
 
 from alice_text import P1, P2
@@ -38,6 +40,14 @@ def test_quote_after_a_partial_run_prices_the_whole_book_not_the_stored_pages(en
     assert "2 request(s)" in capsys.readouterr().out
     assert cli.main(["quote", pdf, *work]) == 0
     assert "3 request(s)" in capsys.readouterr().out
+
+
+def test_trial_spending_counts_toward_the_books_ceiling(env):
+    from booktrans.cache import Cache
+
+    work, pdf = env
+    assert cli.main(["trial", pdf, *work, "--models", "deepseek:deepseek-flash,deepseek:deepseek-v4-pro"]) == 0
+    assert Cache(Path(work[1]) / "cache.sqlite").spent() > 0
 
 
 def test_quote_before_prepare_reads_the_book_instead_of_a_traceback(env, capsys):

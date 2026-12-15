@@ -213,6 +213,37 @@ def test_ceiling_counts_what_the_book_was_billed_in_earlier_runs(standin, tmp_pa
     assert second.spent_before_usd == 3.0 and second.book_cost_usd == 4.0 and second.replaced == second.total
 
 
+def test_money_spent_on_the_glossary_shows_up_in_the_next_runs_total(standin, tmp_path):
+    book = bk.Book(tmp_path / "b.pdf", tmp_path / "work", PAIR)
+    book.work.mkdir()
+    book.paragraphs_file.write_text('{"paragraphs": ["The White Rabbit ran."]}')
+    _, cost = bk.build_glossary(book, DeepSeekProvider(api_key="k", base_url=standin.url))
+    r = BookTranslator(DeepSeekProvider(api_key="k", base_url=standin.url), book.cache, PAIR).run(PARAS[:1])
+    assert cost > 0 and r.spent_before_usd == pytest.approx(cost)
+
+
+def test_a_finished_book_over_its_ceiling_can_still_be_exported_again_from_the_cache(standin, tmp_path):
+    from dataclasses import replace
+
+    def billing():
+        p = DeepSeekProvider(api_key="k", base_url=standin.url)
+        real = p.complete
+        p.complete = lambda s, u: replace(real(s, u), cost_usd=1.0)
+        return BookTranslator(p, Cache(tmp_path / "c.sqlite"), PAIR, workers=1, max_usd=3.5)
+
+    first = billing().run(PARAS)  # the last answer takes the book to $4, a little over the ceiling
+    assert first.book_cost_usd == 4.0 and not first.stopped_by_ceiling
+    again = billing().run(PARAS)  # same command for another export format: nothing left to pay
+    assert again.cache_hits == 4 and again.requests == 0
+
+
+def test_a_free_model_is_not_stopped_by_money_the_book_already_spent(tmp_path):
+    cache = Cache(tmp_path / "c.sqlite")
+    cache.add_spend(3.0)  # paid earlier with another model; the Claude plan costs no money
+    r = BookTranslator(Stub(lambda user: "Xin chào các bạn."), cache, PAIR, workers=1, max_usd=1.0).run(SENTENCES[:3])
+    assert r.replaced == 3 and not r.stopped_by_ceiling
+
+
 def test_a_missing_key_stops_before_anything_is_sent_and_says_why(standin, tmp_path):
     bt = BookTranslator(DeepSeekProvider(api_key=None, base_url=standin.url), Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
     with pytest.raises(ProviderRejected, match="booktrans keys set deepseek"):

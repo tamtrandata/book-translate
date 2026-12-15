@@ -53,7 +53,6 @@ class Result:
         return self.replaced / self.total if self.total else 1.0
 
 
-@dataclass(frozen=True)
 class CeilingReached(Exception):
     """The money ceiling is spent: not a provider fault, so it is neither flagged nor counted as a failure."""
 
@@ -72,6 +71,7 @@ class BookTranslator:
         self.provider, self.cache, self.pair = provider, cache, pair
         self.genre, self.glossary, self.workers, self.max_usd = genre, glossary, workers, max_usd
         self._lock = threading.Lock()
+        self._free = False
 
     def _context(self, units: list[Unit], i: int) -> list[str]:
         prev = units[max(0, i - prompts.CONTEXT_PARAGRAPHS):i]
@@ -103,7 +103,10 @@ class BookTranslator:
         units, reqs = self.plan(paragraphs)
         quote = self.quote(paragraphs)
         spent = self.cache.spent()
-        if self.max_usd is not None and spent + quote.usd > self.max_usd:
+        price = self.provider.price()
+        self._free = price.input == 0 and price.output == 0  # the Claude plan: no money to ceiling
+        # A run with nothing to pay (all cached, or a free model) is never refused for money already spent.
+        if self.max_usd is not None and quote.usd > 0 and spent + quote.usd > self.max_usd:
             raise OverCeiling(quote, self.max_usd, spent)
         result = Result(total=len(paragraphs), spent_before_usd=spent)
         state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": ""}
@@ -117,7 +120,7 @@ class BookTranslator:
                 with self._lock:
                     if units[i].text not in dropcap_letters:
                         result.translations[units[i].text] = units[i].text
-                    elif not units[i].dropcap:
+                    else:
                         result.flags.append(Flag(units[i].text, "", [Issue(
                             "blanked", "warn", "a lone letter that is a drop cap elsewhere in the book: "
                             "BabelDOC maps text to one answer, so this one is erased too")], False))
@@ -167,7 +170,7 @@ class BookTranslator:
 
     def _call(self, system: str, user: str, result: Result) -> tuple[str, int, int]:
         with self._lock:
-            if self.max_usd is not None and result.book_cost_usd >= self.max_usd:
+            if self.max_usd is not None and not self._free and result.book_cost_usd >= self.max_usd:
                 result.stopped_by_ceiling = True
                 raise CeilingReached()
         completion = self.provider.complete(system, user)

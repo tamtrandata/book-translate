@@ -30,13 +30,11 @@ class Quote:
     prompt_tokens: int
     completion_tokens: int
     usd: float
-    note: str = ""
 
     def line(self) -> str:
         return (
             f"{self.model}: {self.requests} request(s), {self.cached} already cached, "
             f"~{self.prompt_tokens} prompt + ~{self.completion_tokens} output tokens, ~${self.usd:.2f}"
-            + (f" ({self.note})" if self.note else "")
         )
 
 

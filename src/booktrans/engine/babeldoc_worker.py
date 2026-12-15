@@ -11,7 +11,6 @@ import asyncio
 import json
 import logging
 import sys
-import time
 from pathlib import Path
 
 
@@ -82,7 +81,6 @@ def run(job: dict) -> dict:
         only_include_translated_page=bool(job.get("pages")),  # partial runs yield only those pages
     )
     getattr(layout, "init_font_mapper", lambda _c: None)(config)
-    started = time.time()
     result = {}
 
     async def go():
@@ -94,8 +92,7 @@ def run(job: dict) -> dict:
                 result["mono"] = str(r.mono_pdf_path) if r.mono_pdf_path else None
 
     asyncio.run(go())
-    return {"collected": collected, "missing": missing, "mono": result.get("mono"),
-            "seconds": time.time() - started}
+    return {"collected": collected, "missing": missing, "mono": result.get("mono")}
 
 
 def main() -> None:

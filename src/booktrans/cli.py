@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("translate", help="translate and export")
     _common(t)
     _model(t)
-    t.add_argument("--max-usd", type=float, help="refuse or stop above this amount")
+    t.add_argument("--max-usd", type=float, help="ceiling for the whole book: everything billed to this work folder, earlier runs, glossary and trials included")
     t.add_argument("--workers", type=int, default=4)
     t.add_argument("--formats", default="full,print", help="comma list of full, print, side-by-side")
     t.add_argument("--out", default="out")
@@ -124,8 +124,9 @@ def _dispatch(args) -> int:
     elif args.cmd == "glossary":
         if args.action == "extract":
             bk.ensure_prepared(book, engine, args.pages)
-            g = bk.build_glossary(book, make_provider(args.model))
-            print(f"{len(g.entries)} entries written to {book.glossary_file}. Review it, then run: booktrans glossary approve")
+            g, cost = bk.build_glossary(book, make_provider(args.model))
+            print(f"{len(g.entries)} entries written to {book.glossary_file} (cost ${cost:.4f}, counted toward the book's ceiling). "
+                  "Review it, then run: booktrans glossary approve")
         else:
             from .glossary import Glossary
             g = Glossary.load(book.glossary_file)
@@ -174,6 +175,10 @@ def _dispatch(args) -> int:
         engine_paragraphs = engine.extract(book.pdf, book.work, args.pages)
         providers = [make_provider(s) for s in args.models.split(",")]
         cols = run_trial(engine_paragraphs, providers, book.pair, book.work, genre=args.genre)
+        ledger = book.cache  # a trial is money spent on this book, so --max-usd counts it
+        for c in cols:
+            ledger.add_spend(c.cost_usd)
+        ledger.close()
         out = book.work / "trial.html"
         write_report(engine_paragraphs, cols, out)
         for c in cols:
