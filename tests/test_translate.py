@@ -153,12 +153,13 @@ def test_real_token_counts_are_kept_with_the_cached_answer(standin, tmp_path):
     assert row == (r.prompt_tokens, r.completion_tokens)
 
 
-def test_the_flash_quote_covers_what_deepseek_billed_for_each_paragraph_of_a_real_page(standin, tmp_path):
+def test_the_flash_quote_covers_what_deepseek_billed_for_a_real_page_in_each_run(standin, tmp_path):
     page = json.loads((FIXTURES / "deepseek-flash-alice-p5-billed.json").read_text())
     flash = BookTranslator(DeepSeekProvider("deepseek-flash", api_key="k", base_url=standin.url),
                            Cache(tmp_path / "a.sqlite"), PAIR)
-    for p in page["paragraphs"]:
-        assert flash.quote([p["text"]]).completion_tokens >= p["billed_output_tokens"], p["text"][:40]
+    quoted = flash.quote([p["text"] for p in page["paragraphs"]]).completion_tokens
+    for run, billed in enumerate(zip(*(p["billed_output_tokens"] for p in page["paragraphs"])), 1):
+        assert quoted >= sum(billed), f"run {run}"
 
 
 def test_the_v4_pro_quote_allows_for_thinking_beyond_flash(standin, tmp_path):

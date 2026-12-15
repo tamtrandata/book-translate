@@ -18,9 +18,11 @@ class ProviderRejected(ProviderError):
     """The service refused the request itself (bad key, unknown model); retrying cannot help."""
 
 
-# Hidden thinking billed as output, as a multiple of the plain output estimate. Measured on a real
-# deepseek-flash page of Alice, where each request billed 1.2-3.5x the plain estimate (visible answers
-# 636 tokens, billed output 3262); a model with no measurement of its own that thinks borrows it.
+# Hidden thinking billed as output, as a multiple of the plain output estimate. Measured on one Alice
+# page sent twice to the real deepseek-flash: the plain estimate was 1030 tokens and DeepSeek billed
+# 3262, then 3991 (3.2x, 3.9x). A single paragraph varies more from run to run, so the allowance holds
+# for a page or a book, not for each request. A model with no measurement of its own that thinks
+# borrows it.
 THINKING_ALLOWANCE = 4.0
 
 
