@@ -21,10 +21,14 @@ PEAK_PRICES = {
 }
 MODELS = tuple(PEAK_PRICES)
 
-# deepseek-v4-pro thinks before answering and bills the thinking as output. Same three Alice paragraphs
-# cost 19x on v4-pro against 3.3-4.4x in list price, i.e. about 8x the answer tokens in thinking.
-# An estimate: the quote is printed next to the billed cost after every run so it can be judged.
-OUTPUT_FACTORS = {"deepseek-flash": 1.0, "deepseek-v4-pro": 8.0}
+# Both models think before answering unless told not to, and DeepSeek bills the thinking as output.
+# How many times the plain output estimate a quote allows, from real runs:
+# - deepseek-flash: on Alice page 5 each request billed 1.2-3.5x the plain estimate (visible answers
+#   636 tokens, billed output 3262), so 4.
+# - deepseek-v4-pro: the same three short Alice paragraphs cost 19.1x flash at 3.3x its output price,
+#   i.e. about 6x flash's output tokens, so 6 x 4 = 24. Not yet measured on a whole page.
+# The quote is printed next to the billed cost after every run so it can be judged.
+OUTPUT_FACTORS = {"deepseek-flash": 4.0, "deepseek-v4-pro": 24.0}
 
 # Full price in these Vietnam-time windows on weekdays; half price at every other hour
 # and all weekend (approved plan: "giảm 50% ngoài giờ 8–11h và 13–17h").

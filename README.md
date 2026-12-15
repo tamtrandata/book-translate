@@ -18,6 +18,11 @@ signed-in official `claude -p`. Every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` vari
 started with, so those cannot move it off the plan. An `apiKeyHelper` in your own Claude settings still takes priority over the
 sign-in; remove it if you want the plan used.
 
+Both DeepSeek models think before answering and DeepSeek bills the thinking as output, so a quote
+for them allows for it: up to 4x the plain estimate for `deepseek-flash`, measured on a real page, and
+24x for `deepseek-v4-pro`, worked out from short paragraphs only. Every run prints the billed cost next
+to the quote.
+
 `--max-usd` is the ceiling for the whole book: money billed by earlier runs of the same work folder counts
 toward it, so to continue a stopped run set it above the total printed, not above the extra.
 

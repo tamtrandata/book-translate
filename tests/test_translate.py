@@ -1,4 +1,7 @@
 """Intent: context, glossary, cache + resume, quote and money ceiling, trial (captain's words; DISS-3 spec)."""
+import json
+from pathlib import Path
+
 import pytest
 
 from alice_text import P1, P2, SPLIT_A, SPLIT_B_LOWER
@@ -12,6 +15,7 @@ from booktrans.quote import OverCeiling
 from booktrans.translate import BookTranslator
 from booktrans.trial import run_trial
 
+FIXTURES = Path(__file__).parent / "fixtures"
 PAIR = parse_pair("en-vi")
 PARAS = [P1, P2, SPLIT_A, SPLIT_B_LOWER, "The Rabbit-Hole went straight on like a tunnel for some way."]
 
@@ -149,14 +153,21 @@ def test_real_token_counts_are_kept_with_the_cached_answer(standin, tmp_path):
     assert row == (r.prompt_tokens, r.completion_tokens)
 
 
-def test_reasoning_model_quote_allows_for_the_thinking_it_bills(standin, tmp_path):
+def test_the_flash_quote_covers_what_deepseek_billed_for_each_paragraph_of_a_real_page(standin, tmp_path):
+    page = json.loads((FIXTURES / "deepseek-flash-alice-p5-billed.json").read_text())
+    flash = BookTranslator(DeepSeekProvider("deepseek-flash", api_key="k", base_url=standin.url),
+                           Cache(tmp_path / "a.sqlite"), PAIR)
+    for p in page["paragraphs"]:
+        assert flash.quote([p["text"]]).completion_tokens >= p["billed_output_tokens"], p["text"][:40]
+
+
+def test_the_v4_pro_quote_allows_for_thinking_beyond_flash(standin, tmp_path):
     flash = BookTranslator(DeepSeekProvider("deepseek-flash", api_key="k", base_url=standin.url),
                            Cache(tmp_path / "a.sqlite"), PAIR)
     pro = BookTranslator(DeepSeekProvider("deepseek-v4-pro", api_key="k", base_url=standin.url),
                          Cache(tmp_path / "b.sqlite"), PAIR)
-    qf, qp = flash.quote(PARAS), pro.quote(PARAS)
-    assert qp.completion_tokens == 8 * qf.completion_tokens
-    assert qp.usd / qf.usd > 8  # observed on real runs: 19x billed for list prices 3.3-4.4x apart
+    # Three Alice paragraphs sent to both models for real: v4-pro cost 19.1x flash at 3.3x its output price.
+    assert pro.quote(PARAS).completion_tokens >= 19.1 / 3.3 * flash.quote(PARAS).completion_tokens
 
 
 class FakeEngine:
