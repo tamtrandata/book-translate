@@ -1,0 +1,544 @@
+"""The local web server: JSON API plus one static page, bound to this computer only.
+
+Three guards keep other websites open in the same browser away from it: the Host header must name this
+server (a rebinding attack arrives with another host), a request that carries an Origin must come from this
+page, and every change needs the token printed into the page when it was served. API keys go in, never out.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import re
+import secrets as token_source
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .. import book as bk
+from .. import review
+from ..cache import Cache
+from ..engine.babeldoc_engine import BabelDocEngine
+from ..glossary import KINDS, Entry, Glossary
+from ..languages import GENRES, SUPPORTED_PAIRS
+from ..providers import make_provider
+from ..providers.base import ProviderError
+from ..providers.claude_cli import MODELS as CLAUDE_MODELS
+from ..providers.deepseek import MODELS as DEEPSEEK_MODELS
+from ..providers.openrouter import fetch_models
+from ..quote import OverCeiling
+from ..secrets import PROVIDERS_WITH_KEYS, delete_key, get_key, redact, set_key
+from . import connection
+from .jobs import Busy, Job, Jobs
+from .library import BookRefused, Library, Settings, MAX_PDF_BYTES
+
+STATIC = Path(__file__).parent / "static"
+PAGES_PATTERN = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MODEL_LIST_SECONDS = 600
+
+
+class Refused(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+class App:
+    def __init__(self, library: Library | None = None, engine_factory=BabelDocEngine):
+        self.library = library or Library()
+        self.engine_factory = engine_factory
+        self.jobs = Jobs()
+        self.token = token_source.token_urlsafe(24)
+        self.hosts: set[str] = set()
+        self._models: tuple[float, list] | None = None
+
+    # -- helpers -------------------------------------------------------------------------------
+
+    def entry(self, book_id: str):
+        try:
+            return self.library.get(book_id)
+        except KeyError:
+            raise Refused(404, "Không có cuốn sách này.") from None
+
+    def engine(self, entry):
+        return self.engine_factory(entry.book.pair)
+
+    def provider(self, spec: str):
+        name = spec.partition(":")[0]
+        try:
+            provider = make_provider(spec)
+        except ValueError as exc:
+            raise Refused(400, str(exc)) from None
+        if name in PROVIDERS_WITH_KEYS and not get_key(name):
+            raise Refused(400, f"Chưa có khóa API {name}. Nhập khóa ở mục Khóa API rồi thử kết nối.")
+        return provider
+
+    def book_json(self, entry) -> dict:
+        book = entry.book
+        work = book.work
+        cache = work / "cache.sqlite"
+        spent = 0.0
+        if cache.exists():
+            ledger = Cache(cache)
+            try:
+                spent = ledger.spent()
+            finally:
+                ledger.close()
+        mono = entry.out / f"{book.pdf.stem}.{book.pair.dst}.pdf"
+        glossary = None
+        if book.glossary_file.exists():
+            g = Glossary.load(book.glossary_file)
+            glossary = {"approved": g.approved, "entries": len(g.entries)}
+        job = self.jobs.latest(entry.id)
+        report = work / "layout-report.json"
+        return {
+            "id": entry.id, "name": entry.meta["name"], "pair": entry.meta["pair"], "pages": entry.meta["pages"],
+            "settings": entry.meta["settings"], "prepared": book.paragraphs_file.exists(),
+            "translated": (work / "translations.json").exists() and mono.exists(), "spent_usd": spent,
+            "glossary": glossary, "job": job.to_json() if job else None,
+            "files": sorted(p.name for p in entry.out.glob("*.pdf")) if entry.out.exists() else [],
+            "rev": mono.stat().st_mtime_ns if mono.exists() else 0,
+            "layout": json.loads(report.read_text()) if report.exists() else None,
+        }
+
+    def openrouter_models(self, query: str) -> list[dict]:
+        now = time.time()
+        if self._models is None or now - self._models[0] > MODEL_LIST_SECONDS:
+            import os
+
+            from ..providers.openrouter import BASE_URL
+
+            try:
+                self._models = (now, fetch_models(base_url=os.environ.get("BOOKTRANS_OPENROUTER_URL") or BASE_URL))
+            except ProviderError as exc:
+                raise Refused(502, str(exc)) from None
+        found = [m for m in self._models[1] if query.lower() in m.id.lower() or query.lower() in m.name.lower()]
+        return [{"id": m.id, "name": m.name, "input": m.price.input, "output": m.price.output,
+                 "context": m.context_length, "thinks": m.thinks} for m in found[:100]]
+
+    # -- reads ---------------------------------------------------------------------------------
+
+    def state(self) -> dict:
+        running = self.jobs.running()
+        return {
+            "pairs": list(SUPPORTED_PAIRS), "genres": sorted(GENRES),
+            "models": {"deepseek": [f"deepseek:{m}" for m in DEEPSEEK_MODELS],
+                       "claude": [f"claude:{m}" for m in CLAUDE_MODELS]},
+            "keys": {p: bool(get_key(p)) for p in PROVIDERS_WITH_KEYS},
+            "books": [self.book_json(e) for e in self.library.list()],
+            "busy": running.to_json() if running else None,
+        }
+
+    def quote(self, entry) -> dict:
+        book = entry.book
+        if not book.paragraphs_file.exists():
+            raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
+        s = entry.meta["settings"]
+        provider = self.provider(s["model"])
+        try:
+            q = bk.quote(book, provider, s["genre"])
+        except bk.GlossaryNotApproved:
+            raise Refused(409, "Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
+        ledger = book.cache
+        try:
+            spent = ledger.spent()
+        finally:
+            ledger.close()
+        ceiling = s["max_usd"]
+        return {"line": q.line(), "model": q.model, "requests": q.requests, "cached": q.cached, "usd": q.usd,
+                "thinking": q.thinking, "prompt_tokens": q.prompt_tokens, "completion_tokens": q.completion_tokens,
+                "spent_usd": spent, "ceiling_usd": ceiling,
+                "over_ceiling": bool(ceiling is not None and q.usd > 0 and spent + q.usd > ceiling)}
+
+    # -- jobs ----------------------------------------------------------------------------------
+
+    def start_prepare(self, entry) -> Job:
+        def work(job: Job) -> None:
+            job.stage = "Đọc sách"
+            book, engine = entry.book, self.engine(entry)
+            bk.ensure_prepared(book, engine, None)
+            review.locations(book, engine)
+
+        return self.jobs.start("prepare", entry.id, work)
+
+    def start_translate(self, entry) -> Job:
+        s = entry.meta["settings"]
+        provider = self.provider(s["model"])
+        formats = ["print"] if s["mode"] == "bilingual" and s["layout"] == "print" else \
+                  ["side-by-side"] if s["mode"] == "bilingual" else []
+        if not entry.book.paragraphs_file.exists():
+            raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
+
+        def work(job: Job) -> None:
+            book, engine = entry.book, self.engine(entry)
+            job.stage = "Dịch"
+            try:
+                result = bk.translate(book, provider, genre=s["genre"], workers=4, max_usd=s["max_usd"],
+                                      progress=job.progress, cancelled=job.cancel.is_set)
+            except bk.GlossaryNotApproved:
+                raise RuntimeError("Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
+            job.result = {"replaced": result.replaced, "total": result.total, "requests": result.requests,
+                          "cache_hits": result.cache_hits, "cost_usd": result.cost_usd,
+                          "book_cost_usd": result.book_cost_usd, "flagged": len(result.flags)}
+            if result.cancelled:
+                job.state, job.message = "cancelled", "Đã dừng. Phần đã dịch được giữ lại; bấm Dịch để làm tiếp."
+                return
+            if result.stopped_by_ceiling:
+                job.state = "stopped"
+                job.message = (f"Dừng vì chạm trần ${s['max_usd']:.2f} cho cả cuốn: đã tốn ${result.book_cost_usd:.4f}, "
+                               f"còn {result.skipped} đoạn chưa dịch và chưa dựng PDF. Nâng trần cao hơn tổng đã tốn "
+                               f"(không phải mức tốn thêm) rồi dịch tiếp; phần đã dịch lấy từ bộ nhớ đệm.")
+                return
+            job.stage = "Dựng PDF"
+            outputs = bk.render_outputs(book, engine, entry.out, formats)
+            job.result["files"] = sorted(p.name for p in outputs.values())
+
+        return self.jobs.start("translate", entry.id, work)
+
+    def start_glossary_extract(self, entry, replace: bool) -> Job:
+        book = entry.book
+        if not book.paragraphs_file.exists():
+            raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
+        if book.glossary_file.exists() and Glossary.load(book.glossary_file).entries and not replace:
+            raise Refused(409, "Đã có bảng tên; trích lại sẽ ghi đè phần bạn đã sửa.")
+        provider = self.provider(entry.meta["settings"]["model"])
+
+        def work(job: Job) -> None:
+            job.stage = "Trích bảng tên"
+            g, cost = bk.build_glossary(book, provider)
+            job.result = {"entries": len(g.entries), "cost_usd": cost}
+
+        return self.jobs.start("glossary", entry.id, work)
+
+    def start_trial(self, entry, models: list[str], pages: str) -> Job:
+        if not 2 <= len(models) <= 4:
+            raise Refused(400, "Dịch thử so sánh từ 2 đến 4 model.")
+        if not PAGES_PATTERN.fullmatch(pages):
+            raise Refused(400, "Số trang phải có dạng 5-7 hoặc 1,3,5.")
+        for spec in models:
+            self.provider(spec)
+        s = entry.meta["settings"]
+
+        def work(job: Job) -> None:
+            job.stage = "Dịch thử"
+            cols = bk.trial(entry.book, self.engine(entry), models, pages, s["genre"])
+            job.result = {"models": [{"model": c.model, "cost_usd": c.cost_usd, "flagged": c.flagged, "error": c.error}
+                                     for c in cols]}
+
+        return self.jobs.start("trial", entry.id, work)
+
+    def start_rebuild(self, entry, page: int) -> Job:
+        mono = entry.out / f"{entry.book.pdf.stem}.{entry.book.pair.dst}.pdf"
+        if not mono.exists():
+            raise Refused(409, "Chưa dịch và dựng xong cả cuốn nên chưa dựng lại từng trang được.")
+        if not 1 <= page <= entry.meta["pages"]:
+            raise Refused(400, "Trang không có trong sách.")
+
+        def work(job: Job) -> None:
+            job.stage = f"Dựng lại trang {page}"
+            outputs = review.rebuild_page(entry.book, self.engine(entry), entry.out, page)
+            job.result = {"page": page, "files": sorted(p.name for p in outputs.values())}
+
+        return self.jobs.start("rebuild", entry.id, work)
+
+    # -- writes --------------------------------------------------------------------------------
+
+    def save_settings(self, entry, data: dict) -> dict:
+        try:
+            clean = Settings.clean({**entry.meta["settings"], **data})
+            if data.get("genre") == "":
+                clean["genre"] = None
+            if clean["genre"] is not None and clean["genre"] not in GENRES:
+                raise ValueError(f"thể loại phải là một trong: {', '.join(sorted(GENRES))}")
+            make_provider(clean["model"])
+        except (ValueError, TypeError) as exc:
+            raise Refused(400, str(exc)) from None
+        entry.meta["settings"] = clean
+        entry.save()
+        return clean
+
+    def save_glossary(self, entry, data: dict) -> dict:
+        entries = []
+        for item in data.get("entries", []):
+            source, target = str(item.get("source", "")).strip(), str(item.get("target", "")).strip()
+            kind = item.get("kind", "name")
+            if not source or not target:
+                raise Refused(400, "Mỗi dòng cần cả cột gốc và cột dịch.")
+            if kind not in KINDS:
+                raise Refused(400, f"Loại phải là một trong: {', '.join(KINDS)}.")
+            entries.append(Entry(source, target, kind, str(item.get("note", "")).strip()))
+        g = Glossary(bool(data.get("approved")), entries)
+        entry.book.work.mkdir(parents=True, exist_ok=True)
+        g.save(entry.book.glossary_file)
+        return {"approved": g.approved, "entries": len(entries)}
+
+    def export(self, entry, layout: str) -> dict:
+        from ..export import export_print, export_side_by_side
+
+        book = entry.book
+        mono = entry.out / f"{book.pdf.stem}.{book.pair.dst}.pdf"
+        if not mono.exists():
+            raise Refused(409, "Chưa có bản dịch để xuất.")
+        if layout == "print":
+            path = entry.out / f"{book.pdf.stem}.{book.pair}.print.pdf"
+            export_print(book.pdf, mono, path)
+        elif layout == "side-by-side":
+            path = entry.out / f"{book.pdf.stem}.{book.pair}.side-by-side.pdf"
+            export_side_by_side(book.pdf, mono, path)
+        else:
+            raise Refused(400, "Kiểu xuất phải là print hoặc side-by-side.")
+        return {"file": path.name}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: "LocalServer"
+    protocol_version = "HTTP/1.0"  # one request per connection: a refused upload leaves no unread body behind
+
+    def log_message(self, *args) -> None:  # the terminal belongs to the owner; request lines would bury its messages
+        pass
+
+    # -- plumbing ------------------------------------------------------------------------------
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, payload) -> None:
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def _guard(self, mutating: bool) -> None:
+        app = self.server.app
+        if self.headers.get("Host", "") not in app.hosts:
+            raise Refused(403, "Host không hợp lệ.")
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in {f"http://{h}" for h in app.hosts}:
+            raise Refused(403, "Yêu cầu đến từ trang web khác.")
+        if mutating and not hmac.compare_digest(self.headers.get("X-Booktrans-Token", ""), app.token):
+            raise Refused(403, "Thiếu mã phiên; tải lại trang.")
+
+    def _body(self, limit: int = MAX_JSON_BYTES) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > limit:
+            raise Refused(413, "Dữ liệu gửi lên quá lớn.")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            raise Refused(400, "Dữ liệu gửi lên không phải JSON.") from None
+        if not isinstance(data, dict):
+            raise Refused(400, "Dữ liệu gửi lên phải là một đối tượng JSON.")
+        return data
+
+    def _handle(self, method: str) -> None:
+        url = urlsplit(self.path)
+        path, query = url.path, parse_qs(url.query)
+        try:
+            self._guard(method != "GET")
+            self._route(method, path, query)
+        except Refused as exc:
+            self._json(exc.status, {"error": exc.message})
+        except Busy as exc:
+            self._json(409, {"error": str(exc)})
+        except (BookRefused, review.EditRefused, ValueError, ProviderError) as exc:
+            self._json(400, {"error": redact(str(exc))})
+        except KeyError:
+            self._json(404, {"error": "Không tìm thấy."})
+        except Exception as exc:  # the page shows the reason instead of a dropped connection
+            self._json(500, {"error": redact(f"Lỗi bên trong: {exc}")})
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    # -- routes --------------------------------------------------------------------------------
+
+    def _route(self, method: str, path: str, query: dict) -> None:
+        app = self.server.app
+        if method == "GET" and path == "/":
+            page = (STATIC / "index.html").read_text().replace("__TOKEN__", app.token)
+            return self._send(200, page.encode(), "text/html; charset=utf-8")
+        if method == "GET" and path == "/favicon.ico":
+            return self._send(204, b"", "image/x-icon")
+        if not path.startswith("/api/"):
+            raise Refused(404, "Không tìm thấy.")
+        parts = [unquote(p) for p in path[5:].split("/")]
+        route = (method, parts[0], len(parts))
+
+        if route == ("GET", "state", 1):
+            return self._json(200, app.state())
+        if route == ("GET", "openrouter-models", 1):
+            return self._json(200, app.openrouter_models(query.get("q", [""])[0]))
+        if parts[0] == "keys" and len(parts) >= 2:
+            provider = parts[1]
+            if provider not in PROVIDERS_WITH_KEYS:
+                raise Refused(404, "Nhà cung cấp này không dùng khóa API.")
+            if method == "PUT" and len(parts) == 2:
+                set_key(provider, str(self._body().get("key", "")))
+                return self._json(200, {"ok": True})
+            if method == "DELETE" and len(parts) == 2:
+                delete_key(provider)
+                return self._json(200, {"ok": True})
+        if method == "POST" and parts[0] == "connection" and len(parts) == 2 and parts[1] in connection.TESTS:
+            return self._json(200, connection.TESTS[parts[1]]())
+        if method == "GET" and parts[0] == "jobs" and len(parts) == 2:
+            return self._json(200, app.jobs.get(parts[1]).to_json())
+        if method == "POST" and parts[0] == "jobs" and len(parts) == 3 and parts[2] == "cancel":
+            app.jobs.get(parts[1]).cancel.set()
+            return self._json(200, {"ok": True})
+        if parts[0] == "books":
+            return self._books(method, parts[1:], query)
+        raise Refused(404, "Không tìm thấy.")
+
+    def _upload(self, query: dict) -> None:
+        app = self.server.app
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 < length <= MAX_PDF_BYTES:
+            raise Refused(413, "Tệp PDF trống hoặc lớn hơn 400 MB.")
+        name = query.get("name", ["book.pdf"])[0]
+        pair = query.get("pair", ["en-vi"])[0]
+        app.library.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=app.library.root, suffix=".upload", delete=False) as tmp:
+            left = length
+            while left:
+                chunk = self.rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                tmp.write(chunk)
+                left -= len(chunk)
+        path = Path(tmp.name)
+        try:
+            entry = app.library.add(name, path, pair)
+        finally:
+            path.unlink(missing_ok=True)
+        job = app.start_prepare(entry)
+        self._json(200, {**app.book_json(entry), "job": job.to_json()})
+
+    def _books(self, method: str, parts: list[str], query: dict) -> None:
+        app = self.server.app
+        if not parts:
+            if method == "GET":
+                return self._json(200, [app.book_json(e) for e in app.library.list()])
+            if method == "POST":
+                return self._upload(query)
+        entry = app.entry(parts[0])
+        rest = parts[1:]
+        key = (method, rest[0] if rest else "", len(rest))
+        if key == ("GET", "", 0):
+            return self._json(200, app.book_json(entry))
+        if key == ("DELETE", "", 0):
+            if app.jobs.running() and app.jobs.running().book_id == entry.id:
+                raise Refused(409, "Sách đang có việc chạy; dừng việc đó trước.")
+            app.library.remove(entry.id)
+            return self._json(200, {"ok": True})
+        if key == ("PUT", "settings", 1):
+            return self._json(200, app.save_settings(entry, self._body()))
+        if key == ("POST", "prepare", 1):
+            return self._json(200, app.start_prepare(entry).to_json())
+        if key == ("POST", "quote", 1):
+            return self._json(200, app.quote(entry))
+        if key == ("POST", "translate", 1):
+            return self._json(200, app.start_translate(entry).to_json())
+        if key == ("GET", "glossary", 1):
+            g = Glossary.load(entry.book.glossary_file) if entry.book.glossary_file.exists() else None
+            return self._json(200, None if g is None else {"approved": g.approved, "kinds": list(KINDS),
+                                                           "entries": [vars(e) for e in g.entries]})
+        if key == ("PUT", "glossary", 1):
+            return self._json(200, app.save_glossary(entry, self._body()))
+        if key == ("POST", "glossary-extract", 1):
+            return self._json(200, app.start_glossary_extract(entry, bool(self._body().get("replace"))).to_json())
+        if key == ("POST", "trial", 1):
+            body = self._body()
+            return self._json(200, app.start_trial(entry, list(body.get("models", [])), str(body.get("pages", ""))).to_json())
+        if key == ("GET", "trial", 1):
+            path = entry.book.work / "trial.json"
+            return self._json(200, json.loads(path.read_text()) if path.exists() else None)
+        if key == ("GET", "review", 2):
+            return self._review(entry, rest[1])
+        if key == ("GET", "flagged-pages", 1):
+            return self._json(200, review.flagged_pages(entry.book, app.engine(entry))
+                              if entry.book.paragraphs_file.exists() else [])
+        if key == ("PUT", "paragraph", 1):
+            body = self._body()
+            issues = review.save_edit(entry.book, str(body.get("source", "")), str(body.get("translation", "")))
+            return self._json(200, {"issues": issues})
+        if key == ("POST", "rebuild", 1):
+            return self._json(200, app.start_rebuild(entry, int(self._body().get("page", 0))).to_json())
+        if key == ("POST", "export", 1):
+            return self._json(200, app.export(entry, str(self._body().get("layout", ""))))
+        if method == "GET" and rest[:1] == ["page"] and len(rest) == 3:
+            return self._page_image(entry, int(rest[1]), rest[2])
+        if method == "GET" and rest[:1] == ["files"] and len(rest) == 2:
+            return self._download(entry, rest[1])
+        raise Refused(404, "Không tìm thấy.")
+
+    def _review(self, entry, page: str) -> None:
+        app = self.server.app
+        if not entry.book.paragraphs_file.exists():
+            raise Refused(409, "Sách chưa đọc xong.")
+        self._json(200, review.page_view(entry.book, app.engine(entry), entry.out, int(page)))
+
+    def _page_image(self, entry, page: int, which: str) -> None:
+        if which == "orig.png":
+            pdf = entry.pdf
+        elif which == "trans.png":
+            pdf = entry.out / f"{entry.book.pdf.stem}.{entry.book.pair.dst}.pdf"
+            if not pdf.exists():
+                raise Refused(404, "Chưa có bản dịch.")
+        else:
+            raise Refused(404, "Không tìm thấy.")
+        self._send(200, review.page_png(pdf, page), "image/png")
+
+    def _download(self, entry, name: str) -> None:
+        listed = {p.name: p for p in entry.out.glob("*.pdf")} if entry.out.exists() else {}
+        if name not in listed:
+            raise Refused(404, "Không có tệp này.")
+        self._send(200, listed[name].read_bytes(), "application/pdf",
+                   {"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, app: App, port: int = 0):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.app = app
+        host, bound = self.server_address[:2]
+        app.hosts = {f"127.0.0.1:{bound}", f"localhost:{bound}"}
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+
+def serve(port: int = 8765, open_browser: bool = True) -> int:
+    server = LocalServer(App(), port)
+    print(f"booktrans đang chạy tại {server.url} (chỉ máy này truy cập được). Nhấn Ctrl-C để tắt.")
+    if open_browser:
+        import webbrowser
+
+        threading.Timer(0.5, webbrowser.open, args=(server.url,)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0

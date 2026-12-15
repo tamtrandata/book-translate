@@ -79,3 +79,16 @@ def test_opening_quote_goes_to_the_first_piece_of_its_block():
     ordered = reading_order(FULL, FULL_ASKED)
     k = [p.startswith("Would it be of any use") for p in ordered].index(True)
     assert ordered[k - 1] == '"'
+
+
+def test_each_alice_paragraph_is_located_on_its_page_with_the_box_of_its_text():
+    """The review screen marks a paragraph on the original page; pages are the ones printed in the fixture."""
+    from booktrans.engine.ordering import locate
+
+    ordered = reading_order(FIXTURE, ASKED)
+    where = {p[:12]: loc for p, loc in zip(ordered, locate(FIXTURE, ordered))}
+    assert where["Copyright, 1"].page == 1 and where["Alice in the"].page == 1
+    assert where["lice was beg"].page == 2 and where["waistcoat-po"].page == 3
+    assert where["A"].page == 2 and where["A"].box == where["lice was beg"].box  # the drop cap sits with its paragraph
+    x0, y0, x1, y1 = where["waistcoat-po"].box
+    assert (round(x0), round(y0), round(x1), round(y1)) == (40, 41, 230, 167)

@@ -39,6 +39,7 @@ class Result:
     cache_hits: int = 0
     cost_usd: float = 0.0
     stopped_by_ceiling: bool = False
+    cancelled: bool = False  # the owner stopped the run; finished paragraphs are in the cache
     skipped: int = 0  # paragraphs not sent because the ceiling stopped the run
     spent_before_usd: float = 0.0  # billed for this book by earlier runs
     prompt_tokens: int = 0  # billed counts as the provider reported them
@@ -67,8 +68,10 @@ class Request:
 
 class BookTranslator:
     def __init__(self, provider: Provider, cache: Cache, pair: Pair, *, genre: str | None = None,
-                 glossary: Glossary | None = None, workers: int = 4, max_usd: float | None = None):
+                 glossary: Glossary | None = None, workers: int = 4, max_usd: float | None = None,
+                 cancelled: Callable[[], bool] = lambda: False):
         self.provider, self.cache, self.pair = provider, cache, pair
+        self.cancelled = cancelled
         self.genre, self.glossary, self.workers, self.max_usd = genre, glossary, workers, max_usd
         self._lock = threading.Lock()
         self._free = False
@@ -130,6 +133,11 @@ class BookTranslator:
                     state["done"] += 1
                 return
             if state["fatal"] is not None:
+                return
+            if self.cancelled():
+                with self._lock:
+                    result.cancelled = True
+                    result.skipped += 1
                 return
             if result.stopped_by_ceiling:
                 with self._lock:

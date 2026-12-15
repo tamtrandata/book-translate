@@ -13,6 +13,19 @@ landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `bookt
     booktrans translate book.pdf --model claude:sonnet --max-usd 3 --formats full,print,side-by-side
     booktrans trial book.pdf --models deepseek:deepseek-flash,claude:sonnet --pages 5-7
 
+## Web app
+
+    booktrans serve            # opens http://127.0.0.1:8765 in your browser; reachable from this computer only
+
+Open a PDF with selectable text, choose a full translation or bilingual pages (print edition, or two pages side by
+side), pick a provider and model, read the quote against the ceiling for the whole book, and start. The page
+shows progress with a stop button, compares 2-4 models on a few pages, edits the names, terms and forms of address
+table, and enters API keys (stored outside the project, never shown again) with a Test button per provider.
+The review screen puts the original page beside the translated page, marks the paragraphs the checks flagged,
+lets you edit one paragraph and rebuilds only that page into the finished PDF and the bilingual file. Books live in
+`~/Library/Application Support/booktrans/library` (`BOOKTRANS_HOME` moves it). Only one job runs at a time.
+The page and its Vietnamese labels are static files in `src/booktrans/web`; the server uses only the standard library.
+
 Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (DeepSeek charges half outside 8-11h and 13-17h Vietnam time on weekdays and all weekend; `--offpeak` waits until the full-price window ends), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the
 signed-in official `claude -p`. Every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` variable is removed from the environment `claude` is
 started with, so those cannot move it off the plan. An `apiKeyHelper` in your own Claude settings still takes priority over the
@@ -29,6 +42,8 @@ toward it, so to continue a stopped run set it above the total printed, not abov
 
 You may sell a translation only of books out of copyright, under a licence that allows it, or whose
 translation rights you hold. This tool cannot check that for you.
+
+Hand edits from the review screen are kept in `edits.json` of the work folder and win over the model's text in every later render.
 
 Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on a real PDF (about 1.5 GB RAM).
 

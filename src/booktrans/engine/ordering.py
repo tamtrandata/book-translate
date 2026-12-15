@@ -9,7 +9,9 @@ covers, not the whole block.
 
 from __future__ import annotations
 
+import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
@@ -45,7 +47,8 @@ def _blocks(pdf: Path) -> list[_Block]:
     return out
 
 
-def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
+def _place(pdf: Path, paragraphs: list[str]):
+    """Where each located paragraph starts in the book's text stream; the blocks and a lookup come with it."""
     blocks = _blocks(pdf)
     stream = "".join(b.text for b in blocks)
     taken = bytearray(len(stream))  # characters of the stream a paragraph already covers
@@ -126,6 +129,11 @@ def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
         if i not in placed and p.strip() in OPENING_QUOTES and openers:
             placed[i] = openers.pop(0) - 0.5
 
+    return blocks, placed, block_at
+
+
+def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
+    _, placed, _ = _place(pdf, paragraphs)
     # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-offset key)
     # never serves as the anchor, so stray fragments cannot land between a big letter and its paragraph.
     keyed: list[tuple[float, int]] = []
@@ -140,3 +148,22 @@ def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
             key = last
         keyed.append((key, i))
     return [paragraphs[i] for _, i in sorted(keyed)]
+
+
+@dataclass(frozen=True)
+class Location:
+    page: int  # 1-based
+    box: tuple[float, float, float, float]  # the PDF text block the paragraph sits in, in points
+
+
+def locate(pdf: Path, paragraphs: list[str]) -> list[Location | None]:
+    """Page and block of each paragraph, in the order given (None where the text cannot be found)."""
+    blocks, placed, block_at = _place(pdf, paragraphs)
+    out: list[Location | None] = []
+    for i in range(len(paragraphs)):
+        if i not in placed:
+            out.append(None)
+            continue
+        b = block_at(math.ceil(placed[i]))  # a drop cap or opening quote sorts half a character early
+        out.append(Location(b.page + 1, b.box))
+    return out

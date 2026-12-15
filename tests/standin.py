@@ -49,6 +49,7 @@ def pseudo_vi(text: str, keep: set[str] = frozenset()) -> str:
 class StandIn:
     def __init__(self, models: dict | None = None):
         self.requests: list[dict] = []
+        self.valid_key: str | None = None  # when set, the account endpoints refuse any other key
         self.fail_next: list[int] = []  # HTTP status codes to return for the next calls, in order
         self.delay = 0.0
         self.models = models or {"data": []}
@@ -71,7 +72,13 @@ class StandIn:
                 self.wfile.write(body)
 
             def do_GET(self):
-                if self.path.endswith("/models"):
+                if self.path.endswith(("/user/balance", "/key")):
+                    # DeepSeek's balance and OpenRouter's key endpoints, which the Test button asks.
+                    if standin.valid_key and self.headers.get("Authorization") != f"Bearer {standin.valid_key}":
+                        self._send(401, {"error": "invalid key"})
+                    else:
+                        self._send(200, {"data": {}})
+                elif self.path.endswith("/models"):
                     self._send(200, standin.models)
                 else:
                     self._send(404, {})

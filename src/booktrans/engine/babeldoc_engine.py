@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..languages import Pair
 from .base import LayoutEngine
-from .ordering import reading_order
+from .ordering import locate, reading_order
 
 PINNED_VERSION = "0.8.2"
 
@@ -63,3 +63,6 @@ class BabelDocEngine(LayoutEngine):
         shutil.copyfile(mono, out_pdf)
 
 
+
+    def locate(self, pdf: Path, paragraphs: list[str]):
+        return [(loc.page, loc.box) if loc else None for loc in locate(pdf, paragraphs)]

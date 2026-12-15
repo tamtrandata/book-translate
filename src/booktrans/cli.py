@@ -18,7 +18,6 @@ from .providers.deepseek import seconds_until_offpeak
 from .providers.openrouter import fetch_models
 from .quote import OverCeiling
 from .secrets import delete_key, set_key
-from .trial import run_trial, write_report
 
 
 def _book(args) -> bk.Book:
@@ -52,6 +51,10 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("models", help="list OpenRouter models with prices")
     m.add_argument("provider", choices=["openrouter"])
     m.add_argument("--filter", default="")
+
+    sv = sub.add_parser("serve", help="open the web app on this computer")
+    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--no-browser", action="store_true")
 
     prep = sub.add_parser("prepare", help="read the PDF's paragraphs")
     _common(prep)
@@ -110,6 +113,10 @@ def _dispatch(args) -> int:
             delete_key(args.provider)
             print("Deleted.")
         return 0
+    if args.cmd == "serve":
+        from .web.server import serve
+
+        return serve(args.port, not args.no_browser)
     if args.cmd == "models":
         for m in fetch_models():
             if args.filter.lower() in m.id.lower():
@@ -173,15 +180,8 @@ def _dispatch(args) -> int:
         for k, v in out.items():
             print(f"{k}: {v}")
     elif args.cmd == "trial":
-        engine_paragraphs = engine.extract(book.pdf, book.work, args.pages)
-        providers = [make_provider(s) for s in args.models.split(",")]
-        cols = run_trial(engine_paragraphs, providers, book.pair, book.work, genre=args.genre)
-        ledger = book.cache  # a trial is money spent on this book, so --max-usd counts it
-        for c in cols:
-            ledger.add_spend(c.cost_usd)
-        ledger.close()
+        cols = bk.trial(book, engine, args.models.split(","), args.pages, args.genre)
         out = book.work / "trial.html"
-        write_report(engine_paragraphs, cols, out)
         for c in cols:
             print(f"{c.model}: ${c.cost_usd:.4f}, {c.flagged} flagged{' ERROR ' + c.error if c.error else ''}")
         print(f"comparison: {out}")

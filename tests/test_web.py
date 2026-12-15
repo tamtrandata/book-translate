@@ -1,0 +1,430 @@
+"""Intent: the local web app lets the owner open a book, pick mode and model, see the quote and ceiling,
+translate, review side by side, edit one paragraph and rebuild only that page, keep keys private, and export
+(captain's words in the giao-dien task; spec: DISS-3 plan, phần 2). The layout engine is a stand-in
+(tests/webfixtures.py); the provider is the local stand-in server; tests/test_e2e.py runs BabelDOC itself."""
+import json
+import os
+import stat
+import threading
+
+import httpx
+import pymupdf
+import pytest
+
+from booktrans import secrets
+from booktrans.web.library import Library
+from booktrans.web.server import App, LocalServer
+from webfixtures import FakeEngine, make_pdf, make_scan_pdf
+
+
+class Client:
+    def __init__(self, server):
+        self.server = server
+        self.http = httpx.Client(base_url=server.url, timeout=30)
+        self.headers = {"X-Booktrans-Token": server.app.token}
+
+    def call(self, method, path, body=None, headers=None, content=None):
+        h = {**self.headers, **(headers or {})}
+        r = self.http.request(method, "/api/" + path, json=body, content=content, headers=h)
+        return r
+
+    def ok(self, method, path, body=None):
+        r = self.call(method, path, body)
+        assert r.status_code == 200, (r.status_code, r.text)
+        return r.json()
+
+    def upload(self, pdf, pair="en-vi"):
+        r = self.call("POST", f"books?name={pdf.name}&pair={pair}", content=pdf.read_bytes(),
+                      headers={"Content-Type": "application/pdf"})
+        self.server.app.jobs.wait_idle()
+        return r
+
+
+@pytest.fixture
+def web(tmp_path, standin, monkeypatch):
+    monkeypatch.setenv("BOOKTRANS_DEEPSEEK_URL", standin.url)
+    monkeypatch.setenv("BOOKTRANS_OPENROUTER_URL", standin.url)
+    standin.keep_words = {"Alice", "ALICE", "Rabbit"}
+    FakeEngine.renders = []
+    app = App(Library(tmp_path / "library"), engine_factory=FakeEngine)
+    server = LocalServer(app, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = Client(server)
+    client.ok("PUT", "keys/deepseek", {"key": "sk-test-deepseek-key-123456"})
+    yield client
+    app.jobs.wait_idle()
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def pdf(tmp_path):
+    return make_pdf(tmp_path / "alice.pdf")
+
+
+@pytest.fixture
+def book(web, pdf):
+    r = web.upload(pdf)
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def translate(web, book, **settings):
+    web.ok("PUT", f"books/{book}/settings", settings)
+    job = web.ok("POST", f"books/{book}/translate")
+    web.server.app.jobs.wait_idle()
+    return web.ok("GET", f"jobs/{job['id']}")
+
+
+# -- local-only safety -------------------------------------------------------------------------------
+
+def test_server_listens_on_this_computer_only(web):
+    assert web.server.server_address[0] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("headers", [{"Host": "evil.example"}, {"Origin": "http://evil.example"}])
+def test_requests_from_another_site_are_refused(web, headers):
+    assert web.call("GET", "state", headers=headers).status_code == 403
+    assert web.call("PUT", "keys/deepseek", {"key": "sk-attacker-key-123456"}, headers=headers).status_code == 403
+
+
+def test_a_change_without_the_session_token_is_refused(web):
+    r = httpx.put(web.server.url + "/api/keys/deepseek", json={"key": "sk-other-key-1234567"})
+    assert r.status_code == 403
+    assert secrets.get_key("deepseek") == "sk-test-deepseek-key-123456"
+
+
+def test_the_page_carries_the_session_token(web):
+    page = httpx.get(web.server.url + "/").text
+    assert web.server.app.token in page and "__TOKEN__" not in page
+
+
+# -- keys and connection test ------------------------------------------------------------------------
+
+def test_key_is_kept_private_outside_the_project_and_never_returned(web, tmp_path):
+    state = web.call("GET", "state")
+    assert state.json()["keys"] == {"deepseek": True, "openrouter": False}
+    assert "sk-test-deepseek-key-123456" not in state.text
+    path = secrets._keys_file()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert str(path).startswith(os.environ["BOOKTRANS_HOME"])
+    web.ok("DELETE", "keys/deepseek")
+    assert web.ok("GET", "state")["keys"]["deepseek"] is False
+
+
+def test_test_connection_says_ok_for_a_good_key_and_refused_for_a_wrong_one(web, standin):
+    standin.valid_key = "sk-test-deepseek-key-123456"
+    assert web.ok("POST", "connection/deepseek")["ok"] is True
+    web.ok("PUT", "keys/deepseek", {"key": "sk-wrong-wrong-wrong-1234"})
+    bad = web.ok("POST", "connection/deepseek")
+    assert bad["ok"] is False and "từ chối khóa" in bad["message"] and "sk-wrong" not in bad["message"]
+
+
+def test_test_connection_without_a_key_says_so_for_openrouter(web):
+    r = web.ok("POST", "connection/openrouter")
+    assert r["ok"] is False and "Chưa có khóa" in r["message"]
+
+
+@pytest.mark.parametrize("script,ok", [("echo '{\"loggedIn\": true}'", True), ("echo '{\"loggedIn\": false}'; exit 1", False)])
+def test_claude_test_asks_only_whether_it_is_signed_in(web, tmp_path, monkeypatch, script, ok):
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] || exit 9\n{script}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake.parent) + os.pathsep + "/usr/bin:/bin")
+    assert web.ok("POST", "connection/claude")["ok"] is ok
+
+
+def test_claude_test_says_when_the_program_is_missing(web, monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent")
+    r = web.ok("POST", "connection/claude")
+    assert r["ok"] is False and "claude" in r["message"]
+
+
+# -- opening a book ----------------------------------------------------------------------------------
+
+def test_a_scan_without_text_is_refused_in_plain_words(web, tmp_path):
+    r = web.upload(make_scan_pdf(tmp_path / "scan.pdf"))
+    assert r.status_code == 400 and "scan" in r.json()["error"]
+    assert web.ok("GET", "state")["books"] == []
+
+
+def test_a_file_that_is_not_a_pdf_is_refused(web, tmp_path):
+    bad = tmp_path / "x.pdf"
+    bad.write_bytes(b"not a pdf")
+    assert web.upload(bad).status_code == 400
+
+
+def test_opening_a_book_reads_its_paragraphs_and_the_same_file_is_one_book(web, pdf):
+    first = web.upload(pdf).json()
+    again = web.upload(pdf).json()
+    assert first["id"] == again["id"] and len(web.ok("GET", "state")["books"]) == 1
+    state = web.ok("GET", f"books/{first['id']}")
+    assert state["prepared"] and state["pages"] == 3 and state["pair"] == "en-vi"
+
+
+def test_a_pair_the_first_version_does_not_offer_is_refused(web, pdf):
+    assert web.upload(pdf, pair="fr-vi").status_code == 400
+
+
+# -- quote, ceiling, translate -----------------------------------------------------------------------
+
+def test_quote_shows_cost_ceiling_and_money_already_spent(web, book):
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 0.0001})
+    q = web.ok("POST", f"books/{book}/quote")
+    assert q["requests"] >= 5 and q["usd"] > 0 and q["ceiling_usd"] == 0.0001 and q["over_ceiling"] is True
+    assert q["thinking"] == 4.0 and "hidden thinking" in q["line"]
+
+
+def test_a_ceiling_below_the_quote_stops_the_job_before_anything_is_sent(web, book, standin):
+    job = translate(web, book, max_usd=0.0001)
+    assert job["state"] == "stopped" and "vượt trần $0.0001 cho cả cuốn" in job["message"]
+    assert standin.chat_requests() == []
+
+
+def test_full_mode_exports_only_the_translated_book_with_the_same_pages(web, book, pdf):
+    job = translate(web, book, mode="full", max_usd=5)
+    assert job["state"] == "done", job
+    files = web.ok("GET", f"books/{book}")["files"]
+    assert files == ["alice.vi.pdf"]
+    with pymupdf.open(pdf) as o, pymupdf.open(web.server.app.library.get(book).out / files[0]) as t:
+        assert len(t) == len(o) == 3
+
+
+def test_bilingual_print_mode_exports_blank_first_page_then_original_left_translation_right(web, book, pdf):
+    job = translate(web, book, mode="bilingual", layout="print", max_usd=5)
+    assert job["state"] == "done" and job["result"]["replaced"] >= 5
+    out = web.server.app.library.get(book).out
+    with pymupdf.open(out / "alice.en-vi.print.pdf") as p, pymupdf.open(pdf) as o:
+        assert len(p) % 2 == 0 and p[0].get_text().strip() == ""
+        assert p[1].get_text() == o[0].get_text() and "Alice" in p[2].get_text()
+    assert web.call("GET", f"books/{book}/files/alice.en-vi.print.pdf").headers["content-type"] == "application/pdf"
+
+
+def test_bilingual_side_by_side_makes_one_landscape_page_per_source_page(web, book):
+    translate(web, book, mode="bilingual", layout="side-by-side", max_usd=5)
+    with pymupdf.open(web.server.app.library.get(book).out / "alice.en-vi.side-by-side.pdf") as p:
+        assert len(p) == 3 and p[0].rect.width > p[0].rect.height
+
+
+def test_stopping_a_run_sends_nothing_more_and_the_next_run_continues_from_the_cache(web, book, standin):
+    from booktrans import book as bk
+    from booktrans.providers import make_provider
+
+    entry = web.server.app.library.get(book)
+    sent = {"n": 0}
+
+    def stop_after_three() -> bool:
+        sent["n"] = len(standin.chat_requests())
+        return sent["n"] >= 3
+
+    stopped = bk.translate(entry.book, make_provider("deepseek:deepseek-flash"), genre=None, workers=1,
+                           max_usd=None, cancelled=stop_after_three)
+    assert stopped.cancelled and stopped.skipped > 0 and len(standin.chat_requests()) == 3
+    done = translate(web, book, max_usd=5)
+    assert done["state"] == "done" and done["result"]["cache_hits"] == 3
+    assert web.ok("GET", f"books/{book}")["files"] == ["alice.en-vi.print.pdf", "alice.vi.pdf"]
+
+
+def test_the_stop_button_reaches_the_running_job(web, book):
+    gate = threading.Event()
+    job = web.server.app.jobs.start("x", book, lambda j: gate.wait(10))
+    web.ok("POST", f"jobs/{job.id}/cancel")
+    assert job.cancel.is_set()
+    gate.set()
+    web.server.app.jobs.wait_idle()
+
+
+def test_a_provider_failure_is_shown_with_its_reason_and_the_key_is_not_in_it(web, book, standin):
+    standin.fail_next = [401] * 10
+    job = translate(web, book, max_usd=5)
+    assert job["state"] == "error" and "rejected" in job["message"] and "sk-test" not in job["message"]
+
+
+def test_a_second_job_while_one_runs_is_refused(web, book):
+    gate = threading.Event()
+    from booktrans.web.jobs import Busy
+
+    first = web.server.app.jobs.start("x", book, lambda job: gate.wait(10))
+    with pytest.raises(Busy):
+        web.server.app.jobs.start("y", book, lambda job: None)
+    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    gate.set()
+    web.server.app.jobs.wait_idle()
+    assert first.state == "done"
+
+
+def test_model_without_a_stored_key_is_refused_before_any_job_starts(web, book):
+    web.ok("DELETE", "keys/deepseek")
+    r = web.call("POST", f"books/{book}/translate")
+    assert r.status_code == 400 and "khóa API" in r.json()["error"]
+
+
+# -- glossary -----------------------------------------------------------------------------------------
+
+def test_an_unapproved_glossary_blocks_quote_and_translation_until_approved(web, book, standin):
+    web.ok("PUT", f"books/{book}/glossary", {"approved": False, "entries": [
+        {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"}]})
+    assert web.call("POST", f"books/{book}/quote").status_code == 409
+    job = translate(web, book, max_usd=5)
+    assert job["state"] == "error" and "chờ duyệt" in job["message"] and standin.chat_requests() == []
+    web.ok("PUT", f"books/{book}/glossary", {"approved": True, "entries": [
+        {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"},
+        {"kind": "address", "source": "Alice to the Rabbit", "target": "cô / bác", "note": "polite"}]})
+    assert translate(web, book, max_usd=5)["state"] == "done"
+    sent = " ".join(m["content"] for r in standin.chat_requests() for m in r["body"]["messages"])
+    assert "White Rabbit => Thỏ Trắng" in sent and "Alice to the Rabbit => cô / bác  (polite)" in sent
+
+
+@pytest.mark.parametrize("entry", [{"kind": "name", "source": "", "target": "x"}, {"kind": "mood", "source": "a", "target": "b"}])
+def test_a_glossary_row_without_source_or_with_an_unknown_kind_is_refused(web, book, entry):
+    assert web.call("PUT", f"books/{book}/glossary", {"entries": [entry]}).status_code == 400
+
+
+def test_the_glossary_can_be_extracted_by_the_model_then_edited(web, book):
+    job = web.ok("POST", f"books/{book}/glossary-extract", {})
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+    g = web.ok("GET", f"books/{book}/glossary")
+    assert g["approved"] is False and any(e["source"] == "White Rabbit" for e in g["entries"])
+    assert web.call("POST", f"books/{book}/glossary-extract", {}).status_code == 409  # would overwrite edits
+
+
+# -- trial --------------------------------------------------------------------------------------------
+
+def test_trial_compares_models_and_its_cost_counts_toward_the_book(web, book):
+    r = web.call("POST", f"books/{book}/trial", {"models": ["deepseek:deepseek-flash"], "pages": "1"})
+    assert r.status_code == 400  # one model is not a comparison
+    job = web.ok("POST", f"books/{book}/trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1-2"})
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "done" and [m["model"] for m in done["result"]["models"]] == [
+        "deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"]
+    trial = web.ok("GET", f"books/{book}/trial")
+    assert len(trial["columns"]) == 2 and len(trial["paragraphs"]) == 4
+    assert web.ok("GET", f"books/{book}")["spent_usd"] == pytest.approx(sum(m["cost_usd"] for m in done["result"]["models"]))
+
+
+def test_trial_page_range_must_look_like_a_page_range(web, book):
+    r = web.call("POST", f"books/{book}/trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1; rm"})
+    assert r.status_code == 400
+
+
+# -- review, edit, rebuild ---------------------------------------------------------------------------
+
+def page_text(path):
+    with pymupdf.open(path) as d:
+        return [p.get_text() for p in d]
+
+
+def test_review_shows_a_page_with_its_paragraphs_boxes_and_the_marks_of_the_checks(web, book, standin):
+    standin.drop_digits_until_retry = True
+    standin.never_fix = True
+    translate(web, book, mode="full", max_usd=5)
+    page2 = web.ok("GET", f"books/{book}/review/2")
+    marked = [p for p in page2["paragraphs"] if p["issues"]]
+    assert page2["pages"] == 3 and page2["translated"] and marked
+    assert any(i["kind"] == "numbers" for p in marked for i in p["issues"])
+    assert all(p["box"] and len(p["box"]) == 4 for p in page2["paragraphs"])
+    assert {"page": 2, "level": "error"} in web.ok("GET", f"books/{book}/flagged-pages")
+    assert web.call("GET", f"books/{book}/page/2/orig.png").headers["content-type"] == "image/png"
+    assert web.call("GET", f"books/{book}/page/2/trans.png").content[:4] == b"\x89PNG"
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_an_empty_edit_is_refused(web, book, text):
+    translate(web, book, mode="full", max_usd=5)
+    source = web.ok("GET", f"books/{book}/review/1")["paragraphs"][1]["source"]
+    assert web.call("PUT", f"books/{book}/paragraph", {"source": source, "translation": text}).status_code == 400
+
+
+def test_an_edit_that_loses_a_placeholder_is_refused_and_not_stored(web, book):
+    translate(web, book, mode="full", max_usd=5)
+    lib = web.server.app.library.get(book)
+    source = "Alice had {v1} pictures"
+    paragraphs = json.loads(lib.book.paragraphs_file.read_text())
+    paragraphs["paragraphs"].append(source)
+    lib.book.paragraphs_file.write_text(json.dumps(paragraphs))
+    r = web.call("PUT", f"books/{book}/paragraph", {"source": source, "translation": "Alice có tranh"})
+    assert r.status_code == 400 and "placeholders" in r.json()["error"]
+    assert not lib.book.edits_file.exists()
+
+
+def test_an_edit_for_text_that_is_not_in_the_book_is_refused(web, book):
+    assert web.call("PUT", f"books/{book}/paragraph", {"source": "never printed", "translation": "x"}).status_code == 400
+
+
+def test_editing_one_paragraph_rebuilds_that_page_and_leaves_the_others_as_they_were(web, book):
+    translate(web, book, mode="bilingual", layout="print", max_usd=5)
+    lib = web.server.app.library.get(book)
+    full = lib.out / "alice.vi.pdf"
+    before = page_text(full)
+    source = web.ok("GET", f"books/{book}/review/2")["paragraphs"][0]["source"]
+    edit = web.ok("PUT", f"books/{book}/paragraph", {"source": source, "translation": "MY OWN WORDS FOR PAGE TWO"})
+    assert edit["issues"] == [] or all(i["severity"] == "warn" for i in edit["issues"])
+    assert page_text(full) == before  # saving alone changes no PDF
+    FakeEngine.renders.clear()
+    job = web.ok("POST", f"books/{book}/rebuild", {"page": 2})
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+    after = page_text(full)
+    assert FakeEngine.renders == ["2"]  # one page was built, not the book
+    assert "MY OWN WORDS FOR PAGE TWO" in after[1].replace("\n", " ")
+    assert after[0] == before[0] and after[2] == before[2] and len(after) == 3
+    assert "MY OWN WORDS" not in " ".join(page_text(lib.pdf))
+    print_pdf = page_text(lib.out / "alice.en-vi.print.pdf")
+    assert any("MY OWN WORDS FOR PAGE TWO" in t.replace("\n", " ") for t in print_pdf)  # the bilingual file follows
+    page2 = web.ok("GET", f"books/{book}/review/2")["paragraphs"][0]
+    assert page2["edited"] and page2["translation"] == "MY OWN WORDS FOR PAGE TWO"
+
+
+def test_a_hand_edit_survives_translating_the_book_again(web, book):
+    translate(web, book, mode="full", max_usd=5)
+    source = web.ok("GET", f"books/{book}/review/1")["paragraphs"][0]["source"]
+    web.ok("PUT", f"books/{book}/paragraph", {"source": source, "translation": "KEEP THIS HEADING"})
+    translate(web, book, mode="full", max_usd=9)
+    assert "KEEP THIS HEADING" in " ".join(page_text(web.server.app.library.get(book).out / "alice.vi.pdf")[0:1])
+
+
+def test_a_fresh_check_after_an_edit_clears_or_sets_the_mark(web, book, standin):
+    standin.drop_digits_until_retry = True
+    standin.never_fix = True
+    translate(web, book, mode="full", max_usd=5)
+    marked = next(p for p in web.ok("GET", f"books/{book}/review/2")["paragraphs"] if p["issues"])
+    fixed = web.ok("PUT", f"books/{book}/paragraph", {"source": marked["source"],
+                                                     "translation": marked["source"].replace("o'clock", "giờ")})
+    assert fixed["issues"] == []
+    again = next(p for p in web.ok("GET", f"books/{book}/review/2")["paragraphs"] if p["id"] == marked["id"])
+    assert again["issues"] == []
+
+
+def test_rebuilding_a_page_before_the_book_is_translated_is_refused(web, book):
+    r = web.call("POST", f"books/{book}/rebuild", {"page": 1})
+    assert r.status_code == 409
+
+
+def test_a_page_outside_the_book_is_refused(web, book):
+    translate(web, book, mode="full", max_usd=5)
+    assert web.call("GET", f"books/{book}/review/9").status_code == 400
+    assert web.call("POST", f"books/{book}/rebuild", {"page": 9}).status_code == 400
+
+
+# -- export and files ----------------------------------------------------------------------------------
+
+def test_export_makes_the_other_layout_from_the_finished_translation(web, book):
+    translate(web, book, mode="full", max_usd=5)
+    assert web.ok("POST", f"books/{book}/export", {"layout": "print"})["file"] == "alice.en-vi.print.pdf"
+    assert "alice.en-vi.print.pdf" in web.ok("GET", f"books/{book}")["files"]
+    assert web.call("POST", f"books/{book}/export", {"layout": "tri-fold"}).status_code == 400
+
+
+def test_a_download_name_cannot_leave_the_books_output_folder(web, book):
+    translate(web, book, mode="full", max_usd=5)
+    for name in ("..%2Fmeta.json", "..%2F..%2Fkeys.json", "alice.vi.pdf.try"):
+        assert web.call("GET", f"books/{book}/files/{name}").status_code == 404
+
+
+def test_settings_reject_an_unknown_model_or_mode(web, book):
+    assert web.call("PUT", f"books/{book}/settings", {"model": "gpt:5"}).status_code == 400
+    assert web.call("PUT", f"books/{book}/settings", {"mode": "poster"}).status_code == 400
+    assert web.call("PUT", f"books/{book}/settings", {"max_usd": -1}).status_code == 400

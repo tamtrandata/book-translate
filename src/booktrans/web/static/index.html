@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="booktrans-token" content="__TOKEN__">
+<title>booktrans — dịch sách PDF song ngữ</title>
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1f2328;--muted:#656d76;--line:#d8d6d0;--accent:#2b5fd9;--ok:#1a7f37;--warn:#9a6700;--bad:#c62828;--radius:8px}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:10px 20px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0 8px 0 0}
+nav{display:flex;gap:4px;flex-wrap:wrap}
+nav button{border:0;background:none;padding:8px 12px;border-radius:var(--radius);font:inherit;cursor:pointer;color:var(--muted)}
+nav button.on{background:#e8eefc;color:var(--accent);font-weight:600}
+nav button:disabled{opacity:.4;cursor:default}
+#current{margin-left:auto;color:var(--muted);font-size:14px}
+main{max-width:1280px;margin:0 auto;padding:20px}
+section{display:none}
+section.on{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:16px}
+.card h2{font-size:16px;margin:0 0 10px}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:8px 0}
+label{display:inline-flex;gap:6px;align-items:center}
+input[type=text],input[type=number],input[type=password],select,textarea{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff}
+textarea{width:100%;min-height:90px}
+button.btn{font:inherit;padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer}
+button.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.btn.danger{color:var(--bad)}
+button.btn:disabled{opacity:.5;cursor:default}
+.muted{color:var(--muted)}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:#eee;margin-right:4px}
+.badge.ok{background:#dcf5e3;color:var(--ok)} .badge.warn{background:#fdf0cc;color:var(--warn)} .badge.bad{background:#fde0e0;color:var(--bad)}
+.bar{height:12px;background:#e6e4de;border-radius:6px;overflow:hidden;margin:6px 0}
+.bar>i{display:block;height:100%;background:var(--accent);width:0}
+table{border-collapse:collapse;width:100%}
+td,th{border:1px solid var(--line);padding:6px 8px;vertical-align:top;text-align:left}
+th{background:#f0eee9}
+.msg{margin:8px 0;padding:8px 12px;border-radius:6px;background:#eef2fb}
+.msg.bad{background:#fde0e0;color:var(--bad)} .msg.ok{background:#dcf5e3;color:var(--ok)}
+.pages{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.pagebox{position:relative;border:1px solid var(--line);background:#fff;line-height:0}
+.pagebox img{width:100%;height:auto}
+.hl{position:absolute;border:2px solid rgba(43,95,217,.35);border-radius:2px;line-height:1;cursor:pointer}
+.hl.warn{border-color:#d9a400;background:rgba(217,164,0,.18)} .hl.error{border-color:#c62828;background:rgba(198,40,40,.16)}
+.hl.sel{border-color:var(--accent);background:rgba(43,95,217,.18);border-width:3px}
+.para{border:1px solid var(--line);border-radius:var(--radius);padding:10px;margin:10px 0;background:#fff}
+.para.sel{border-color:var(--accent)} .para.error{border-left:5px solid var(--bad)} .para.warn{border-left:5px solid #d9a400}
+.src{color:var(--muted);font-size:13px;white-space:pre-wrap;margin-bottom:6px}
+.chips button{margin:2px}
+.chips button.error{border-color:var(--bad);color:var(--bad)} .chips button.warn{border-color:#d9a400;color:var(--warn)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+@media (max-width:800px){.pages{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>booktrans</h1>
+  <nav id="tabs"></nav>
+  <div id="current"></div>
+</header>
+<main id="main"></main>
+<script>
+"use strict";
+const TOKEN = document.querySelector('meta[name="booktrans-token"]').content;
+const TABS = [["books","Sách"],["translate","Dịch"],["trial","Dịch thử"],["glossary","Bảng tên"],["review","Duyệt"],["export","Xuất"],["keys","Khóa API"]];
+const PAIR_NAMES = {"en-vi":"Anh → Việt","zh-vi":"Trung → Việt","ja-vi":"Nhật → Việt"};
+const S = {state:null, book:null, tab:"books", poll:null, review:{page:1,data:null,sel:null}};
+
+function el(tag, attrs, ...kids){
+  const e = document.createElement(tag);
+  for (const [k,v] of Object.entries(attrs||{})){
+    if (k==="class") e.className=v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v===true) e.setAttribute(k,""); else if (v!==false && v!=null) e.setAttribute(k,v);
+  }
+  for (const k of kids.flat()) if (k!=null && k!==false) e.append(k.nodeType?k:document.createTextNode(String(k)));
+  return e;
+}
+async function api(method, path, body, raw){
+  const headers = {"X-Booktrans-Token":TOKEN};
+  let payload;
+  if (raw){ payload = raw; } else if (body!==undefined){ headers["Content-Type"]="application/json"; payload=JSON.stringify(body); }
+  const r = await fetch("/api/"+path,{method,headers,body:payload});
+  const data = await r.json().catch(()=>({error:"Máy chủ trả lời không đọc được."}));
+  if (!r.ok) throw new Error(data.error||("Lỗi "+r.status));
+  return data;
+}
+const usd = x => "$"+Number(x).toFixed(x<1?4:2);
+function msg(text, cls){ return el("div",{class:"msg "+(cls||"")},text); }
+function bookById(id){ return S.state.books.find(b=>b.id===id); }
+function cur(){ return S.book ? bookById(S.book) : null; }
+
+async function refresh(){
+  S.state = await api("GET","state");
+  if (S.book && !bookById(S.book)) S.book = null;
+  const b = cur();
+  if (b && b.job && b.job.state==="running") watch(b.job.id);
+  else if (S.state.busy) watch(S.state.busy.id);
+  draw();
+}
+function watch(jobId){
+  if (S.poll) return;
+  S.poll = setInterval(async()=>{
+    try{
+      const j = await api("GET","jobs/"+jobId);
+      showJob(j);
+      if (j.state!=="running"){ clearInterval(S.poll); S.poll=null; S.state = await api("GET","state"); draw(); showJob(j); }
+    }catch(e){ clearInterval(S.poll); S.poll=null; }
+  },1000);
+}
+function showJob(j){
+  const box = document.getElementById("job-"+j.kind); if (!box) return;
+  box.replaceChildren(jobView(j));
+}
+function jobView(j){
+  const pct = j.total ? Math.round(100*j.done/j.total) : 0;
+  const names = {running:"Đang chạy",done:"Xong",error:"Lỗi",stopped:"Đã dừng",cancelled:"Đã dừng"};
+  const cls = j.state==="done"?"ok":(j.state==="running"?"":"bad");
+  const out = [el("div",{},el("span",{class:"badge "+(j.state==="done"?"ok":j.state==="running"?"":"bad")},names[j.state]||j.state)," ",j.stage,
+      j.total?` — ${j.done}/${j.total} đoạn (${pct}%)`:"", ` · ${j.seconds}s`)];
+  if (j.state==="running"){
+    out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
+    out.push(el("button",{class:"btn danger",onclick:()=>api("POST","jobs/"+j.id+"/cancel",{})},"Dừng"));
+  }
+  if (j.message) out.push(msg(j.message, cls));
+  if (j.state==="done" && j.kind==="translate" && j.result.total!==undefined){
+    const r=j.result;
+    out.push(msg(`Đã thay ${r.replaced}/${r.total} đoạn · ${r.requests} yêu cầu, ${r.cache_hits} lấy từ bộ nhớ đệm · lần này ${usd(r.cost_usd)}, cả cuốn ${usd(r.book_cost_usd)} · ${r.flagged} đoạn bị đánh dấu.`,"ok"));
+  }
+  return el("div",{},out);
+}
+
+function draw(){
+  const tabs = document.getElementById("tabs"); tabs.replaceChildren();
+  for (const [id,label] of TABS){
+    const need = ["translate","trial","glossary","review","export"].includes(id) && !cur();
+    tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;draw();}},label));
+  }
+  const b = cur();
+  document.getElementById("current").textContent = b ? `${b.name} · ${PAIR_NAMES[b.pair]} · ${b.pages} trang` : "Chưa chọn sách";
+  const main = document.getElementById("main"); main.replaceChildren();
+  const views = {books:vBooks,translate:vTranslate,trial:vTrial,glossary:vGlossary,review:vReview,export:vExport,keys:vKeys};
+  main.append(views[S.tab]());
+  const j = b && b.job; if (j) showJob(j);
+}
+
+/* ---------- Sách ---------- */
+function vBooks(){
+  const file = el("input",{type:"file",accept:".pdf,application/pdf"});
+  const pair = el("select",{},Object.entries(PAIR_NAMES).map(([v,l])=>el("option",{value:v},l)));
+  const out = el("div");
+  const open = el("button",{class:"btn primary",onclick:async()=>{
+    if (!file.files[0]) { out.replaceChildren(msg("Chọn một tệp PDF trước.","bad")); return; }
+    open.disabled = true; out.replaceChildren(msg("Đang tải sách lên và đọc các đoạn..."));
+    try{
+      const f = file.files[0];
+      const r = await api("POST",`books?name=${encodeURIComponent(f.name)}&pair=${pair.value}`,undefined,f);
+      S.book = r.id; S.tab="translate"; await refresh();
+    }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
+    open.disabled=false;
+  }},"Mở sách");
+  const list = S.state.books.map(b=>el("tr",{},
+    el("td",{},b.name), el("td",{},PAIR_NAMES[b.pair]), el("td",{},b.pages),
+    el("td",{},el("span",{class:"badge "+(b.prepared?"ok":"warn")},b.prepared?"đã đọc":"đang đọc"),
+      b.translated?el("span",{class:"badge ok"},"đã dịch"):null),
+    el("td",{},usd(b.spent_usd)),
+    el("td",{},el("button",{class:"btn",onclick:()=>{S.book=b.id;S.tab="translate";draw();}},"Chọn"))));
+  return el("div",{},
+    el("div",{class:"card"},el("h2",{},"Mở sách PDF"),
+      el("p",{class:"muted"},"Chỉ nhận PDF có chữ chọn được. PDF ảnh chụp (scan) chưa hỗ trợ ở bản này."),
+      el("div",{class:"row"},file,el("label",{},"Ngôn ngữ: ",pair),open),out),
+    el("div",{class:"card"},el("h2",{},"Sách của bạn"),
+      S.state.books.length?el("table",{},el("tr",{},...["Tên","Cặp","Trang","Trạng thái","Đã tốn",""].map(h=>el("th",{},h))),list)
+        :el("p",{class:"muted"},"Chưa có cuốn nào.")));
+}
+
+/* ---------- Dịch ---------- */
+function modelPicker(initial, onchange){
+  const prov = el("select",{},["deepseek","openrouter","claude"].map(p=>el("option",{value:p},{deepseek:"DeepSeek (API)",openrouter:"OpenRouter (API)",claude:"Claude (gói đăng ký)"}[p])));
+  const model = el("select");
+  const filter = el("input",{type:"text",placeholder:"lọc model OpenRouter, ví dụ claude"});
+  const info = el("span",{class:"muted"});
+  async function fill(selected){
+    model.replaceChildren(); info.textContent="";
+    const p = prov.value;
+    filter.style.display = p==="openrouter"?"":"none";
+    if (p==="openrouter"){
+      try{
+        const list = await api("GET","openrouter-models?q="+encodeURIComponent(filter.value));
+        for (const m of list) model.append(el("option",{value:"openrouter:"+m.id},`${m.id} — $${m.input.toFixed(2)}/$${m.output.toFixed(2)} mỗi triệu token${m.thinks?" · có suy nghĩ":""}`));
+        if (selected && selected.startsWith("openrouter:") && ![...model.options].some(o=>o.value===selected)) model.prepend(el("option",{value:selected},selected.slice(11)));
+      }catch(e){ info.textContent = "Không tải được danh sách OpenRouter: "+e.message; if (selected&&selected.startsWith("openrouter:")) model.append(el("option",{value:selected},selected.slice(11))); }
+    } else for (const m of S.state.models[p]) model.append(el("option",{value:m},m.split(":")[1]));
+    if (selected && [...model.options].some(o=>o.value===selected)) model.value = selected;
+    onchange && model.value && onchange(model.value);
+  }
+  prov.value = initial.split(":")[0];
+  prov.addEventListener("change",()=>fill());
+  filter.addEventListener("change",()=>fill());
+  model.addEventListener("change",()=>onchange&&onchange(model.value));
+  fill(initial);
+  return {node:el("span",{class:"row"},prov,filter,model,info), value:()=>model.value};
+}
+
+function vTranslate(){
+  const b = cur(); const s = b.settings; const root = el("div");
+  const save = async patch=>{ Object.assign(s,patch); await api("PUT",`books/${b.id}/settings`,patch); };
+  const mode = ["full","bilingual"].map(v=>el("label",{},el("input",{type:"radio",name:"mode",value:v,checked:s.mode===v,onchange:async()=>{await save({mode:v});draw();}}),
+    v==="full"?"Dịch toàn bộ cuốn sách sang ngôn ngữ mới":"Song ngữ từng trang (gốc và bản dịch)"));
+  const layout = s.mode==="bilingual"?el("div",{style:"display:flex;flex-direction:column;gap:6px;margin:6px 0 0 28px"},["print","side-by-side"].map(v=>el("label",{},el("input",{type:"radio",name:"layout",value:v,checked:s.layout===v,onchange:()=>save({layout:v})}),
+    v==="print"?"Sách in: trang trái là bản gốc, trang phải là bản dịch":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
+  const picker = modelPicker(s.model, v=>{ if (v!==s.model) save({model:v}); });
+  const genre = el("select",{onchange:e=>save({genre:e.target.value||null})},el("option",{value:""},"(không chọn)"),S.state.genres.map(g=>el("option",{value:g,selected:s.genre===g},{children:"Truyện thiếu nhi",novel:"Tiểu thuyết","self-help":"Sách kỹ năng",textbook:"Giáo trình"}[g])));
+  const ceiling = el("input",{type:"number",min:"0",step:"any",value:s.max_usd??"",style:"width:100px",onchange:e=>save({max_usd:e.target.value===""?null:Number(e.target.value)})});
+  const quoteBox = el("div");
+  const quoteBtn = el("button",{class:"btn",onclick:async()=>{
+    quoteBox.replaceChildren(msg("Đang tính báo giá..."));
+    try{
+      const q = await api("POST",`books/${b.id}/quote`,{});
+      const note = q.thinking>1?` Giá đã cộng phần model "suy nghĩ" (tối đa ${q.thinking}× số token thường); đây là mức trần ước tính, không phải số đo.`:"";
+      quoteBox.replaceChildren(
+        msg(`${q.model}: ${q.requests} yêu cầu cần gửi, ${q.cached} đã có trong bộ nhớ đệm · ~${q.prompt_tokens} token vào + ~${q.completion_tokens} token ra · báo giá ~${usd(q.usd)}.${note}`),
+        msg(`Đã tốn cho cuốn này: ${usd(q.spent_usd)} · trần cả cuốn: ${q.ceiling_usd==null?"không đặt":usd(q.ceiling_usd)}.`+(q.over_ceiling?" Báo giá cộng số đã tốn vượt trần, nên bấm Dịch sẽ bị từ chối; hãy nâng trần.":""), q.over_ceiling?"bad":"ok"));
+    }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
+  }},"Xem báo giá");
+  const go = el("button",{class:"btn primary",disabled:!b.prepared,onclick:async()=>{
+    try{ const j = await api("POST",`books/${b.id}/translate`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
+  }},"Bắt đầu dịch");
+  root.append(
+    el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout),
+    el("div",{class:"card"},el("h2",{},"2. Model"),picker.node,
+      el("div",{class:"row"},el("label",{},"Thể loại: ",genre)),
+      el("p",{class:"muted"},"Khóa API nhập ở mục Khóa API. Gói Claude dùng chương trình `claude` đã đăng nhập, không tốn tiền thêm.")),
+    el("div",{class:"card"},el("h2",{},"3. Báo giá và trần tiền"),
+      el("div",{class:"row"},el("label",{},"Trần tiền cho cả cuốn (USD): ",ceiling),quoteBtn),quoteBox,
+      el("p",{class:"muted"},"Trần tính cả tiền các lần chạy trước, bảng tên và dịch thử của cuốn này. Muốn làm tiếp lần dừng, đặt trần cao hơn tổng đã tốn.")),
+    el("div",{class:"card"},el("h2",{},"4. Dịch"),
+      b.prepared?null:msg("Đang đọc sách, vui lòng chờ..."),
+      b.glossary&&!b.glossary.approved?msg("Bảng tên đang chờ duyệt: mở mục Bảng tên và bấm Duyệt trước khi dịch.","bad"):null,
+      el("div",{class:"row"},go),el("div",{id:"job-translate"}),el("div",{id:"job-prepare"})),
+    layoutReport(b));
+  return root;
+}
+function layoutReport(b){
+  const r = b.layout; if (!r) return el("span");
+  const n = k => (r[k]||[]).length;
+  return el("div",{class:"card"},el("h2",{},"Kiểm tra bố cục sau khi dựng"),
+    el("p",{},`${n("overlaps")} chỗ chữ đè chữ · ${n("cut_off")} đoạn bị cắt · ${n("shrunk_over_15_percent")} đoạn bị thu nhỏ hơn 15% · ${n("source_left")} dòng còn tiếng gốc · ${n("broken_words")} từ bị cắt cuối dòng · ${n("glued_words")} từ dính · ${n("wide_gaps")} khoảng trống rộng.`),
+    el("p",{class:"muted"},"Danh sách đầy đủ nằm trong layout-report.json của thư mục sách. Dùng mục Duyệt để xem từng trang."));
+}
+
+/* ---------- Dịch thử ---------- */
+function vTrial(){
+  const b = cur(); const root = el("div"); const out = el("div");
+  const all = [...S.state.models.deepseek, ...S.state.models.claude];
+  const boxes = all.map(m=>el("label",{},el("input",{type:"checkbox",value:m,checked:m==="deepseek:deepseek-flash"||m==="claude:sonnet"}),m));
+  const extra = el("input",{type:"text",placeholder:"openrouter:anthropic/claude-sonnet-5.5 (tuỳ chọn)",style:"width:320px"});
+  const pages = el("input",{type:"text",value:b.pages>=3?"2-3":"1",style:"width:90px"});
+  const run = el("button",{class:"btn primary",disabled:!b.prepared,onclick:async()=>{
+    const models = boxes.map(l=>l.firstChild).filter(i=>i.checked).map(i=>i.value); if (extra.value.trim()) models.push(extra.value.trim());
+    try{ const j = await api("POST",`books/${b.id}/trial`,{models,pages:pages.value.trim()}); await refresh(); watch(j.id); }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
+  }},"Chạy dịch thử");
+  root.append(el("div",{class:"card"},el("h2",{},"So sánh 2–4 model trên vài trang"),
+    el("div",{class:"row"},boxes),el("div",{class:"row"},extra),
+    el("div",{class:"row"},el("label",{},"Trang: ",pages),run),
+    el("p",{class:"muted"},"Tiền dịch thử tính vào trần của cuốn sách."),el("div",{id:"job-trial"}),out),
+    el("div",{id:"trial-result"}));
+  api("GET",`books/${b.id}/trial`).then(t=>{ if (t) document.getElementById("trial-result")?.append(trialTable(t)); });
+  return root;
+}
+function trialTable(t){
+  const head = el("tr",{},el("th",{},"Gốc"),t.columns.map(c=>el("th",{},c.model,el("br"),el("small",{},`${usd(c.cost_usd)} · ${c.flagged} đoạn bị đánh dấu`+(c.error?" · LỖI: "+c.error:"")))));
+  const rows = t.paragraphs.map((p,i)=>el("tr",{},el("td",{},p),t.columns.map(c=>el("td",{},c.translations[i]||""))));
+  return el("div",{class:"card",style:"overflow:auto"},el("h2",{},"Kết quả dịch thử gần nhất"),el("table",{},head,rows));
+}
+
+/* ---------- Bảng tên ---------- */
+function vGlossary(){
+  const b = cur(); const root = el("div"); const out = el("div"); const box = el("div");
+  let g = null;
+  const rowEl = e => {
+    const kind = el("select",{},["name","term","address"].map(k=>el("option",{value:k,selected:e.kind===k},{name:"tên riêng",term:"thuật ngữ",address:"xưng hô"}[k])));
+    const src = el("input",{type:"text",value:e.source,style:"width:100%"});
+    const dst = el("input",{type:"text",value:e.target,style:"width:100%"});
+    const note = el("input",{type:"text",value:e.note||"",style:"width:100%"});
+    const tr = el("tr",{},el("td",{},kind),el("td",{},src),el("td",{},dst),el("td",{},note),
+      el("td",{},el("button",{class:"btn danger",onclick:()=>tr.remove()},"Xóa")));
+    tr.read = ()=>({kind:kind.value,source:src.value,target:dst.value,note:note.value});
+    return tr;
+  };
+  const table = el("table",{},el("tr",{},...["Loại","Gốc","Dịch","Ghi chú",""].map(h=>el("th",{},h))));
+  const status = el("p");
+  function load(data){
+    g = data; table.replaceChildren(table.firstChild || el("tr"));
+    box.replaceChildren();
+    if (!data){ status.replaceChildren(el("span",{class:"badge"},"chưa có bảng"),"Dịch sẽ chạy không dùng bảng tên."); return; }
+    status.replaceChildren(el("span",{class:"badge "+(data.approved?"ok":"warn")},data.approved?"đã duyệt":"chờ duyệt"),
+      data.approved?"Các tên và thuật ngữ này sẽ đi kèm mỗi yêu cầu dịch.":"Chưa duyệt thì không dịch được.");
+    for (const e of data.entries) table.append(rowEl(e));
+  }
+  const collect = ()=>[...table.querySelectorAll("tr")].slice(1).map(tr=>tr.read());
+  const persist = async approved=>{
+    try{ await api("PUT",`books/${b.id}/glossary`,{entries:collect(),approved}); out.replaceChildren(msg(approved?"Đã lưu và duyệt bảng.":"Đã lưu; bảng chờ duyệt.","ok")); await refresh(); S.tab="glossary"; draw(); }
+    catch(e){ out.replaceChildren(msg(e.message,"bad")); }
+  };
+  api("GET",`books/${b.id}/glossary`).then(load);
+  root.append(el("div",{class:"card"},el("h2",{},"Tên riêng, thuật ngữ, xưng hô"),status,
+    el("p",{class:"muted"},"Xưng hô viết dạng \"A to B\" ở cột Gốc và cặp đại từ ở cột Dịch. Model dịch phải dùng đúng các từ này."),
+    box,table,
+    el("div",{class:"row"},
+      el("button",{class:"btn",onclick:()=>{ if (!g) g={entries:[],approved:false}; table.append(rowEl({kind:"name",source:"",target:""})); }},"Thêm dòng"),
+      el("button",{class:"btn",onclick:()=>persist(false)},"Lưu"),
+      el("button",{class:"btn primary",onclick:()=>persist(true)},"Lưu và duyệt"),
+      el("button",{class:"btn",disabled:!b.prepared,onclick:async()=>{
+        try{ const j = await api("POST",`books/${b.id}/glossary-extract`,{replace:!!(g&&g.entries.length&&confirm("Trích lại sẽ ghi đè bảng hiện có. Tiếp tục?"))}); await refresh(); watch(j.id);}catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Nhờ model trích bảng (tốn tiền)")),
+    el("div",{id:"job-glossary"}),out));
+  return root;
+}
+
+/* ---------- Duyệt ---------- */
+function vReview(){
+  const b = cur(); const root = el("div"); const R = S.review;
+  if (!b.prepared) return msg("Sách chưa đọc xong.");
+  const chips = el("div",{class:"chips"}); const pagesBox = el("div"); const paras = el("div"); const out = el("div");
+  const input = el("input",{type:"number",min:1,max:b.pages,value:R.page,style:"width:80px",onchange:e=>go(Number(e.target.value))});
+  async function go(p){
+    R.page = Math.min(b.pages,Math.max(1,p||1)); R.sel=null; input.value=R.page;
+    try{ R.data = await api("GET",`books/${b.id}/review/${R.page}`); }catch(e){ pagesBox.replaceChildren(msg(e.message,"bad")); return; }
+    paint();
+  }
+  function paint(){ paintPages(); paras.replaceChildren(...R.data.paragraphs.map(paraView)); }
+  function paintPages(){
+    const d = R.data; const rev = b.rev;
+    const left = el("div",{class:"pagebox"},el("img",{src:`/api/books/${b.id}/page/${d.page}/orig.png`,alt:"Trang gốc"}));
+    const right = d.translated ? el("div",{class:"pagebox"},el("img",{src:`/api/books/${b.id}/page/${d.page}/trans.png?rev=${rev}`,alt:"Trang dịch"})) : el("div",{class:"card muted"},"Chưa có bản dịch của trang này.");
+    const [W,H] = d.size;
+    for (const p of d.paragraphs){
+      const level = p.kept_source||p.issues.some(i=>i.severity==="error")?"error":(p.issues.length?"warn":"");
+      if (p.box) left.append(el("div",{class:"hl "+level+(R.sel===p.id?" sel":""),title:p.issues.map(i=>i.detail).join("\n"),
+        style:`left:${100*p.box[0]/W}%;top:${100*p.box[1]/H}%;width:${100*(p.box[2]-p.box[0])/W}%;height:${100*(p.box[3]-p.box[1])/H}%`,onclick:()=>select(p.id)}));
+      if (d.translated) for (const r of p.found_on_translation) right.append(el("div",{class:"hl "+(level||"")+(R.sel===p.id?" sel":""),
+        style:`left:${100*r[0]/W}%;top:${100*r[1]/H}%;width:${100*(r[2]-r[0])/W}%;height:${100*(r[3]-r[1])/H}%`,onclick:()=>select(p.id)}));
+    }
+    pagesBox.replaceChildren(el("div",{class:"pages"},el("div",{},el("h2",{},"Bản gốc · trang "+d.page),left),el("div",{},el("h2",{},"Bản dịch"),right)));
+  }
+  // Selecting only moves the highlight: the paragraph list keeps what the owner has typed in it.
+  function select(id){
+    R.sel=id; paintPages();
+    for (const e of paras.children) e.classList.toggle("sel", e.id==="para-"+id);
+    document.getElementById("para-"+id)?.scrollIntoView({block:"nearest"});
+  }
+  function paraView(p){
+    const level = p.kept_source||p.issues.some(i=>i.severity==="error")?"error":(p.issues.length?"warn":"");
+    const ta = el("textarea",{}); ta.value = p.translation ?? "";
+    const save = el("button",{class:"btn primary",disabled:p.translation==null,onclick:async()=>{
+      save.disabled=true; out.replaceChildren(msg("Đang lưu và dựng lại trang "+R.data.page+"..."));
+      try{
+        const r = await api("PUT",`books/${b.id}/paragraph`,{source:p.source,translation:ta.value});
+        const j = await api("POST",`books/${b.id}/rebuild`,{page:R.data.page});
+        await waitJob(j.id);
+        S.notice = ["Đã dựng lại trang "+R.data.page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"];
+        await refresh();
+      }catch(e){ out.replaceChildren(msg(e.message,"bad")); save.disabled=false; }
+    }},"Lưu và dựng lại trang này");
+    return el("div",{class:"para "+level+(R.sel===p.id?" sel":""),id:"para-"+p.id,onclick:()=>{ if (R.sel!==p.id) select(p.id); }},
+      el("div",{class:"src"},p.source),
+      p.kept_source?el("span",{class:"badge bad"},"giữ nguyên tiếng gốc"):null, p.edited?el("span",{class:"badge ok"},"đã sửa tay"):null,
+      p.issues.map(i=>el("span",{class:"badge "+(i.severity==="error"?"bad":"warn"),title:i.kind},i.detail)),
+      p.also_on.length?el("div",{class:"muted"},"Đoạn này cũng in ở trang "+p.also_on.join(", ")+"; các trang đó đổi khi bạn dựng lại từng trang."):null,
+      ta,el("div",{class:"row"},save));
+  }
+  root.append(el("div",{class:"card"},el("div",{class:"row"},
+      el("button",{class:"btn",onclick:()=>go(R.page-1)},"◀ Trước"),el("label",{},"Trang ",input," / "+b.pages),el("button",{class:"btn",onclick:()=>go(R.page+1)},"Sau ▶"),
+      el("span",{class:"muted"},"Trang có đoạn bị đánh dấu: ")),chips),out,pagesBox,el("div",{class:"card"},el("h2",{},"Các đoạn trên trang"),paras));
+  if (S.notice){ out.replaceChildren(msg(...S.notice)); S.notice=null; }
+  api("GET",`books/${b.id}/flagged-pages`).then(list=>{ chips.replaceChildren(...(list.length?list.map(f=>el("button",{class:"btn "+f.level,onclick:()=>go(f.page)},String(f.page))):[el("span",{class:"muted"},"không có")])); });
+  go(R.page);
+  return root;
+}
+function waitJob(id){
+  return new Promise((ok,bad)=>{ const t=setInterval(async()=>{ try{ const j=await api("GET","jobs/"+id);
+    if (j.state==="running") return; clearInterval(t); j.state==="done"?ok(j):bad(new Error(j.message||"Không dựng lại được trang.")); }catch(e){ clearInterval(t); bad(e);} },700); });
+}
+
+/* ---------- Xuất ---------- */
+function vExport(){
+  const b = cur(); const out = el("div");
+  const mk = (layout,label)=>el("button",{class:"btn",disabled:!b.translated,onclick:async()=>{
+    try{ await api("POST",`books/${b.id}/export`,{layout}); await refresh(); S.tab="export"; draw(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},label);
+  const names = {};
+  const files = b.files.map(f=>el("tr",{},el("td",{},f),el("td",{},el("a",{href:`/api/books/${b.id}/files/${encodeURIComponent(f)}`,download:f},"Tải về"))));
+  return el("div",{},el("div",{class:"card"},el("h2",{},"Tệp đã xuất"),
+    b.translated?null:msg("Chưa dịch xong cuốn này."),
+    b.files.length?el("table",{},files):el("p",{class:"muted"},"Chưa có tệp."),
+    el("div",{class:"row"},mk("print","Xuất sách in (trái gốc, phải dịch)"),mk("side-by-side","Xuất hai trang ngang")),out),
+    el("p",{class:"muted"},"Chỉ bán bản dịch của sách hết bản quyền, có giấy phép cho phép, hoặc bạn nắm quyền dịch. Phần mềm không kiểm tra được điều này."),
+    layoutReport(b));
+}
+
+/* ---------- Khóa API ---------- */
+function vKeys(){
+  const root = el("div");
+  const card = (id,title,note,hasKey)=>{
+    const out = el("div"); const input = el("input",{type:"password",placeholder:"dán khóa API",autocomplete:"off",style:"width:320px"});
+    const test = el("button",{class:"btn",onclick:async()=>{ out.replaceChildren(msg("Đang thử..."));
+      try{ const r = await api("POST","connection/"+id,{}); out.replaceChildren(msg(r.message,r.ok?"ok":"bad")); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Thử kết nối");
+    const kids = [el("h2",{},title),el("p",{class:"muted"},note)];
+    if (hasKey!==null){
+      kids.push(el("p",{},el("span",{class:"badge "+(hasKey?"ok":"warn")},hasKey?"đã lưu khóa":"chưa có khóa")),
+        el("div",{class:"row"},input,
+          el("button",{class:"btn primary",onclick:async()=>{ try{ await api("PUT","keys/"+id,{key:input.value}); input.value=""; await refresh(); S.tab="keys"; draw(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Lưu khóa"),
+          el("button",{class:"btn danger",onclick:async()=>{ await api("DELETE","keys/"+id); await refresh(); S.tab="keys"; draw(); }},"Xóa khóa")));
+    }
+    kids.push(el("div",{class:"row"},test),out);
+    return el("div",{class:"card"},kids);
+  };
+  root.append(
+    card("deepseek","DeepSeek","Khóa lưu ngoài thư mục dự án, chỉ chủ máy đọc được. Trang này không bao giờ hiện lại khóa đã lưu.",S.state.keys.deepseek),
+    card("openrouter","OpenRouter","Một khóa dùng được nhiều model (Claude, GPT, Gemini...). Lưu ngoài thư mục dự án.",S.state.keys.openrouter),
+    card("claude","Claude (gói đăng ký)","Dùng chương trình `claude` đã đăng nhập trên máy; không cần khóa. Nút thử chỉ kiểm tra đã đăng nhập, không gửi tin nhắn nên không tốn hạn mức.",null));
+  return root;
+}
+
+refresh();
+</script>
+</body>
+</html>

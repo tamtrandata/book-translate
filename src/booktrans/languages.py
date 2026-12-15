@@ -25,6 +25,8 @@ EXPECTED_LENGTH_RATIO = {
 }
 
 DEFAULT_PAIR = ("en", "vi")
+# The pairs the web app offers: the ones the captain chose for the first version.
+SUPPORTED_PAIRS = ("en-vi", "zh-vi", "ja-vi")
 
 
 @dataclass(frozen=True)

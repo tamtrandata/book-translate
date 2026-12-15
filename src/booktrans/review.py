@@ -1,0 +1,178 @@
+"""What the review screen needs: paragraphs by page with the checks' marks, hand edits, and one page rebuilt.
+
+An edit is stored by source text, like every translation, so a paragraph printed on several pages
+(a running title) changes on all of them the next time each is built; rebuilding a page builds only
+that page, and `also_on` names the other pages that print the same text.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+import pymupdf
+
+from . import book as bk
+from .checks import check
+from .engine.base import LayoutEngine
+from .export import export_print, export_side_by_side
+from .glossary import Glossary
+from .linebreaks import find_line_defects
+from .paragraphs import keep_as_is
+from .placeholders import strip_placeholders
+from .translate import FATAL_KINDS
+
+
+class EditRefused(ValueError):
+    """The edit would leave the page unbuildable, so it is not stored."""
+
+
+def locations(book: bk.Book, engine: LayoutEngine) -> list[tuple[int, tuple[float, float, float, float]] | None]:
+    """Page and box per paragraph, found once per PDF and kept beside the paragraphs."""
+    paragraphs = bk.load_paragraphs(book)
+    cache = book.work / "locations.json"
+    fingerprint = json.loads(book.paragraphs_file.read_text())["pdf"]
+    if cache.exists():
+        stored = json.loads(cache.read_text())
+        if stored["pdf"] == fingerprint and len(stored["locations"]) == len(paragraphs):
+            return [tuple(x) if x else None for x in stored["locations"]]
+    found = engine.locate(book.pdf, paragraphs)
+    cache.write_text(json.dumps({"pdf": fingerprint, "locations": found}))
+    return found
+
+
+def _flags(book: bk.Book) -> dict[str, dict]:
+    path = book.work / "flags.json"
+    return {f["source"]: f for f in json.loads(path.read_text())} if path.exists() else {}
+
+
+def _highlights(translated: pymupdf.Page, text: str) -> list[list[float]]:
+    """Where a translation starts on the rebuilt page, found by its first words; empty when not found."""
+    words = strip_placeholders(text).split()
+    for n in (6, 4, 2):
+        if len(words) >= n:
+            hits = translated.search_for(" ".join(words[:n]))
+            if hits:
+                return [list(hits[0])]
+    return []
+
+
+def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> dict:
+    """Everything the review screen draws for one page."""
+    paragraphs = bk.load_paragraphs(book)
+    places = locations(book, engine)
+    translations = bk.current_translations(book) if (book.work / "translations.json").exists() else {}
+    edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
+    flags = _flags(book)
+    mono = out_dir / f"{book.pdf.stem}.{book.pair.dst}.pdf"
+    pages_of: dict[str, set[int]] = {}
+    current = 0
+    rows = []
+    for i, text in enumerate(paragraphs):
+        if places[i]:
+            current = places[i][0]
+        pages_of.setdefault(text, set()).add(current)
+        rows.append((i, text, current, places[i][1] if places[i] else None))
+    with pymupdf.open(book.pdf) as orig:
+        total = len(orig)
+        if not 1 <= page <= total:
+            raise ValueError(f"page {page} is outside the book's {total} pages")
+        size = [orig[page - 1].rect.width, orig[page - 1].rect.height]
+    translated_page = pymupdf.open(mono) if mono.exists() else None
+    try:
+        out = []
+        for i, text, at, box in rows:
+            if at != page or keep_as_is(text):
+                continue
+            flag = flags.get(text)
+            translation = translations.get(text)
+            out.append({
+                "id": i, "source": text, "translation": translation, "edited": text in edits,
+                "box": box, "kept_source": bool(flag and flag["kept_source"]),
+                "issues": flag["issues"] if flag else [],
+                "also_on": sorted(pages_of[text] - {page}),
+                "found_on_translation": (_highlights(translated_page[page - 1], translation)
+                                         if translated_page is not None and translation and page <= len(translated_page) else []),
+            })
+    finally:
+        if translated_page is not None:
+            translated_page.close()
+    return {"page": page, "pages": total, "size": size, "paragraphs": out, "translated": mono.exists()}
+
+
+def flagged_pages(book: bk.Book, engine: LayoutEngine) -> list[dict]:
+    """Pages holding paragraphs the checks marked, with the worst severity, so the owner can jump to them."""
+    flags = _flags(book)
+    places, paragraphs = locations(book, engine), bk.load_paragraphs(book)
+    worst: dict[int, str] = {}
+    current = 0
+    for i, text in enumerate(paragraphs):
+        if places[i]:
+            current = places[i][0]
+        flag = flags.get(text)
+        if flag and (flag["issues"] or flag["kept_source"]):
+            level = "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn"
+            worst[current] = "error" if "error" in (level, worst.get(current)) else "warn"
+    return [{"page": p, "level": lv} for p, lv in sorted(worst.items())]
+
+
+def save_edit(book: bk.Book, source: str, text: str) -> list[dict]:
+    """Store the owner's translation of `source` and re-run the checks on it; returns the issues left.
+
+    Placeholders must survive and the text must not be empty, or the page could not be built. Every
+    other finding is kept as a mark on the paragraph: the owner has the last word on wording.
+    """
+    if source not in set(bk.load_paragraphs(book)):
+        raise EditRefused("this paragraph is not in the book")
+    glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
+    issues = check(source, text, book.pair, glossary)
+    fatal = [i for i in issues if i.severity == "error" and i.kind in FATAL_KINDS]
+    if fatal:
+        raise EditRefused("; ".join(i.detail for i in fatal))
+    edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
+    edits[source] = text
+    book.edits_file.write_text(json.dumps(edits, ensure_ascii=False))
+    flags = [f for f in _flags(book).values() if f["source"] != source]
+    if issues:
+        flags.append({"source": source, "translation": text, "kept_source": False,
+                      "issues": [asdict(i) for i in issues]})
+    (book.work / "flags.json").write_text(json.dumps(flags, ensure_ascii=False, indent=2))
+    return [asdict(i) for i in issues]
+
+
+def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> dict[str, Path]:
+    """Build page `page` again from the current translations, put it into the full translation in place,
+    and rebuild the bilingual files that already exist from the changed PDF."""
+    stem = book.pdf.stem
+    mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
+    if not mono.exists():
+        raise ValueError("the book has not been translated and exported yet")
+    translations = bk.current_translations(book)
+    one = book.work / "page-rebuild.pdf"
+    broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page))
+    spliced = mono.with_name(mono.name + ".new")
+    with pymupdf.open(mono) as full, pymupdf.open(one) as built:
+        if len(built) != 1 or not 1 <= page <= len(full):
+            raise RuntimeError(f"the engine returned {len(built)} pages for page {page} of {len(full)}")
+        full.delete_page(page - 1)
+        full.insert_pdf(built, from_page=0, to_page=0, start_at=page - 1)
+        full.save(spliced, garbage=3, deflate=True)
+    spliced.replace(mono)
+    one.unlink(missing_ok=True)
+    broken, glued = find_line_defects(mono, translations)  # the whole book's lines, not only this page's
+    bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes)
+    outputs = {"full": mono}
+    for name, export in (("print", export_print), ("side-by-side", export_side_by_side)):
+        target = out_dir / f"{stem}.{book.pair}.{name}.pdf"
+        if target.exists():
+            export(book.pdf, mono, target)
+            outputs[name] = target
+    return outputs
+
+
+def page_png(pdf: Path, page: int, dpi: int = 100) -> bytes:
+    with pymupdf.open(pdf) as doc:
+        if not 1 <= page <= len(doc):
+            raise ValueError(f"page {page} is outside the book's {len(doc)} pages")
+        return doc[page - 1].get_pixmap(dpi=dpi).tobytes("png")

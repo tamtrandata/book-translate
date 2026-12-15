@@ -1,0 +1,79 @@
+"""A book PDF with a text layer and a layout engine stand-in that works on it.
+
+The engine reads the PDF's own text blocks as paragraphs and draws translations into the blocks' places,
+so the web app's flows (read, translate, review, rebuild one page, export) run through the real code with
+output a test can read. It stands in for BabelDOC, which tests/test_e2e.py and the journey run for real.
+"""
+from __future__ import annotations
+
+import pymupdf
+
+from alice_text import P1, P2
+
+PAGE_TEXTS = [
+    ["CHAPTER I. Down the Rabbit-Hole", P1],
+    [P2, "The Rabbit pulled out a watch at 4 o'clock and Alice fell down a hole 3 feet wide and 100 feet deep."],
+    ["There was nothing so very remarkable in that; nor did Alice think it so very much out of the way to hear the Rabbit say to itself, Oh dear! I shall be late!"],
+]
+
+
+def make_pdf(path, pages=PAGE_TEXTS):
+    with pymupdf.open() as doc:
+        for blocks in pages:
+            page = doc.new_page(width=420, height=595)
+            y = 50
+            for text in blocks:
+                page.insert_textbox(pymupdf.Rect(40, y, 380, y + 120), text, fontsize=10)
+                y += 150
+        doc.save(path)
+    return path
+
+
+def make_scan_pdf(path):
+    """A page that is only a picture: no text layer."""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 50, 50), False)
+        pix.clear_with(200)
+        page.insert_image(pymupdf.Rect(0, 0, 420, 595), pixmap=pix)
+        doc.save(path)
+    return path
+
+
+def _blocks(pdf):
+    with pymupdf.open(pdf) as doc:
+        for number, page in enumerate(doc, 1):
+            for b in page.get_text("blocks"):
+                if b[6] == 0:
+                    yield number, tuple(b[:4]), " ".join(b[4].split())
+
+
+class FakeEngine:
+    renders: list = []
+
+    def __init__(self, pair):
+        self.pair = pair
+
+    def extract(self, pdf, work, pages=None):
+        wanted = None if pages is None else {int(x) for part in pages.split(",") for x in
+                                              range(int(part.split("-")[0]), int(part.split("-")[-1]) + 1)}
+        return [t for n, _, t in _blocks(pdf) if wanted is None or n in wanted]
+
+    def locate(self, pdf, paragraphs):
+        places = {t: (n, box) for n, box, t in _blocks(pdf)}
+        return [places.get(p) for p in paragraphs]
+
+    def render(self, pdf, translations, out_pdf, work, pages=None):
+        FakeEngine.renders.append(pages)
+        wanted = None if pages is None else {int(pages)}
+        with pymupdf.open() as doc:
+            with pymupdf.open(pdf) as src:
+                for number, page in enumerate(src, 1):
+                    if wanted is not None and number not in wanted:
+                        continue
+                    new = doc.new_page(width=page.rect.width, height=page.rect.height)
+                    for n, box, text in _blocks(pdf):
+                        if n == number:
+                            new.insert_textbox(pymupdf.Rect(*box) + (0, 0, 0, 40), translations.get(text, text), fontsize=8)
+            out_pdf.parent.mkdir(parents=True, exist_ok=True)
+            doc.save(out_pdf)

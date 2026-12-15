@@ -13,9 +13,11 @@ from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
 from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudge
+from .providers import make_provider
 from .providers.base import Provider
 from .quote import Quote
 from .translate import BookTranslator, Result
+from .trial import TrialColumn, run_trial, write_report
 from .verify import find_overlaps, font_shrinks, leftover_source_lines, missing_translations
 
 
@@ -39,6 +41,10 @@ class Book:
     @property
     def glossary_file(self) -> Path:
         return self.work / "glossary.json"
+
+    @property
+    def edits_file(self) -> Path:
+        return self.work / "edits.json"
 
     @property
     def cache(self) -> Cache:
@@ -100,30 +106,54 @@ def approved_glossary(book: Book) -> Glossary | None:
 
 
 def quote(book: Book, provider: Provider, genre: str | None) -> Quote:
-    bt = BookTranslator(provider, book.cache, book.pair, genre=genre, glossary=approved_glossary(book))
-    return bt.quote(load_paragraphs(book))
+    cache = book.cache
+    try:
+        return BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book)).quote(load_paragraphs(book))
+    finally:
+        cache.close()
 
 
 def translate(book: Book, provider: Provider, *, genre: str | None, workers: int,
-              max_usd: float | None, progress=None) -> Result:
+              max_usd: float | None, progress=None, cancelled=lambda: False) -> Result:
     cache = book.cache
     bt = BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book),
-                        workers=workers, max_usd=max_usd)
-    result = bt.run(load_paragraphs(book), progress)
+                        workers=workers, max_usd=max_usd, cancelled=cancelled)
+    try:
+        result = bt.run(load_paragraphs(book), progress)
+    finally:
+        cache.close()
     (book.work / "translations.json").write_text(json.dumps(result.translations, ensure_ascii=False))
     (book.work / "flags.json").write_text(json.dumps(
         [{"source": f.source, "translation": f.translation, "kept_source": f.kept_source,
           "issues": [vars(i) for i in f.issues]} for f in result.flags], ensure_ascii=False, indent=2))
-    cache.close()
     return result
 
 
-def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: list[str],
-                   pages: str | None = None) -> dict[str, Path]:
+def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre: str | None) -> list[TrialColumn]:
+    """Translate `pages` with each model, side by side; the money spent counts toward the book's ceiling."""
+    paragraphs = engine.extract(book.pdf, book.work, pages)
+    columns = run_trial(paragraphs, [make_provider(s) for s in specs], book.pair, book.work, genre=genre)
+    ledger = book.cache
+    try:
+        for c in columns:
+            ledger.add_spend(c.cost_usd)
+    finally:
+        ledger.close()
+    write_report(paragraphs, columns, book.work / "trial.html")
+    return columns
+
+
+def current_translations(book: Book) -> dict[str, str]:
+    """What the render uses: the model's translations, with the owner's hand edits over them."""
     translations = json.loads((book.work / "translations.json").read_text())
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = book.pdf.stem
-    mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
+    if book.edits_file.exists():
+        translations.update(json.loads(book.edits_file.read_text()))
+    return translations
+
+
+def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, str], mono: Path,
+                      pages: str | None) -> tuple[list[BrokenWord], list[Gap], int]:
+    """Render `mono`, then re-render up to MAX_NUDGE_PASSES times with wider gaps before words cut at a line end."""
     engine.render(book.pdf, translations, mono, book.work, pages)
     broken, glued = find_line_defects(mono, translations)
     nudge_passes, gapped = 0, []  # gapped: cuts that have a wider gap in the render on disk
@@ -147,6 +177,16 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
             break
         trial.replace(mono)
         broken, glued, gapped, nudge_passes = trial_broken, trial_glued, placed, nudge_passes + 1
+    return broken, glued, nudge_passes
+
+
+def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: list[str],
+                   pages: str | None = None) -> dict[str, Path]:
+    translations = current_translations(book)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = book.pdf.stem
+    mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
+    broken, glued, nudge_passes = render_with_gaps(book, engine, translations, mono, pages)
     outputs = {"full": mono}
     original = book.pdf if pages is None else _slice(book, pages)
     write_layout_report(book, original, mono, translations, broken, glued, nudge_passes)

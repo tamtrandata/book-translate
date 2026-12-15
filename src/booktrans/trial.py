@@ -57,5 +57,6 @@ def write_report(paragraphs: list[str], columns: list[TrialColumn], out_html: Pa
         f"<table><tr><th>Source</th>{head}</tr>{rows}</table>"
     )
     out_html.with_suffix(".json").write_text(json.dumps(
-        [{"model": c.model, "cost_usd": c.cost_usd, "flagged": c.flagged, "error": c.error,
-          "translations": c.translations} for c in columns], ensure_ascii=False, indent=2))
+        {"paragraphs": paragraphs,
+         "columns": [{"model": c.model, "cost_usd": c.cost_usd, "flagged": c.flagged, "error": c.error,
+                      "translations": c.translations} for c in columns]}, ensure_ascii=False, indent=2))
