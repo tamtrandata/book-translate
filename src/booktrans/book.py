@@ -42,6 +42,14 @@ class Book:
     def glossary_file(self) -> Path:
         return self.work / "glossary.json"
 
+    def mono_path(self, out_dir: Path) -> Path:
+        """The full translated book."""
+        return out_dir / f"{self.pdf.stem}.{self.pair.dst}.pdf"
+
+    def export_path(self, out_dir: Path, layout: str) -> Path:
+        """A bilingual file; `layout` is print or side-by-side."""
+        return out_dir / f"{self.pdf.stem}.{self.pair}.{layout}.pdf"
+
     @property
     def edits_file(self) -> Path:
         return self.work / "edits.json"
@@ -122,6 +130,10 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
         result = bt.run(load_paragraphs(book), progress)
     finally:
         cache.close()
+    if result.cancelled or result.stopped_by_ceiling:
+        # Only the paragraphs reached are in `result`; written over the files of an earlier complete run they would
+        # leave the review screen and a page rebuild with source text for every paragraph not reached.
+        return result
     (book.work / "translations.json").write_text(json.dumps(result.translations, ensure_ascii=False))
     (book.work / "flags.json").write_text(json.dumps(
         [{"source": f.source, "translation": f.translation, "kept_source": f.kept_source,
@@ -184,17 +196,16 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
                    pages: str | None = None) -> dict[str, Path]:
     translations = current_translations(book)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = book.pdf.stem
-    mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
+    mono = book.mono_path(out_dir)
     broken, glued, nudge_passes = render_with_gaps(book, engine, translations, mono, pages)
     outputs = {"full": mono}
     original = book.pdf if pages is None else _slice(book, pages)
     write_layout_report(book, original, mono, translations, broken, glued, nudge_passes)
     if "print" in formats:
-        outputs["print"] = out_dir / f"{stem}.{book.pair}.print.pdf"
+        outputs["print"] = book.export_path(out_dir, "print")
         export_print(original, mono, outputs["print"])
     if "side-by-side" in formats:
-        outputs["side-by-side"] = out_dir / f"{stem}.{book.pair}.side-by-side.pdf"
+        outputs["side-by-side"] = book.export_path(out_dir, "side-by-side")
         export_side_by_side(original, mono, outputs["side-by-side"])
     return outputs
 

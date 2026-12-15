@@ -121,7 +121,8 @@ function jobView(j){
       j.total?` — ${j.done}/${j.total} đoạn (${pct}%)`:"", ` · ${j.seconds}s`)];
   if (j.state==="running"){
     out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
-    out.push(el("button",{class:"btn danger",onclick:()=>api("POST","jobs/"+j.id+"/cancel",{})},"Dừng"));
+    // Only the translating stage reads the stop flag; at other stages the button would promise a stop that does not come.
+    if (j.kind==="translate" && j.stage==="Dịch") out.push(el("button",{class:"btn danger",onclick:()=>api("POST","jobs/"+j.id+"/cancel",{})},"Dừng"));
   }
   if (j.message) out.push(msg(j.message, cls));
   if (j.state==="done" && j.kind==="translate" && j.result.total!==undefined){
@@ -227,7 +228,10 @@ function vTranslate(){
   const go = el("button",{class:"btn primary",disabled:!b.prepared,onclick:async()=>{
     try{ const j = await api("POST",`books/${b.id}/translate`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
+  const reread = !b.prepared && !b.job ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
+    el("button",{class:"btn",onclick:async()=>{ try{ const j = await api("POST",`books/${b.id}/prepare`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
   root.append(
+    reread,
     el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout),
     el("div",{class:"card"},el("h2",{},"2. Model"),picker.node,
       el("div",{class:"row"},el("label",{},"Thể loại: ",genre)),
@@ -329,7 +333,13 @@ function vReview(){
     try{ R.data = await api("GET",`books/${b.id}/review/${R.page}`); }catch(e){ pagesBox.replaceChildren(msg(e.message,"bad")); return; }
     paint();
   }
-  function paint(){ paintPages(); paras.replaceChildren(...R.data.paragraphs.map(paraView)); }
+  const LAYOUT = {overlap:"chữ đè lên chữ",cut_off:"chữ bị cắt cụt",shrunk:"chữ bị thu nhỏ",source_left:"còn dòng chưa dịch",cut_word:"từ bị cắt giữa dòng",glued:"từ dính nhau",wide_gap:"khoảng trắng rộng"};
+  function paint(){
+    paintPages();
+    const lay = R.data.layout.length ? el("div",{class:"card"},el("b",{},"Lỗi dàn trang đo được trên trang này"),
+      el("ul",{},R.data.layout.map(m=>el("li",{},(LAYOUT[m.kind]||m.kind)+": "+m.detail)))) : null;
+    paras.replaceChildren(...[lay,...R.data.paragraphs.map(paraView)].filter(Boolean));
+  }
   function paintPages(){
     const d = R.data; const rev = b.rev;
     const left = el("div",{class:"pagebox"},el("img",{src:`/api/books/${b.id}/page/${d.page}/orig.png`,alt:"Trang gốc"}));

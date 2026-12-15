@@ -40,7 +40,7 @@ class Result:
     cost_usd: float = 0.0
     stopped_by_ceiling: bool = False
     cancelled: bool = False  # the owner stopped the run; finished paragraphs are in the cache
-    skipped: int = 0  # paragraphs not sent because the ceiling stopped the run
+    skipped: int = 0  # paragraphs not sent because the ceiling stopped the run or the owner did
     spent_before_usd: float = 0.0  # billed for this book by earlier runs
     prompt_tokens: int = 0  # billed counts as the provider reported them
     completion_tokens: int = 0

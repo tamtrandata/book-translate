@@ -47,6 +47,56 @@ def _flags(book: bk.Book) -> dict[str, dict]:
     return {f["source"]: f for f in json.loads(path.read_text())} if path.exists() else {}
 
 
+def _marks(book: bk.Book) -> dict[str, dict]:
+    """The checks' marks per source text. A paragraph the owner edited is checked again on its edited text,
+    so its marks always describe what is printed, whatever the last translation run flagged."""
+    marks = _flags(book)
+    if book.edits_file.exists():
+        glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
+        for source, text in json.loads(book.edits_file.read_text()).items():
+            issues = check(source, text, book.pair, glossary)
+            marks.pop(source, None)
+            if issues:
+                marks[source] = {"source": source, "kept_source": False, "issues": [asdict(i) for i in issues]}
+    return marks
+
+
+def _rows(book: bk.Book, engine: LayoutEngine):
+    """(index, text, page, box) per paragraph, and the pages each text is printed on. A paragraph the engine
+    could not place takes the page of the one before it."""
+    paragraphs = bk.load_paragraphs(book)
+    places = locations(book, engine)
+    pages_of: dict[str, set[int]] = {}
+    rows, current = [], 0
+    for i, text in enumerate(paragraphs):
+        if places[i]:
+            current = places[i][0]
+        pages_of.setdefault(text, set()).add(current)
+        rows.append((i, text, current, places[i][1] if places[i] else None))
+    return rows, pages_of
+
+
+def _layout_marks(book: bk.Book, pages_of: dict[str, set[int]], translations: dict[str, str]) -> list[dict]:
+    """What the measurement of the built PDF found, per page: text over text, text cut off, type shrunk over 15%,
+    source-language lines left, words cut or glued at a line end, wide gaps."""
+    path = book.work / "layout-report.json"
+    if not path.exists():
+        return []
+    report = json.loads(path.read_text())
+    out = [{"page": o["page"], "kind": "overlap", "detail": f'{o["a"]} / {o["b"]}'} for o in report["overlaps"]]
+    out += [{"page": x["page"], "kind": "shrunk", "detail": f'{x["text"][:60]} (nhỏ hơn {x["ratio"]:.0%})'}
+            for x in report["shrunk_over_15_percent"]]
+    out += [{"page": x["page"], "kind": "cut_word", "detail": f'{x["before"]} | {x["after"]}'} for x in report["broken_words"]]
+    out += [{"page": x["page"], "kind": "glued", "detail": x["text"]} for x in report["glued_words"]]
+    out += [{"page": x["page"], "kind": "wide_gap", "detail": x["text"]} for x in report["wide_gaps"]]
+    out += [{"page": x["page"], "kind": "source_left", "detail": x["text"]} for x in report["source_left"]]
+    for tail in report["cut_off"]:
+        for source, text in translations.items():
+            if tail in text:
+                out += [{"page": pg, "kind": "cut_off", "detail": "…" + tail} for pg in sorted(pages_of.get(source, ()))]
+    return out
+
+
 def _highlights(translated: pymupdf.Page, text: str) -> list[list[float]]:
     """Where a translation starts on the rebuilt page, found by its first words; empty when not found."""
     words = strip_placeholders(text).split()
@@ -60,20 +110,11 @@ def _highlights(translated: pymupdf.Page, text: str) -> list[list[float]]:
 
 def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> dict:
     """Everything the review screen draws for one page."""
-    paragraphs = bk.load_paragraphs(book)
-    places = locations(book, engine)
+    rows, pages_of = _rows(book, engine)
     translations = bk.current_translations(book) if (book.work / "translations.json").exists() else {}
     edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
-    flags = _flags(book)
-    mono = out_dir / f"{book.pdf.stem}.{book.pair.dst}.pdf"
-    pages_of: dict[str, set[int]] = {}
-    current = 0
-    rows = []
-    for i, text in enumerate(paragraphs):
-        if places[i]:
-            current = places[i][0]
-        pages_of.setdefault(text, set()).add(current)
-        rows.append((i, text, current, places[i][1] if places[i] else None))
+    marks = _marks(book)
+    mono = book.mono_path(out_dir)
     with pymupdf.open(book.pdf) as orig:
         total = len(orig)
         if not 1 <= page <= total:
@@ -85,7 +126,7 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> 
         for i, text, at, box in rows:
             if at != page or keep_as_is(text):
                 continue
-            flag = flags.get(text)
+            flag = marks.get(text)
             translation = translations.get(text)
             out.append({
                 "id": i, "source": text, "translation": translation, "edited": text in edits,
@@ -98,22 +139,26 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> 
     finally:
         if translated_page is not None:
             translated_page.close()
-    return {"page": page, "pages": total, "size": size, "paragraphs": out, "translated": mono.exists()}
+    layout = [{"kind": m["kind"], "detail": m["detail"]} for m in _layout_marks(book, pages_of, translations) if m["page"] == page]
+    return {"page": page, "pages": total, "size": size, "paragraphs": out, "layout": layout, "translated": mono.exists()}
 
 
 def flagged_pages(book: bk.Book, engine: LayoutEngine) -> list[dict]:
-    """Pages holding paragraphs the checks marked, with the worst severity, so the owner can jump to them."""
-    flags = _flags(book)
-    places, paragraphs = locations(book, engine), bk.load_paragraphs(book)
+    """Pages with a paragraph the checks marked or a fault measured in the built PDF, worst level first on each page."""
+    marks = _marks(book)
+    rows, pages_of = _rows(book, engine)
     worst: dict[int, str] = {}
-    current = 0
-    for i, text in enumerate(paragraphs):
-        if places[i]:
-            current = places[i][0]
-        flag = flags.get(text)
+
+    def note(page: int, level: str) -> None:
+        worst[page] = "error" if "error" in (level, worst.get(page)) else "warn"
+
+    for _, text, page, _ in rows:
+        flag = marks.get(text)
         if flag and (flag["issues"] or flag["kept_source"]):
-            level = "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn"
-            worst[current] = "error" if "error" in (level, worst.get(current)) else "warn"
+            note(page, "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn")
+    translations = bk.current_translations(book) if (book.work / "translations.json").exists() else {}
+    for m in _layout_marks(book, pages_of, translations):
+        note(m["page"], "warn")
     return [{"page": p, "level": lv} for p, lv in sorted(worst.items())]
 
 
@@ -133,19 +178,13 @@ def save_edit(book: bk.Book, source: str, text: str) -> list[dict]:
     edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
     edits[source] = text
     book.edits_file.write_text(json.dumps(edits, ensure_ascii=False))
-    flags = [f for f in _flags(book).values() if f["source"] != source]
-    if issues:
-        flags.append({"source": source, "translation": text, "kept_source": False,
-                      "issues": [asdict(i) for i in issues]})
-    (book.work / "flags.json").write_text(json.dumps(flags, ensure_ascii=False, indent=2))
     return [asdict(i) for i in issues]
 
 
 def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> dict[str, Path]:
     """Build page `page` again from the current translations, put it into the full translation in place,
     and rebuild the bilingual files that already exist from the changed PDF."""
-    stem = book.pdf.stem
-    mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
+    mono = book.mono_path(out_dir)
     if not mono.exists():
         raise ValueError("the book has not been translated and exported yet")
     translations = bk.current_translations(book)
@@ -164,7 +203,7 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) 
     bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes)
     outputs = {"full": mono}
     for name, export in (("print", export_print), ("side-by-side", export_side_by_side)):
-        target = out_dir / f"{stem}.{book.pair}.{name}.pdf"
+        target = book.export_path(out_dir, name)
         if target.exists():
             export(book.pdf, mono, target)
             outputs[name] = target

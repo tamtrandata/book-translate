@@ -88,7 +88,7 @@ class App:
                 spent = ledger.spent()
             finally:
                 ledger.close()
-        mono = entry.out / f"{book.pdf.stem}.{book.pair.dst}.pdf"
+        mono = book.mono_path(entry.out)
         glossary = None
         if book.glossary_file.exists():
             g = Glossary.load(book.glossary_file)
@@ -232,7 +232,7 @@ class App:
         return self.jobs.start("trial", entry.id, work)
 
     def start_rebuild(self, entry, page: int) -> Job:
-        mono = entry.out / f"{entry.book.pdf.stem}.{entry.book.pair.dst}.pdf"
+        mono = entry.book.mono_path(entry.out)
         if not mono.exists():
             raise Refused(409, "Chưa dịch và dựng xong cả cuốn nên chưa dựng lại từng trang được.")
         if not 1 <= page <= entry.meta["pages"]:
@@ -280,14 +280,14 @@ class App:
         from ..export import export_print, export_side_by_side
 
         book = entry.book
-        mono = entry.out / f"{book.pdf.stem}.{book.pair.dst}.pdf"
+        mono = book.mono_path(entry.out)
         if not mono.exists():
             raise Refused(409, "Chưa có bản dịch để xuất.")
         if layout == "print":
-            path = entry.out / f"{book.pdf.stem}.{book.pair}.print.pdf"
+            path = book.export_path(entry.out, "print")
             export_print(book.pdf, mono, path)
         elif layout == "side-by-side":
-            path = entry.out / f"{book.pdf.stem}.{book.pair}.side-by-side.pdf"
+            path = book.export_path(entry.out, "side-by-side")
             export_side_by_side(book.pdf, mono, path)
         else:
             raise Refused(400, "Kiểu xuất phải là print hoặc side-by-side.")
@@ -409,6 +409,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _upload(self, query: dict) -> None:
         app = self.server.app
+        if app.jobs.running():
+            raise Refused(409, "Đang có một việc chạy; đợi xong hoặc dừng nó rồi mở sách mới.")
         length = int(self.headers.get("Content-Length") or 0)
         if not 0 < length <= MAX_PDF_BYTES:
             raise Refused(413, "Tệp PDF trống hoặc lớn hơn 400 MB.")
@@ -499,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
         if which == "orig.png":
             pdf = entry.pdf
         elif which == "trans.png":
-            pdf = entry.out / f"{entry.book.pdf.stem}.{entry.book.pair.dst}.pdf"
+            pdf = entry.book.mono_path(entry.out)
             if not pdf.exists():
                 raise Refused(404, "Chưa có bản dịch.")
         else:

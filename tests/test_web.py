@@ -174,6 +174,32 @@ def test_quote_shows_cost_ceiling_and_money_already_spent(web, book):
     q = web.ok("POST", f"books/{book}/quote")
     assert q["requests"] >= 5 and q["usd"] > 0 and q["ceiling_usd"] == 0.0001 and q["over_ceiling"] is True
     assert q["thinking"] == 4.0 and "hidden thinking" in q["line"]
+    assert q["spent_usd"] == 0
+    # A ceiling the quote alone fits under is crossed once money already spent on the book is added.
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": q["usd"] * 1.5})
+    assert web.ok("POST", f"books/{book}/quote")["over_ceiling"] is False
+    web.ok("POST", f"books/{book}/trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1-2"})
+    web.server.app.jobs.wait_idle()
+    after = web.ok("POST", f"books/{book}/quote")
+    assert after["spent_usd"] > 0 and after["over_ceiling"] is (after["spent_usd"] + after["usd"] > after["ceiling_usd"])
+    assert after["over_ceiling"] is True
+
+
+def test_an_openrouter_model_and_the_claude_plan_can_be_chosen_and_quoted(web, book, standin):
+    standin.models = {"data": [
+        {"id": "vendor/alpha", "name": "Alpha", "context_length": 32000, "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+        {"id": "other/beta", "name": "Beta", "context_length": 8000, "pricing": {"prompt": "0.00001", "completion": "0.00002"}},
+    ]}
+    web.ok("PUT", "keys/openrouter", {"key": "sk-or-test-key-123456"})
+    found = web.ok("GET", "openrouter-models?q=alp")
+    assert [m["id"] for m in found] == ["vendor/alpha"]
+    web.ok("PUT", f"books/{book}/settings", {"model": "openrouter:vendor/alpha", "max_usd": 50})
+    assert web.ok("GET", f"books/{book}")["settings"]["model"] == "openrouter:vendor/alpha"
+    q = web.ok("POST", f"books/{book}/quote")
+    assert "vendor/alpha" in q["model"] and q["usd"] > 0
+    web.ok("PUT", f"books/{book}/settings", {"model": "claude:sonnet"})
+    q = web.ok("POST", f"books/{book}/quote")
+    assert "sonnet" in q["model"] and q["usd"] == 0 and q["over_ceiling"] is False
 
 
 def test_a_ceiling_below_the_quote_stops_the_job_before_anything_is_sent(web, book, standin):
@@ -396,6 +422,67 @@ def test_a_fresh_check_after_an_edit_clears_or_sets_the_mark(web, book, standin)
     assert fixed["issues"] == []
     again = next(p for p in web.ok("GET", f"books/{book}/review/2")["paragraphs"] if p["id"] == marked["id"])
     assert again["issues"] == []
+    assert {"page": 2, "level": "error"} not in web.ok("GET", f"books/{book}/flagged-pages")
+    # An edit that drops the number sets the mark again, on the edited text.
+    broken = web.ok("PUT", f"books/{book}/paragraph", {"source": marked["source"], "translation": "Không còn số nào."})
+    assert any(i["kind"] == "numbers" for i in broken["issues"])
+    now = next(p for p in web.ok("GET", f"books/{book}/review/2")["paragraphs"] if p["id"] == marked["id"])
+    assert any(i["kind"] == "numbers" for i in now["issues"]) and now["edited"]
+
+
+def test_the_marks_of_an_edited_paragraph_survive_the_next_translation_run(web, book, standin):
+    standin.drop_digits_until_retry = True
+    standin.never_fix = True
+    translate(web, book, mode="full", max_usd=5)
+    marked = next(p for p in web.ok("GET", f"books/{book}/review/2")["paragraphs"] if p["issues"])
+    web.ok("PUT", f"books/{book}/paragraph", {"source": marked["source"], "translation": marked["source"].replace("o'clock", "giờ")})
+    translate(web, book, mode="full", max_usd=5)  # the run rewrites flags.json from the model's own output
+    again = next(p for p in web.ok("GET", f"books/{book}/review/2")["paragraphs"] if p["id"] == marked["id"])
+    assert again["issues"] == [] and again["edited"]
+
+
+def test_a_stopped_run_keeps_the_last_finished_translation_for_page_rebuilds(web, book, standin):
+    from booktrans import book as bk
+    from booktrans.providers import make_provider
+
+    translate(web, book, mode="full", max_usd=5)
+    entry = web.server.app.library.get(book)
+    before = (entry.book.work / "translations.json").read_text()
+    flags = (entry.book.work / "flags.json").read_text()
+    seen = len(standin.chat_requests())
+    stopped = bk.translate(entry.book, make_provider("deepseek:deepseek-flash"), genre=None, workers=1,
+                           max_usd=None, cancelled=lambda: True)
+    assert stopped.cancelled
+    assert (entry.book.work / "translations.json").read_text() == before
+    assert (entry.book.work / "flags.json").read_text() == flags
+    assert len(standin.chat_requests()) >= seen
+
+
+def test_a_new_book_is_refused_while_a_job_runs(web, book, tmp_path):
+    gate = threading.Event()
+    web.server.app.jobs.start("x", book, lambda j: gate.wait(10))
+    try:
+        r = web.call("POST", "books?name=b.pdf&pair=en-vi", content=make_pdf(tmp_path / "b.pdf").read_bytes(),
+                     headers={"Content-Type": "application/pdf"})
+        assert r.status_code == 409
+        assert len(web.ok("GET", "state")["books"]) == 1
+    finally:
+        gate.set()
+
+
+def test_the_layout_faults_measured_in_the_built_pdf_reach_the_review_screen(web, book):
+    translate(web, book, mode="full", max_usd=5)
+    entry = web.server.app.library.get(book)
+    path = entry.book.work / "layout-report.json"
+    report = json.loads(path.read_text())
+    report = {k: ([] if isinstance(v, list) else v) for k, v in report.items()}
+    report["overlaps"] = [{"page": 2, "a": "Chữ một", "b": "Chữ hai"}]
+    report["wide_gaps"] = [{"page": 3, "text": "một  khoảng"}]
+    path.write_text(json.dumps(report))
+    assert [m["kind"] for m in web.ok("GET", f"books/{book}/review/2")["layout"]] == ["overlap"]
+    assert web.ok("GET", f"books/{book}/review/1")["layout"] == []
+    levels = {f["page"]: f["level"] for f in web.ok("GET", f"books/{book}/flagged-pages")}
+    assert levels[2] == "warn" and levels[3] == "warn"
 
 
 def test_rebuilding_a_page_before_the_book_is_translated_is_refused(web, book):
