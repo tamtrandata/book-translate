@@ -53,6 +53,7 @@ class StandIn:
         self.fail_next: list[int] = []  # HTTP status codes to return for the next calls, in order
         self.delay = 0.0
         self.models = models or {"data": []}
+        self.models_fail = 0  # how many next /models reads answer HTTP 503
         self.keep_words: set[str] = set()
         self.drop_digits_until_retry = False
         self.never_fix = False
@@ -79,7 +80,11 @@ class StandIn:
                     else:
                         self._send(200, {"data": {}})
                 elif self.path.endswith("/models"):
-                    self._send(200, standin.models)
+                    if standin.models_fail:
+                        standin.models_fail -= 1
+                        self._send(503, {"error": "injected"})
+                    else:
+                        self._send(200, standin.models)
                 else:
                     self._send(404, {})
 

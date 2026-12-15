@@ -21,6 +21,11 @@ from booktrans.web.server import App, LocalServer  # noqa: E402
 with StandIn() as s:
     s.keep_words = {"Alice", "ALICE", "Rabbit", "Duchess"}
     s.valid_key = "good-key"
+    s.models = {"data": [
+        {"id": "vendor/alpha", "name": "Alpha", "context_length": 32000, "pricing": {"prompt": "0.0000008", "completion": "0.0000016"}},
+        {"id": "other/beta-thinking", "name": "Beta", "context_length": 64000, "pricing": {"prompt": "0.000004", "completion": "0.000012"},
+         "supported_parameters": ["reasoning"]}]}
+    s.models_fail = 1  # the first model-list read fails, to see its message in the page
     os.environ.update(BOOKTRANS_DEEPSEEK_URL=s.url, BOOKTRANS_OPENROUTER_URL=s.url)
     server = LocalServer(App(), port)
     print(f"serving {server.url} (provider stand-in at {s.url})", flush=True)

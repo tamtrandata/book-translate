@@ -202,6 +202,15 @@ def test_an_openrouter_model_and_the_claude_plan_can_be_chosen_and_quoted(web, b
     assert "sonnet" in q["model"] and q["usd"] == 0 and q["over_ceiling"] is False
 
 
+def test_a_model_list_the_service_cannot_give_shows_its_http_failure_and_then_recovers(web, standin):
+    standin.models = {"data": [{"id": "vendor/alpha", "name": "Alpha", "context_length": 1000,
+                                "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]}
+    standin.models_fail = 1
+    r = web.call("GET", "openrouter-models")
+    assert r.status_code == 502 and "503" in r.text
+    assert [m["id"] for m in web.ok("GET", "openrouter-models")] == ["vendor/alpha"]
+
+
 def test_a_ceiling_below_the_quote_stops_the_job_before_anything_is_sent(web, book, standin):
     job = translate(web, book, max_usd=0.0001)
     assert job["state"] == "stopped" and "vượt trần $0.0001 cho cả cuốn" in job["message"]
