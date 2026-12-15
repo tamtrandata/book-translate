@@ -1,0 +1,107 @@
+"""A local server shaped like the OpenAI-style chat API and OpenRouter's model list.
+
+It stands in for the paid services in tests and journeys. It does not translate: it turns
+each English word into a Vietnamese syllable chosen by hash, keeping punctuation, numbers and
+placeholders, so layout, cache, checks and cost handling run through the real code with
+output that is clearly not English. It proves host behaviour, not a real model's quality.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SYLLABLES = ("của là và những được trong một cho không với người này đã các có để khi nên rất "
+             "mình họ bởi nhưng thì mà cũng như về sau ông bà cô cậu nhà trời đất nước lúc đây "
+             "ấy nào hơn đến ra lại vào trên dưới nữa còn chỉ sẽ phải đều bao giờ nói thấy").split()
+TOKEN = re.compile(r"\{\s*v\s*\d+\s*\}|<\s*style\s+id\s*=\s*'\s*\d+\s*'\s*>|<\s*/\s*style\s*>|[^\W\d_]+|\d[\d.,]*|\s+|.", re.S)
+KEEP_CAPITALISED = re.compile(r"^[A-Z][a-z]+$")
+
+
+def pseudo_vi(text: str, keep: set[str] = frozenset()) -> str:
+    out = []
+    for m in TOKEN.finditer(text):
+        t = m.group(0)
+        if t.isalpha() and t.isascii():
+            if t in keep:
+                out.append(t)
+            else:
+                s = SYLLABLES[int(hashlib.sha256(t.lower().encode()).hexdigest(), 16) % len(SYLLABLES)]
+                out.append(s.capitalize() if t[0].isupper() else s)
+        else:
+            out.append(t)
+    return "".join(out)
+
+
+class StandIn:
+    def __init__(self, models: dict | None = None):
+        self.requests: list[dict] = []
+        self.fail_next: list[int] = []  # HTTP status codes to return for the next calls, in order
+        self.delay = 0.0
+        self.models = models or {"data": []}
+        self.keep_words: set[str] = set()
+        self.drop_digits_until_retry = False
+        self.never_fix = False
+        self._lock = threading.Lock()
+        standin = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):  # keep test output quiet
+                pass
+
+            def _send(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.endswith("/models"):
+                    self._send(200, standin.models)
+                else:
+                    self._send(404, {})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with standin._lock:
+                    standin.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+                    status = standin.fail_next.pop(0) if standin.fail_next else 200
+                if status != 200:
+                    return self._send(status, {"error": "injected"})
+                user = body["messages"][-1]["content"]
+                m = re.search(r"<translate>\n(.*?)\n</translate>", user, re.S)
+                if m:
+                    answer = pseudo_vi(m.group(1), standin.keep_words)
+                    retry = "previous answer had problems" in user
+                    if standin.drop_digits_until_retry and (not retry or standin.never_fix):
+                        answer = re.sub(r"\d+", "", answer)
+                elif "glossary" in body["messages"][0]["content"].lower():
+                    answer = json.dumps({"entries": [
+                        {"source": "Alice", "target": "Alice", "kind": "name"},
+                        {"source": "White Rabbit", "target": "Thỏ Trắng", "kind": "name"},
+                        {"source": "Alice to the Rabbit", "target": "cô / bác", "kind": "address"}]})
+                else:
+                    answer = "ok"
+                n_in = sum(len(x["content"]) for x in body["messages"]) // 4
+                self._send(200, {"choices": [{"message": {"content": answer}}],
+                                 "usage": {"prompt_tokens": n_in, "completion_tokens": len(answer) // 4}})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def chat_requests(self):
+        return [r for r in self.requests if r["path"].endswith("/chat/completions")]

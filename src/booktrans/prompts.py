@@ -1,0 +1,46 @@
+"""Builds the exact request for one paragraph unit; quoting and translating share this code."""
+
+from __future__ import annotations
+
+from .glossary import Glossary
+from .languages import DST_STYLE, GENRES, Pair
+
+CONTEXT_PARAGRAPHS = 3
+MAX_CONTEXT_CHARS = 1500
+
+
+def system_prompt(pair: Pair, genre: str | None) -> str:
+    kind = GENRES.get(genre or "", "a book")
+    return (
+        f"You are a professional book translator. Translate {pair.src_name} to {pair.dst_name}. "
+        f"The text is from {kind}.\n"
+        f"{DST_STYLE.get(pair.dst, '')}\n"
+        "Rules:\n"
+        "- Answer with the translation of the text inside <translate> only: no notes, no quotes around it, no tags.\n"
+        "- Keep every placeholder such as {v1}, <style id='2'> and </style> exactly as written, "
+        "the same number of times, placed where the matching words are in your translation.\n"
+        "- Never change numbers. Never leave a sentence untranslated. Never shorten or skip anything.\n"
+        "- Use the glossary spellings exactly. <context> is only for understanding: do not translate it."
+    )
+
+
+def user_prompt(text: str, context: list[str], glossary: Glossary | None) -> str:
+    parts: list[str] = []
+    entries = glossary.relevant(text + "\n" + "\n".join(context)) if glossary else []
+    if entries:
+        lines = "\n".join(f"{e.source} => {e.target}" + (f"  ({e.note})" if e.note else "") for e in entries[:60])
+        parts.append(f"<glossary>\n{lines}\n</glossary>")
+    if context:
+        body = "\n".join(context)[-MAX_CONTEXT_CHARS:]
+        parts.append(f"<context>\n{body}\n</context>")
+    parts.append(f"<translate>\n{text}\n</translate>")
+    return "\n\n".join(parts)
+
+
+def clean_answer(raw: str) -> str:
+    t = raw.strip()
+    if t.startswith("<translate>"):
+        t = t[len("<translate>"):]
+    if t.endswith("</translate>"):
+        t = t[: -len("</translate>")]
+    return t.strip()

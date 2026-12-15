@@ -1,0 +1,169 @@
+"""booktrans command line."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import getpass
+import sys
+import time
+from pathlib import Path
+
+from . import book as bk
+from .engine.babeldoc_engine import BabelDocEngine
+from .languages import DEFAULT_PAIR, GENRES, Pair, parse_pair
+from .providers import make_provider
+from .providers.base import ProviderError
+from .providers.deepseek import seconds_until_offpeak
+from .providers.openrouter import fetch_models
+from .quote import OverCeiling
+from .secrets import delete_key, install_log_redaction, set_key
+from .trial import run_trial, write_report
+
+
+def _book(args) -> bk.Book:
+    pdf = Path(args.pdf).resolve()
+    work = Path(args.work).resolve() if args.work else Path.cwd() / "work" / pdf.stem
+    return bk.Book(pdf, work, parse_pair(args.pair))
+
+
+def _common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("pdf")
+    p.add_argument("--work", help="folder for this book's cache and notes (default ./work/<name>)")
+    p.add_argument("--pair", default="-".join(DEFAULT_PAIR), help="source-target, e.g. en-vi, zh-vi, ja-vi")
+
+
+def _model(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--model", default="deepseek:deepseek-flash",
+                   help="deepseek:deepseek-flash | deepseek:deepseek-v4-pro | openrouter:<id> | claude:sonnet | claude:opus")
+    p.add_argument("--genre", choices=sorted(GENRES))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="booktrans")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    k = sub.add_parser("keys", help="store an API key outside the project")
+    ks = k.add_subparsers(dest="action", required=True)
+    for action in ("set", "delete"):
+        a = ks.add_parser(action)
+        a.add_argument("provider", choices=["deepseek", "openrouter"])
+
+    m = sub.add_parser("models", help="list OpenRouter models with prices")
+    m.add_argument("provider", choices=["openrouter"])
+    m.add_argument("--filter", default="")
+
+    prep = sub.add_parser("prepare", help="read the PDF's paragraphs")
+    _common(prep)
+    prep.add_argument("--pages")
+
+    g = sub.add_parser("glossary", help="extract or approve the names/terms table")
+    gs = g.add_subparsers(dest="action", required=True)
+    ge = gs.add_parser("extract")
+    _common(ge)
+    _model(ge)
+    ga = gs.add_parser("approve")
+    _common(ga)
+
+    q = sub.add_parser("quote", help="price estimate before translating")
+    _common(q)
+    _model(q)
+
+    t = sub.add_parser("translate", help="translate and export")
+    _common(t)
+    _model(t)
+    t.add_argument("--max-usd", type=float, help="refuse or stop above this amount")
+    t.add_argument("--workers", type=int, default=4)
+    t.add_argument("--formats", default="full,print", help="comma list of full, print, side-by-side")
+    t.add_argument("--out", default="out")
+    t.add_argument("--offpeak", action="store_true", help="DeepSeek only: wait for the half-price window")
+    t.add_argument("--pages", help="only these pages, e.g. 5-7")
+
+    tr = sub.add_parser("trial", help="compare 2-4 models on a few pages")
+    _common(tr)
+    tr.add_argument("--models", required=True, help="comma list of provider:model")
+    tr.add_argument("--pages", default="5-7")
+    tr.add_argument("--genre", choices=sorted(GENRES))
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    install_log_redaction()
+    args = build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except OverCeiling as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    except (ProviderError, bk.GlossaryNotApproved, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _dispatch(args) -> int:
+    if args.cmd == "keys":
+        if args.action == "set":
+            path = set_key(args.provider, getpass.getpass(f"{args.provider} API key (hidden): "))
+            print(f"Saved to {path} (owner-only).")
+        else:
+            delete_key(args.provider)
+            print("Deleted.")
+        return 0
+    if args.cmd == "models":
+        for m in fetch_models():
+            if args.filter.lower() in m.id.lower():
+                print(f"{m.id}\t${m.price.input:.2f}/${m.price.output:.2f} per M tokens\tctx {m.context_length}")
+        return 0
+
+    book = _book(args)
+    engine = BabelDocEngine(book.pair)
+    if args.cmd == "prepare":
+        n = len(bk.prepare(book, engine, args.pages))
+        print(f"{n} paragraphs -> {book.paragraphs_file}")
+    elif args.cmd == "glossary":
+        if args.action == "extract":
+            g = bk.build_glossary(book, make_provider(args.model))
+            print(f"{len(g.entries)} entries written to {book.glossary_file}. Review it, then run: booktrans glossary approve")
+        else:
+            from .glossary import Glossary
+            g = Glossary.load(book.glossary_file)
+            g.approved = True
+            g.save(book.glossary_file)
+            print("Glossary approved.")
+    elif args.cmd == "quote":
+        print(bk.quote(book, make_provider(args.model), args.genre).line())
+    elif args.cmd == "translate":
+        provider = make_provider(args.model)
+        if args.offpeak:
+            if provider.name != "deepseek":
+                raise ValueError("--offpeak only applies to DeepSeek")
+            wait = seconds_until_offpeak(dt.datetime.now(dt.timezone.utc))
+            if wait:
+                print(f"Waiting {wait / 3600:.1f} h for the DeepSeek half-price window...")
+                time.sleep(wait)
+        if not book.paragraphs_file.exists():
+            bk.prepare(book, engine, args.pages)
+        print(bk.quote(book, provider, args.genre).line())
+        result = bk.translate(book, provider, genre=args.genre, workers=args.workers, max_usd=args.max_usd,
+                              progress=lambda d, n: print(f"\r{d}/{n}", end="", file=sys.stderr))
+        print(f"\nreplaced {result.replaced}/{result.total} ({result.replaced_ratio:.1%}), "
+              f"{result.requests} requests, {result.cache_hits} cache hits, ${result.cost_usd:.4f}, "
+              f"{len(result.flags)} flagged -> {book.work / 'flags.json'}")
+        out = bk.render_outputs(book, engine, Path(args.out), args.formats.split(","), args.pages)
+        for k, v in out.items():
+            if not k.startswith("_"):
+                print(f"{k}: {v}")
+    elif args.cmd == "trial":
+        engine_paragraphs = engine.extract(book.pdf, book.work, args.pages)
+        providers = [make_provider(s) for s in args.models.split(",")]
+        cols = run_trial(engine_paragraphs, providers, book.pair, book.work, genre=args.genre)
+        out = book.work / "trial.html"
+        write_report(engine_paragraphs, cols, out)
+        for c in cols:
+            print(f"{c.model}: ${c.cost_usd:.4f}, {c.flagged} flagged{' ERROR ' + c.error if c.error else ''}")
+        print(f"comparison: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

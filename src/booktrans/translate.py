@@ -1,0 +1,175 @@
+"""Paragraph-by-paragraph translation with context, glossary, cache, retry and a money ceiling."""
+
+from __future__ import annotations
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import prompts
+from .cache import Cache, request_key
+from .checks import Issue, check, has_error
+from .glossary import Glossary
+from .languages import Pair
+from .paragraphs import Unit, group, split_translation
+from .placeholders import strip_placeholders
+from .providers.base import Provider, ProviderError, ProviderRejected
+from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
+
+MAX_CONSECUTIVE_FAILURES = 5
+FATAL_KINDS = ("placeholders", "empty")  # a translation with these cannot be placed on the page
+
+
+@dataclass
+class Flag:
+    source: str
+    translation: str
+    issues: list[Issue]
+    kept_source: bool
+
+
+@dataclass
+class Result:
+    translations: dict[str, str] = field(default_factory=dict)
+    flags: list[Flag] = field(default_factory=list)
+    total: int = 0
+    replaced: int = 0
+    requests: int = 0
+    cache_hits: int = 0
+    cost_usd: float = 0.0
+    stopped_by_ceiling: bool = False
+
+    @property
+    def replaced_ratio(self) -> float:
+        return self.replaced / self.total if self.total else 1.0
+
+
+@dataclass(frozen=True)
+class Request:
+    unit_index: int
+    system: str
+    user: str
+    key: str
+
+
+class BookTranslator:
+    def __init__(self, provider: Provider, cache: Cache, pair: Pair, *, genre: str | None = None,
+                 glossary: Glossary | None = None, workers: int = 4, max_usd: float | None = None):
+        self.provider, self.cache, self.pair = provider, cache, pair
+        self.genre, self.glossary, self.workers, self.max_usd = genre, glossary, workers, max_usd
+        self._lock = threading.Lock()
+
+    def _context(self, units: list[Unit], i: int) -> list[str]:
+        prev = units[max(0, i - prompts.CONTEXT_PARAGRAPHS):i]
+        return [" ".join(strip_placeholders(u.text).split()) for u in prev]
+
+    def _request(self, units: list[Unit], i: int, text: str | None = None) -> Request:
+        system = prompts.system_prompt(self.pair, self.genre)
+        user = prompts.user_prompt(text if text is not None else units[i].text, self._context(units, i), self.glossary)
+        return Request(i, system, user, request_key(self.provider.identity() + self.pair.src + self.pair.dst, system, user))
+
+    def plan(self, paragraphs: list[str]) -> tuple[list[Unit], list[Request]]:
+        units = group(paragraphs)
+        return units, [self._request(units, i) for i in range(len(units))]
+
+    def quote(self, paragraphs: list[str]) -> Quote:
+        _, reqs = self.plan(paragraphs)
+        todo = [r for r in reqs if self.cache.get(r.key) is None]
+        pt = sum(count_tokens(r.system) + count_tokens(r.user) for r in todo)
+        ct = int(sum(count_tokens(r.user) for r in todo) * OUTPUT_TOKEN_FACTOR * 0.8)
+        price = self.provider.price()
+        return Quote(self.provider.identity(), len(todo), len(reqs) - len(todo), pt, ct, price.cost(pt, ct))
+
+    def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None) -> Result:
+        units, reqs = self.plan(paragraphs)
+        quote = self.quote(paragraphs)
+        if self.max_usd is not None and quote.usd > self.max_usd:
+            raise OverCeiling(quote, self.max_usd)
+        result = Result(total=len(paragraphs))
+        state = {"failures": 0, "fatal": None, "done": 0}
+
+        def work(i: int) -> None:
+            if state["fatal"] is not None or (result.stopped_by_ceiling):
+                return
+            try:
+                self._do_unit(units, i, reqs[i], result, state)
+            except ProviderRejected as exc:
+                state["fatal"] = exc
+            except ProviderError:
+                with self._lock:
+                    state["failures"] += 1
+                    if state["failures"] >= MAX_CONSECUTIVE_FAILURES:
+                        state["fatal"] = ProviderError("too many consecutive provider failures; run stopped, progress is saved")
+                    for part in units[i].parts:
+                        result.flags.append(Flag(part, "", [Issue("provider", "error", "provider failed")], True))
+            with self._lock:
+                state["done"] += 1
+                if progress:
+                    progress(state["done"], len(units))
+
+        pool = ThreadPoolExecutor(max_workers=self.workers)
+        try:
+            list(pool.map(work, range(len(units))))
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
+        if state["fatal"] is not None:
+            raise state["fatal"]
+        return result
+
+    def _call(self, system: str, user: str, result: Result) -> str:
+        with self._lock:
+            if self.max_usd is not None and result.cost_usd >= self.max_usd:
+                result.stopped_by_ceiling = True
+                raise ProviderError("money ceiling reached")
+        completion = self.provider.complete(system, user)
+        with self._lock:
+            result.requests += 1
+            result.cost_usd += completion.cost_usd
+        return prompts.clean_answer(completion.text)
+
+    def _translate_text(self, text: str, req: Request, result: Result) -> tuple[str, list[Issue]]:
+        cached = self.cache.get(req.key)
+        if cached is not None:
+            with self._lock:
+                result.cache_hits += 1
+            return cached, check(text, cached, self.pair, self.glossary)
+        answer = self._call(req.system, req.user, result)
+        issues = check(text, answer, self.pair, self.glossary)
+        if has_error(issues):
+            note = "; ".join(i.detail for i in issues if i.severity == "error")
+            retry_user = req.user + f"\n\nYour previous answer had problems: {note}. Translate again and fix them."
+            answer2 = self._call(req.system, retry_user, result)
+            issues2 = check(text, answer2, self.pair, self.glossary)
+            if len(issues2) <= len(issues):
+                answer, issues = answer2, issues2
+        self.cache.put(req.key, answer)
+        return answer, issues
+
+    def _do_unit(self, units: list[Unit], i: int, req: Request, result: Result, state: dict) -> None:
+        unit = units[i]
+        translated, issues = self._translate_text(unit.text, req, result)
+        with self._lock:
+            state["failures"] = 0
+        pieces = split_translation(translated, unit.parts)
+        if pieces is None:
+            # No cut keeps placeholders with their owners: translate the fragments separately instead.
+            for part in unit.parts:
+                sub, sub_issues = self._translate_text(part, self._request(units, i, part), result)
+                self._record(part, sub, sub_issues, result)
+            return
+        for part, piece in zip(unit.parts, pieces):
+            part_issues = check(part, piece, self.pair, self.glossary) if len(unit.parts) > 1 else issues
+            self._record(part, piece, part_issues, result)
+
+    def _record(self, source: str, translated: str, issues: list[Issue], result: Result) -> None:
+        errors = [i for i in issues if i.severity == "error"]
+        keep_source = any(i.kind in FATAL_KINDS for i in errors)
+        with self._lock:
+            if keep_source:
+                result.translations[source] = source
+            else:
+                result.translations[source] = translated
+                result.replaced += 1
+            if issues:
+                result.flags.append(Flag(source, translated, issues, keep_source))
