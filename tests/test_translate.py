@@ -113,6 +113,7 @@ def test_trial_compares_two_to_four_models_and_survives_one_failing(standin, tmp
 
 def test_lone_letter_that_is_a_drop_cap_anywhere_is_blanked_everywhere(standin, tmp_path):
     """BabelDOC asks by source text only: one stray 'A' elsewhere must not bring the drop cap back."""
+    standin.keep_words = {"Alice"}
     bt, _ = make(standin, tmp_path, workers=1)
     r = bt.run(["A", "lice was beginning to get very tired of sitting by her sister on the bank,", "A"])
     assert r.translations["A"] == "​"

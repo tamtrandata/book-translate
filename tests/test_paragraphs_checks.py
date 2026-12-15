@@ -90,3 +90,9 @@ def test_page_tags_and_lone_letters_are_not_sent_to_a_model():
     from booktrans.paragraphs import keep_as_is
     assert keep_as_is("5") and keep_as_is("A") and keep_as_is("{v1}Pg {v2}")
     assert not keep_as_is("Oh dear!") and not keep_as_is("{v1} Alice was late")
+
+
+def test_drop_cap_with_its_opening_quote_mark_joins_the_paragraph():
+    """Real case: Alice chapter 2 opens with a big “C then 'uriouser and curiouser!'"""
+    units = group(["II—THE POOL OF TEARS", '"C', "uriouser and curiouser!\" cried Alice (she was so much surprised)."])
+    assert units[1].dropcap and units[1].text.startswith('"Curiouser')

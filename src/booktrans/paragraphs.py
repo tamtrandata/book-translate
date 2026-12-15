@@ -29,7 +29,7 @@ class Unit:
 
 def is_dropcap_pair(letter: str, rest: str) -> bool:
     """A large first letter is its own text box; the paragraph after it starts mid-word in lowercase."""
-    l = letter.strip()
+    l = letter.strip().lstrip("“\"‘'")  # a big letter may carry its opening quote mark
     return len(l) == 1 and l.isalpha() and l.isupper() and _starts_continuation(rest)
 
 
