@@ -218,4 +218,5 @@ def test_real_babeldoc_cut_words_on_alice_pages_are_re_laid_without_gluing_words
     report = json.loads((book.work / "layout-report.json").read_text())
     cut_after, glued_after = find_line_defects(out["full"], translations)
     assert glued_after == [] and [vars(b) for b in cut_after] == report["broken_words"]
+    assert [vars(g) for g in find_wide_gaps(out["full"])] == report["wide_gaps"]
     assert len(cut_after) < len(cut_before) and report["broken_word_render_passes"] >= 1
