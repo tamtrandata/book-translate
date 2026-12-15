@@ -217,6 +217,15 @@ def test_a_formula_still_rewritten_after_the_retry_is_flagged_and_the_translatio
     assert len(tried) == 2
 
 
+def test_a_paragraph_with_a_lost_formula_and_a_moved_bracket_has_one_flag_holding_both_issues(standin, tmp_path):
+    standin.rewrite_formulas = 99
+    provider = DeepSeekProvider(api_key="k", base_url=standin.url)
+    bt = BookTranslator(provider, Cache(tmp_path / "c.sqlite"), PAIR, workers=1)
+    result = bt.run([NOTATION], pieces=[Piece(shown=NOTATION.replace("p A B", "p(A|B)"), formulas=("p(A|B)",), inexact=True)])
+    (flag,) = result.flags
+    assert [(i.kind, i.severity) for i in flag.issues] == [("formulas", "error"), ("formulas", "warn")]
+
+
 def test_the_two_halves_of_a_sentence_are_sent_once_together_never_alone(standin, tmp_path):
     result = run(standin, tmp_path)
     assert "{cut1}" not in result.translations[IN_GENERAL] + result.translations[FOR_ANY]

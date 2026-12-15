@@ -188,9 +188,14 @@ class BookTranslator:
             # not exactly as printed, so no formulas check can see it.
             source = paragraphs[i]
             if piece is not None and piece.inexact and result.translations.get(source, source) != source:
-                result.flags.append(Flag(source, result.translations[source], [Issue(
-                    "formulas", "warn", "a bracket was placed beside a placeholder: check "
-                    + ", ".join(piece.formulas))], False))
+                warning = Issue("formulas", "warn", "a bracket was placed beside a placeholder: check "
+                                + ", ".join(piece.formulas))
+                # One flag per source: the review screen keeps only the last one it reads.
+                flag = next((f for f in result.flags if f.source == source), None)
+                if flag is None:
+                    result.flags.append(Flag(source, result.translations[source], [warning], False))
+                elif warning not in flag.issues:
+                    flag.issues.append(warning)
         if state["fatal"] is not None:
             raise state["fatal"]
         if state["last_error"] and not state["answered"] and not result.cache_hits:

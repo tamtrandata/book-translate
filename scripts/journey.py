@@ -33,6 +33,8 @@ with StandIn() as s:
     code = cli.main(args)
     sent = sorted(m["content"] for r in s.chat_requests() for m in r["body"]["messages"])
     requests = {"count": len(s.chat_requests()), "digest": hashlib.sha256(json.dumps(sent).encode()).hexdigest()}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "requests.json").write_text(json.dumps(sent, ensure_ascii=False, indent=1))  # to diff two runs
 
 stem = pdf.stem
 full = out / f"{stem}.{parse_pair(pair).dst}.pdf"
@@ -53,14 +55,14 @@ with pymupdf.open(full) as doc:
     rendered = _blanks_out("".join(page.get_text() for page in doc))
 stored = json.loads((out / "work" / "paragraphs.json").read_text())
 flagged_sources = {f["source"] for f in flags if any(i["kind"] == "formulas" for i in f["issues"])}
-formulas_total, formulas_missing = 0, []
+wanted: dict[str, int] = {}
 for source, piece in zip(stored["paragraphs"], stored.get("pieces", [])):
-    if piece["standalone"] == "formula":
-        continue
-    for formula in piece["formulas"]:
-        formulas_total += 1
-        if _blanks_out(formula) not in rendered and source not in flagged_sources:
-            formulas_missing.append(formula)
+    if piece["standalone"] != "formula" and source not in flagged_sources:
+        for formula in piece["formulas"]:
+            wanted[_blanks_out(formula)] = wanted.get(_blanks_out(formula), 0) + 1
+formulas_total = sum(wanted.values())
+# A formula that several paragraphs print must be in the output as often as they print it.
+formulas_missing = [f for f, n in wanted.items() if rendered.count(f) < n]
 stats = {"exit": code, "requests": requests, "formulas_total": formulas_total, "formulas_not_printed_or_flagged": formulas_missing, "paragraphs": len(paras), "flagged": len(flags), "kept_source": kept,
          "replaced_ratio": 1 - kept / max(1, len(paras)),
          "overlaps_in_source": len(find_overlaps(original)), "strokes_over_text_in_source": len(strokes_over_text(original)), "overlaps_in_output": len(report["overlaps"]),

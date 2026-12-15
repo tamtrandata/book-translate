@@ -327,7 +327,6 @@ def erase(pdf: Path, out: Path, strokes: dict[int, Iterable[tuple[float, float, 
         for pno, rects in strokes.items():
             page = doc[pno]
             for r in rects:
-                # fill=False: the default redaction fill is a white box drawn over the page.
                 page.add_redact_annot(pymupdf.Rect(r) + (-ERASE_GROW, -ERASE_GROW, ERASE_GROW, ERASE_GROW), fill=False)
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
                                   graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
