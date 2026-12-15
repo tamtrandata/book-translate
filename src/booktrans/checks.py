@@ -1,6 +1,6 @@
 """Per-paragraph checks on a translation, after the ideas in rosettex's checks.py.
 
-Four families: placeholders and numbers must survive, approved glossary terms must be
+Five families: placeholders, numbers and formulas as printed must survive, approved glossary terms must be
 used, no sentence may be left in the source language, and the length must be plausible
 for the language pair. An `error` makes the pipeline retry once, then flag the paragraph
 for the owner; a `warn` is only listed in the report.
@@ -30,7 +30,7 @@ RATIO_BAND = (0.5, 2.0)
 
 @dataclass(frozen=True)
 class Issue:
-    kind: str  # placeholders | numbers | terms | untranslated | length | empty | provider | blanked
+    kind: str  # placeholders | numbers | terms | formulas | untranslated | length | empty | provider | blanked
     severity: str  # error | warn
     detail: str
 
@@ -54,12 +54,22 @@ def _sentence_untranslated(sentence: str, pair: Pair) -> bool:
     return False
 
 
-def check(source: str, translated: str, pair: Pair, glossary: Glossary | None = None) -> list[Issue]:
+def _missing_formulas(formulas: tuple[str, ...], translated: str) -> list[str]:
+    """Formulas not repeated character for character; blanks do not count, since a model may space them."""
+    flat = "".join(translated.split())
+    return [f for f in formulas if "".join(f.split()) not in flat]
+
+
+def check(source: str, translated: str, pair: Pair, glossary: Glossary | None = None,
+          formulas: tuple[str, ...] = ()) -> list[Issue]:
     issues: list[Issue] = []
     if not translated.strip():
         return [Issue("empty", "error", "translation is empty")]
     if placeholder_counts(source) != placeholder_counts(translated):
         issues.append(Issue("placeholders", "error", "formula or style placeholders changed"))
+    lost = _missing_formulas(formulas, translated)
+    if lost:
+        issues.append(Issue("formulas", "error", "formulas not kept exactly as printed: " + ", ".join(lost)))
     missing = _digits(source) - _digits(translated)
     if missing:
         issues.append(Issue("numbers", "error", "numbers lost: " + ", ".join(sorted(missing))))

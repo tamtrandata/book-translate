@@ -15,7 +15,7 @@ from standin import StandIn  # noqa: E402
 
 from booktrans import cli  # noqa: E402
 from booktrans.languages import parse_pair  # noqa: E402
-from booktrans.verify import find_overlaps  # noqa: E402
+from booktrans.verify import find_overlaps, strokes_over_text  # noqa: E402
 
 pdf, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 pair = sys.argv[sys.argv.index("--pair") + 1] if "--pair" in sys.argv else "en-vi"
@@ -40,8 +40,9 @@ original = out / "work" / "original-slice.pdf" if pages else pdf  # exactly the 
 kept = sum(f["kept_source"] for f in flags)
 stats = {"exit": code, "paragraphs": len(paras), "flagged": len(flags), "kept_source": kept,
          "replaced_ratio": 1 - kept / max(1, len(paras)),
-         "overlaps_in_source": len(find_overlaps(original)), "overlaps_in_output": len(report["overlaps"]),
-         "overlaps": report["overlaps"], "font_shrink_over_15pct": report["shrunk_over_15_percent"],
+         "overlaps_in_source": len(find_overlaps(original)), "strokes_over_text_in_source": len(strokes_over_text(original)), "overlaps_in_output": len(report["overlaps"]),
+         "overlaps": report["overlaps"], "strokes_over_text": report["strokes_over_text"],
+         "formula_flags": [f for f in flags if any(i["kind"] == "formulas" for i in f["issues"])], "font_shrink_over_15pct": report["shrunk_over_15_percent"],
          "translations_cut_off": report["cut_off"][:5], "leftover_source_lines": report["source_left"][:5],
          "blanked_lone_letters": report["blanked_lone_letters"],
          "broken_words": report["broken_words"], "glued_words": report["glued_words"], "wide_gaps": report["wide_gaps"],

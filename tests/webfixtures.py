@@ -9,6 +9,7 @@ from __future__ import annotations
 import pymupdf
 
 from alice_text import P1, P2
+from booktrans.engine.base import LayoutEngine
 
 PAGE_TEXTS = [
     ["CHAPTER I. Down the Rabbit-Hole", P1],
@@ -48,7 +49,7 @@ def _blocks(pdf):
                     yield number, tuple(b[:4]), " ".join(b[4].split())
 
 
-class FakeEngine:
+class FakeEngine(LayoutEngine):
     renders: list = []
 
     def __init__(self, pair):

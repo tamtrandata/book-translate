@@ -226,13 +226,12 @@ def test_full_mode_exports_only_the_translated_book_with_the_same_pages(web, boo
         assert len(t) == len(o) == 3
 
 
-def test_bilingual_print_mode_exports_blank_first_page_then_original_left_translation_right(web, book, pdf):
+def test_bilingual_print_mode_starts_with_the_original_page_then_its_translation(web, book, pdf):
     job = translate(web, book, mode="bilingual", layout="print", max_usd=5)
     assert job["state"] == "done" and job["result"]["replaced"] >= 5
     out = web.server.app.library.get(book).out
     with pymupdf.open(out / "alice.en-vi.print.pdf") as p, pymupdf.open(pdf) as o:
-        assert len(p) % 2 == 0 and p[0].get_text().strip() == ""
-        assert p[1].get_text() == o[0].get_text() and "Alice" in p[2].get_text()
+        assert len(p) == 2 * len(o) and p[0].get_text() == o[0].get_text() and "Alice" in p[1].get_text()
     assert web.call("GET", f"books/{book}/files/alice.en-vi.print.pdf").headers["content-type"] == "application/pdf"
 
 

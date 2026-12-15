@@ -25,7 +25,7 @@ class TrialColumn:
 
 
 def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work: Path, *,
-              genre: str | None = None) -> list[TrialColumn]:
+              genre: str | None = None, pieces=None) -> list[TrialColumn]:
     if not MIN_MODELS <= len(providers) <= MAX_MODELS:
         raise ValueError(f"a trial compares {MIN_MODELS} to {MAX_MODELS} models, got {len(providers)}")
     columns = []
@@ -33,7 +33,7 @@ def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work
         cache = Cache(work / f"trial-{p.name}-{p.model.replace('/', '_')}.sqlite")
         before = cache.spent()
         try:
-            r = BookTranslator(p, cache, pair, genre=genre).run(paragraphs)
+            r = BookTranslator(p, cache, pair, genre=genre).run(paragraphs, pieces=pieces)
             columns.append(TrialColumn(p.identity(), [r.translations.get(t, "") for t in paragraphs],
                                        cache.spent() - before, len(r.flags)))
         except ProviderError as exc:  # one failing model must not hide the others
