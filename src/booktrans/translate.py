@@ -93,10 +93,15 @@ class BookTranslator:
         result = Result(total=len(paragraphs))
         state = {"failures": 0, "fatal": None, "done": 0}
 
+        # BabelDOC asks for a translation by source text only, so every lone "A" gets one answer.
+        # When any "A" is a drop cap the answer must be the blank, or it would be drawn over its paragraph.
+        dropcap_letters = {u.parts[0] for u in units if u.dropcap}
+
         def work(i: int) -> None:
             if len(units[i].parts) == 1 and keep_as_is(units[i].text):
                 with self._lock:
-                    result.translations[units[i].text] = units[i].text
+                    if units[i].text not in dropcap_letters:
+                        result.translations[units[i].text] = units[i].text
                     result.total -= 1  # nothing to translate, so it does not count toward the ratio
                     state["done"] += 1
                 return
