@@ -15,6 +15,7 @@ from .languages import Pair
 from .providers.base import Provider
 from .quote import Quote
 from .translate import BookTranslator, Result
+from .verify import find_overlaps, font_shrinks, leftover_source_lines, missing_translations
 
 
 class GlossaryNotApproved(RuntimeError):
@@ -96,6 +97,7 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     started = time.time()
     engine.render(book.pdf, translations, mono, book.work, pages)
     outputs = {"full": mono}
+    write_layout_report(book, mono, translations, pages)
     if "print" in formats:
         outputs["print"] = out_dir / f"{stem}.{book.pair}.print.pdf"
         export_print(book.pdf if pages is None else _slice(book, pages), mono, outputs["print"])
@@ -122,3 +124,20 @@ def _slice(book: Book, pages: str) -> Path:
                 doc.insert_pdf(src, from_page=p, to_page=p)
             doc.save(out)
     return out
+
+
+def write_layout_report(book: Book, translated: Path, translations: dict[str, str], pages: str | None) -> dict:
+    """Measure the rendered book: text over text, text cut off, font shrink above 15%, source left behind.
+
+    BabelDOC's own typesetter picks sizes, so the 15% limit is checked here after the render and the
+    paragraphs beyond it are listed for the owner, never silently accepted.
+    """
+    first = int(pages.split("-")[0].split(",")[0]) if pages else 1
+    report = {
+        "overlaps": [vars(o) for o in find_overlaps(translated)],
+        "cut_off": missing_translations(translated, translations),
+        "shrunk_over_15_percent": [vars(s) for s in font_shrinks(book.pdf, translated, first)],
+        "source_left": [{"page": p, "text": t[:80]} for p, t in leftover_source_lines(translated, book.pair)],
+    }
+    (book.work / "layout-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
+    return report

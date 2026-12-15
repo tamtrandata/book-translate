@@ -150,6 +150,11 @@ def _dispatch(args) -> int:
               f"{result.requests} requests, {result.cache_hits} cache hits, ${result.cost_usd:.4f}, "
               f"{len(result.flags)} flagged -> {book.work / 'flags.json'}")
         out = bk.render_outputs(book, engine, Path(args.out), args.formats.split(","), args.pages)
+        import json as _json
+        lr = _json.loads((book.work / "layout-report.json").read_text())
+        print(f"layout: {len(lr['overlaps'])} overlaps, {len(lr['cut_off'])} cut off, "
+              f"{len(lr['shrunk_over_15_percent'])} shrunk >15%, {len(lr['source_left'])} source lines left "
+              f"-> {book.work / 'layout-report.json'}")
         for k, v in out.items():
             if not k.startswith("_"):
                 print(f"{k}: {v}")

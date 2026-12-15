@@ -21,22 +21,22 @@ def _norm(text: str) -> str:
     return re.sub(r"[\W_]+", "", strip_placeholders(text).lower())
 
 
-def _blocks(pdf: Path) -> list[tuple[int, str]]:
-    """(block number across the whole book, normalised text) in the PDF's own text order."""
-    out: list[tuple[int, str]] = []
+def _blocks(pdf: Path) -> list[tuple[int, str, int, tuple[float, float]]]:
+    """(block number across the book, normalised text, page, (x0, y0)) in the PDF's own text order."""
+    out: list[tuple[int, str, int, tuple[float, float]]] = []
     with pymupdf.open(pdf) as doc:
-        for page in doc:
+        for pno, page in enumerate(doc):
             for b in page.get_text("blocks"):
                 if b[6] == 0:
-                    out.append((len(out), _norm(b[4])))
+                    out.append((len(out), _norm(b[4]), pno, (b[0], b[1])))
     return out
 
 
 def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
     blocks = _blocks(pdf)
-    stream = "".join(t for _, t in blocks)
+    stream = "".join(b[1] for b in blocks)
     starts, pos = [], 0
-    for _, t in blocks:
+    for _, t, _, _ in blocks:
         starts.append(pos)
         pos += len(t)
 
@@ -63,22 +63,35 @@ def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
                 used.add(b)
                 break
 
-    # A drop cap is a one-letter block just before the block that starts mid-word.
+    # A drop cap is a one-letter block at the top-left corner of the block that starts mid-word.
+    # It is not always next to it in the PDF's text order (a heading can sit between), so use position.
     for i, p in enumerate(paragraphs):
         letter = _norm(p)
         if i in placed or len(letter) != 1 or not p.strip().isupper():
             continue
         for j, b in sorted(placed.items(), key=lambda kv: kv[1]):
-            nxt = paragraphs[j].lstrip()
-            if nxt[:1].islower() and b > 0 and blocks[b - 1][1] == letter and (b - 1) not in used:
-                placed[i] = b - 1
-                used.add(b - 1)
+            if not paragraphs[j].lstrip()[:1].islower():
+                continue
+            _, _, page, (x0, y0) = blocks[b]
+            cand = next((c for c in blocks if c[1] == letter and c[2] == page and c[0] not in used
+                         and abs(c[3][0] - x0) <= 15 and abs(c[3][1] - y0) <= 25), None)
+            if cand:
+                # Sort key just before its paragraph: a heading between them in the PDF's order does not matter.
+                placed[i] = b - 0.5
+                used.add(cand[0])
                 break
 
-    # Unlocated paragraphs keep their place relative to the previous located one.
+    # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-block key)
+    # never serves as the anchor, so stray fragments cannot land between a big letter and its paragraph.
     keyed: list[tuple[float, int]] = []
     last = -1.0
     for i in range(len(paragraphs)):
-        last = placed[i] if i in placed else last + 0.001
-        keyed.append((last, i))
+        if i in placed:
+            key = placed[i]
+            if float(key).is_integer():
+                last = key
+        else:
+            last += 0.001
+            key = last
+        keyed.append((key, i))
     return [paragraphs[i] for _, i in sorted(keyed)]
