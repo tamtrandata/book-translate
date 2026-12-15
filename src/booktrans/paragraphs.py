@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .placeholders import is_balanced, placeholder_counts
+from .placeholders import is_balanced, placeholder_counts, strip_placeholders
 
 TERMINAL = tuple('.!?…:;"”’\'»)]。！？」』）')
 MAX_UNIT_CHARS = 3000
@@ -20,10 +20,27 @@ MAX_UNIT_CHARS = 3000
 @dataclass(frozen=True)
 class Unit:
     parts: tuple[str, ...]
+    dropcap: bool = False  # parts == (capital letter, rest of the first word onward)
 
     @property
     def text(self) -> str:
-        return " ".join(self.parts)
+        return "".join(self.parts) if self.dropcap else " ".join(self.parts)
+
+
+def is_dropcap_pair(letter: str, rest: str) -> bool:
+    """A large first letter is its own text box; the paragraph after it starts mid-word in lowercase."""
+    l = letter.strip()
+    return len(l) == 1 and l.isalpha() and l.isupper() and _starts_continuation(rest)
+
+
+def keep_as_is(text: str) -> bool:
+    """Text a model should not touch: no letters (page numbers, rules), one stray letter, or a
+    short label next to a placeholder such as a printed page tag."""
+    plain = strip_placeholders(text)
+    letters = sum(ch.isalpha() for ch in plain)
+    if letters <= 1:
+        return True
+    return letters <= 3 and bool(placeholder_counts(text))
 
 
 def _ends_sentence(text: str) -> bool:
@@ -54,15 +71,19 @@ def _can_join(prev: str, nxt: str, current_len: int) -> bool:
 
 def group(paragraphs: list[str]) -> list[Unit]:
     units: list[list[str]] = []
+    dropcaps: set[int] = set()
     for text in paragraphs:
-        if units and _can_join(units[-1][-1], text, sum(len(p) for p in units[-1])):
+        if units and len(units[-1]) == 1 and is_dropcap_pair(units[-1][0], text):
+            units[-1].append(text)
+            dropcaps.add(len(units) - 1)
+        elif units and (len(units) - 1) not in dropcaps and _can_join(units[-1][-1], text, sum(len(p) for p in units[-1])):
             units[-1].append(text)
         else:
             units.append([text])
-    return [Unit(tuple(u)) for u in units]
+    return [Unit(tuple(u), i in dropcaps) for i, u in enumerate(units)]
 
 
-def split_translation(translated: str, parts: tuple[str, ...]) -> list[str] | None:
+def split_translation(translated: str, parts: tuple[str, ...], dropcap: bool = False) -> list[str] | None:
     """Cut `translated` into len(parts) pieces, or None when no safe cut exists.
 
     A cut is safe when each piece holds exactly the placeholders its source part held.
@@ -71,6 +92,12 @@ def split_translation(translated: str, parts: tuple[str, ...]) -> list[str] | No
     """
     if len(parts) == 1:
         return [translated.strip()]
+    if dropcap:
+        # BabelDOC would draw the translated paragraph over the printed big letter (its lines beside
+        # the letter start at the margin), so the big letter is blanked and the body carries the word.
+        # BabelDOC treats an empty or ordinary-space translation as "no translation" and keeps the
+        # letter; a zero-width space is accepted and draws nothing.
+        return ["\u200b", translated.strip()]
     pieces: list[str] = []
     rest = translated.strip()
     for i, part in enumerate(parts[:-1]):

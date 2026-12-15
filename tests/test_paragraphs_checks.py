@@ -76,3 +76,17 @@ def test_absurd_length_is_only_a_warning():
 def test_chinese_left_in_vietnamese_output_is_flagged():
     zh = parse_pair("zh-vi")
     assert any(i.kind == "untranslated" for i in check("他今天去了很远的地方。", "Anh ấy hôm nay đi. 他今天去了很远的地方。", zh))
+
+
+def test_drop_cap_letter_and_its_paragraph_are_one_unit_with_the_letter_erased(standin=None):
+    """Real case: Alice 1916 sets a large 'A' in its own box, then the paragraph starts 'lice was beginning'."""
+    units = group(["I—DOWN THE RABBIT-HOLE", "A", "lice was beginning to get very tired of sitting by her sister on the bank,"])
+    assert [u.parts for u in units][1] == ("A", "lice was beginning to get very tired of sitting by her sister on the bank,")
+    assert units[1].text.startswith("Alice was beginning")
+    assert split_translation("Alice bắt đầu thấy rất chán.", units[1].parts, units[1].dropcap) == ["\u200b", "Alice bắt đầu thấy rất chán."]
+
+
+def test_page_tags_and_lone_letters_are_not_sent_to_a_model():
+    from booktrans.paragraphs import keep_as_is
+    assert keep_as_is("5") and keep_as_is("A") and keep_as_is("{v1}Pg {v2}")
+    assert not keep_as_is("Oh dear!") and not keep_as_is("{v1} Alice was late")

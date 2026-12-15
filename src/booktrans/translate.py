@@ -12,7 +12,7 @@ from .cache import Cache, request_key
 from .checks import Issue, check, has_error
 from .glossary import Glossary
 from .languages import Pair
-from .paragraphs import Unit, group, split_translation
+from .paragraphs import Unit, group, keep_as_is, split_translation
 from .placeholders import strip_placeholders
 from .providers.base import Provider, ProviderError, ProviderRejected
 from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
@@ -73,13 +73,17 @@ class BookTranslator:
         units = group(paragraphs)
         return units, [self._request(units, i) for i in range(len(units))]
 
+    def _model_units(self, units: list[Unit]) -> list[int]:
+        return [i for i, u in enumerate(units) if not (len(u.parts) == 1 and keep_as_is(u.text))]
+
     def quote(self, paragraphs: list[str]) -> Quote:
-        _, reqs = self.plan(paragraphs)
-        todo = [r for r in reqs if self.cache.get(r.key) is None]
+        units, reqs = self.plan(paragraphs)
+        needed = [reqs[i] for i in self._model_units(units)]
+        todo = [r for r in needed if self.cache.get(r.key) is None]
         pt = sum(count_tokens(r.system) + count_tokens(r.user) for r in todo)
         ct = int(sum(count_tokens(r.user) for r in todo) * OUTPUT_TOKEN_FACTOR * 0.8)
         price = self.provider.price()
-        return Quote(self.provider.identity(), len(todo), len(reqs) - len(todo), pt, ct, price.cost(pt, ct))
+        return Quote(self.provider.identity(), len(todo), len(needed) - len(todo), pt, ct, price.cost(pt, ct))
 
     def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None) -> Result:
         units, reqs = self.plan(paragraphs)
@@ -90,6 +94,12 @@ class BookTranslator:
         state = {"failures": 0, "fatal": None, "done": 0}
 
         def work(i: int) -> None:
+            if len(units[i].parts) == 1 and keep_as_is(units[i].text):
+                with self._lock:
+                    result.translations[units[i].text] = units[i].text
+                    result.total -= 1  # nothing to translate, so it does not count toward the ratio
+                    state["done"] += 1
+                return
             if state["fatal"] is not None or (result.stopped_by_ceiling):
                 return
             try:
@@ -151,7 +161,7 @@ class BookTranslator:
         translated, issues = self._translate_text(unit.text, req, result)
         with self._lock:
             state["failures"] = 0
-        pieces = split_translation(translated, unit.parts)
+        pieces = split_translation(translated, unit.parts, unit.dropcap)
         if pieces is None:
             # No cut keeps placeholders with their owners: translate the fragments separately instead.
             for part in unit.parts:
@@ -159,6 +169,11 @@ class BookTranslator:
                 self._record(part, sub, sub_issues, result)
             return
         for part, piece in zip(unit.parts, pieces):
+            if unit.dropcap and part is unit.parts[0]:
+                with self._lock:  # the big first letter is not a paragraph of its own
+                    result.translations[part] = piece
+                    result.total -= 1
+                continue
             part_issues = check(part, piece, self.pair, self.glossary) if len(unit.parts) > 1 else issues
             self._record(part, piece, part_issues, result)
 

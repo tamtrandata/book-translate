@@ -13,6 +13,7 @@ import pymupdf
 
 from ..languages import Pair
 from .base import LayoutEngine, RenderReport
+from .ordering import reading_order
 
 PINNED_VERSION = "0.8.2"
 
@@ -52,7 +53,8 @@ class BabelDocEngine(LayoutEngine):
         return json.loads(Path(job["result"]).read_text())
 
     def extract(self, pdf: Path, work: Path, pages: str | None = None) -> list[str]:
-        return self._job("collect", pdf, work, pages, {})["collected"]
+        collected = self._job("collect", pdf, work, pages, {})["collected"]
+        return reading_order(pdf, collected)
 
     def render(self, pdf: Path, translations: dict[str, str], out_pdf: Path, work: Path,
                pages: str | None = None) -> RenderReport:
