@@ -30,11 +30,14 @@ class Quote:
     prompt_tokens: int
     completion_tokens: int
     usd: float
+    thinking: float = 1.0  # times the plain output estimate, allowed for hidden thinking
 
     def line(self) -> str:
+        allowance = (f", output allows {self.thinking:g}x for hidden thinking (an allowance, not a measurement)"
+                     if self.thinking > 1 else "")
         return (
             f"{self.model}: {self.requests} request(s), {self.cached} already cached, "
-            f"~{self.prompt_tokens} prompt + ~{self.completion_tokens} output tokens, ~${self.usd:.2f}"
+            f"~{self.prompt_tokens} prompt + ~{self.completion_tokens} output tokens, ~${self.usd:.2f}{allowance}"
         )
 
 

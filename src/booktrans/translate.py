@@ -95,9 +95,11 @@ class BookTranslator:
         todo = [r for r in needed if self.cache.get(r.key) is None]
         pt = sum(count_tokens(r.system) + count_tokens(r.user) for r in todo)
         source_tokens = sum(count_tokens(units[r.unit_index].text) for r in todo)
-        ct = int(source_tokens * OUTPUT_TOKEN_FACTOR * self.provider.output_factor)
+        thinking = self.provider.output_factor
+        ct = int(source_tokens * OUTPUT_TOKEN_FACTOR * thinking)
         price = self.provider.price()
-        return Quote(self.provider.identity(), len(todo), len(needed) - len(todo), pt, ct, price.cost(pt, ct))
+        return Quote(self.provider.identity(), len(todo), len(needed) - len(todo), pt, ct, price.cost(pt, ct),
+                     thinking)
 
     def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None) -> Result:
         units, reqs = self.plan(paragraphs)

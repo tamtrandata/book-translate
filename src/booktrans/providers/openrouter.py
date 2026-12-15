@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import httpx
 
 from ..secrets import get_key
-from .base import Price, ProviderError
+from .base import THINKING_ALLOWANCE, Price, ProviderError
 from .openai_compat import OpenAICompatProvider
 
 BASE_URL = "https://openrouter.ai/api/v1"
@@ -19,6 +19,7 @@ class ModelInfo:
     name: str
     context_length: int
     price: Price
+    thinks: bool = False
 
 
 def parse_models(payload: dict) -> list[ModelInfo]:
@@ -32,8 +33,12 @@ def parse_models(payload: dict) -> list[ModelInfo]:
             continue  # models with variable or missing pricing cannot be quoted
         if price.input < 0 or price.output < 0:
             continue
+        # booktrans sends no reasoning setting, so a model that takes one thinks unless its entry says
+        # thinking is off by default; an entry that does not say is counted as thinking.
+        thinks = ("reasoning" in (item.get("supported_parameters") or [])
+                  and (item.get("reasoning") or {}).get("default_enabled") is not False)
         out.append(ModelInfo(item["id"], item.get("name", item["id"]),
-                             int(item.get("context_length") or 0), price))
+                             int(item.get("context_length") or 0), price, thinks))
     return out
 
 
@@ -54,10 +59,17 @@ class OpenRouterProvider(OpenAICompatProvider):
         )
         self._models = models
 
-    def price(self) -> Price:
+    def _info(self) -> ModelInfo:
         if self._models is None:
             self._models = fetch_models(self._client, self.base_url)
         for m in self._models:
             if m.id == self.model:
-                return m.price
+                return m
         raise ProviderError(f"OpenRouter has no priced model {self.model!r}; list them with: booktrans models openrouter")
+
+    def price(self) -> Price:
+        return self._info().price
+
+    @property
+    def output_factor(self) -> float:
+        return THINKING_ALLOWANCE if self._info().thinks else 1.0

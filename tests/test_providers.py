@@ -10,9 +10,12 @@ import httpx
 import pytest
 
 from booktrans import secrets
+from booktrans.cache import Cache
+from booktrans.languages import parse_pair
 from booktrans.providers import ClaudePlanProvider, DeepSeekProvider, OpenRouterProvider, ProviderError, ProviderRejected
 from booktrans.providers.deepseek import VN, is_offpeak, seconds_until_offpeak
 from booktrans.providers.openrouter import fetch_models, parse_models
+from booktrans.translate import BookTranslator
 
 NOON_TUE = dt.datetime(2026, 12, 15, 9, 0, tzinfo=VN)  # Tuesday 9:00 Vietnam, inside the 8-11 full-price window
 SAT = dt.datetime(2026, 12, 19, 9, 0, tzinfo=VN)
@@ -96,9 +99,21 @@ def test_gives_up_after_retries_without_leaking_key(standin, monkeypatch):
     assert len(standin.chat_requests()) == 3
 
 
+# Entries as GET /api/v1/models gave them (15 Dec 2026), cut to the fields booktrans reads.
 OR_MODELS = {"data": [
-    {"id": "anthropic/claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "context_length": 1000000,
-     "pricing": {"prompt": "0.000002", "completion": "0.00001"}},
+    {"id": "anthropic/claude-sonnet-5.5", "name": "Anthropic: Claude Sonnet 5.5", "context_length": 1000000,
+     "pricing": {"prompt": "0.000002", "completion": "0.00001"},
+     "supported_parameters": ["include_reasoning", "max_tokens", "reasoning", "reasoning_effort", "stop"],
+     "reasoning": {"mandatory": True, "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                   "default_effort": "high"}},
+    {"id": "deepseek/deepseek-v4-pro", "name": "DeepSeek: DeepSeek V4 Pro 0423", "context_length": 1048576,
+     "pricing": {"prompt": "0.000000888188", "completion": "0.0000015075"},
+     "supported_parameters": ["include_reasoning", "max_tokens", "reasoning", "reasoning_effort", "temperature"],
+     "reasoning": {"mandatory": False, "supported_efforts": ["xhigh", "high", "none"], "default_effort": "high"}},
+    {"id": "deepseek/deepseek-v3.2", "name": "DeepSeek: DeepSeek V3.2", "context_length": 163840,
+     "pricing": {"prompt": "0.00000028", "completion": "0.00000042"},
+     "supported_parameters": ["include_reasoning", "max_tokens", "reasoning", "temperature"],
+     "reasoning": {"mandatory": False, "default_enabled": False}},
     {"id": "openrouter/auto", "name": "Auto", "context_length": 2000000,
      "pricing": {"prompt": "-1", "completion": "-1"}},
 ]}
@@ -107,12 +122,31 @@ OR_MODELS = {"data": [
 def test_openrouter_models_and_prices_from_models_endpoint(standin):
     standin.models = OR_MODELS
     models = fetch_models(base_url=standin.url)
-    assert [m.id for m in models] == ["anthropic/claude-sonnet-5.5"]  # variable-priced auto is skipped
+    assert [m.id for m in models] == ["anthropic/claude-sonnet-5.5", "deepseek/deepseek-v4-pro",
+                                      "deepseek/deepseek-v3.2"]  # variable-priced auto is skipped
     assert models[0].price.input == pytest.approx(2.0) and models[0].price.output == pytest.approx(10.0)
     p = OpenRouterProvider("anthropic/claude-sonnet-5.5", api_key="k", base_url=standin.url)
     assert p.price().output == pytest.approx(10.0)
     assert p.complete("system prompt " * 10, "user prompt " * 10).cost_usd > 0
     assert standin.chat_requests()[0]["body"]["model"] == "anthropic/claude-sonnet-5.5"
+
+
+def test_an_openrouter_model_that_thinks_by_default_is_quoted_with_the_thinking_allowance(standin, tmp_path):
+    """Intent: a quote before running (DISS-3 spec); a model that thinks is billed for it as output."""
+    standin.models = OR_MODELS
+    measured = DeepSeekProvider("deepseek-flash", api_key="k").output_factor
+    factors = {m: OpenRouterProvider(m, api_key="k", base_url=standin.url).output_factor
+               for m in ("anthropic/claude-sonnet-5.5", "deepseek/deepseek-v4-pro", "deepseek/deepseek-v3.2")}
+    # thinking always on; on unless switched off (entry does not say); off unless asked for
+    assert factors == {"anthropic/claude-sonnet-5.5": measured, "deepseek/deepseek-v4-pro": measured,
+                       "deepseek/deepseek-v3.2": 1.0}
+    thinks = BookTranslator(OpenRouterProvider("anthropic/claude-sonnet-5.5", api_key="k", base_url=standin.url),
+                            Cache(tmp_path / "a.sqlite"), parse_pair("en-vi"))
+    plain = BookTranslator(OpenRouterProvider("deepseek/deepseek-v3.2", api_key="k", base_url=standin.url),
+                           Cache(tmp_path / "b.sqlite"), parse_pair("en-vi"))
+    text = ["Alice was not a bit hurt, and she jumped up on to her feet in a moment."]
+    assert "an allowance, not a measurement" in thinks.quote(text).line()
+    assert "allowance" not in plain.quote(text).line()
 
 
 def test_openrouter_unknown_model_is_refused_with_hint(standin):

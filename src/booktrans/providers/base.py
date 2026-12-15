@@ -18,6 +18,12 @@ class ProviderRejected(ProviderError):
     """The service refused the request itself (bad key, unknown model); retrying cannot help."""
 
 
+# Hidden thinking billed as output, as a multiple of the plain output estimate. Measured on a real
+# deepseek-flash page of Alice, where each request billed 1.2-3.5x the plain estimate (visible answers
+# 636 tokens, billed output 3262); a model with no measurement of its own that thinks borrows it.
+THINKING_ALLOWANCE = 4.0
+
+
 @dataclass(frozen=True)
 class Completion:
     text: str
@@ -40,7 +46,7 @@ class Price:
 class Provider(ABC):
     name: str
     model: str
-    # Hidden reasoning is billed as output: how many times the visible answer a quote must allow for.
+    # How many times the plain output estimate a quote allows, for thinking billed as output.
     output_factor: float = 1.0
 
     @abstractmethod
