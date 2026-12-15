@@ -4,8 +4,37 @@ Translate PDF books (with a text layer) keeping the page layout, and export a fu
 a print edition (blank first page, original on even/left pages, translation on the right) or a
 landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `booktrans.engine`.
 
+## Install and run
+
+Prerequisites:
+
+- [uv](https://docs.astral.sh/uv/), which installs the project's Python (3.12) and its dependencies.
+- An API key for DeepSeek or OpenRouter. Not needed if you only use `claude:` models.
+- For `claude:` models: the official `claude` program, installed and signed in to your plan.
+
+Install from a clone of the repository:
+
+    git clone https://github.com/tamtrandata/book-translate.git
+    cd book-translate
     uv sync
-    booktrans keys set deepseek            # key is stored outside the project, owner-only
+
+`uv sync` creates `.venv/` in the project. Run `booktrans` through uv, as in `uv run booktrans --help`,
+or activate the environment once with `source .venv/bin/activate` and then use `booktrans` directly.
+
+Store an API key (the prompt hides what you type; the key goes to `keys.json` in
+`~/Library/Application Support/booktrans` on macOS or `~/.config/booktrans` elsewhere, owner-only).
+The `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY` environment variable, when set, is used instead of the stored key:
+
+    uv run booktrans keys set deepseek
+    uv run booktrans keys set openrouter
+
+Start the web app, which opens http://127.0.0.1:8765 in your browser (`--port` changes the port,
+`--no-browser` skips opening it):
+
+    uv run booktrans serve
+
+Or translate from the command line. Each command below is run as `uv run booktrans ...`:
+
     booktrans prepare book.pdf --pair en-vi
     booktrans glossary extract book.pdf --model deepseek:deepseek-flash   # review work/<book>/glossary.json
     booktrans glossary approve book.pdf
