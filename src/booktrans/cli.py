@@ -159,7 +159,8 @@ def _dispatch(args) -> int:
                               progress=lambda d, n: print(f"\r{d}/{n}", end="", file=sys.stderr))
         print(f"\nreplaced {result.replaced}/{result.total} ({result.replaced_ratio:.1%}), "
               f"{result.requests} requests, {result.cache_hits} cache hits, ${result.cost_usd:.4f}, "
-              f"{len(result.flags)} flagged -> {book.work / 'flags.json'}")
+              f"{len(result.flags)} flagged"
+              + ("" if result.stopped_by_ceiling else f" -> {book.work / 'flags.json'}"))
         if result.stopped_by_ceiling:
             print(f"Stopped: the ${args.max_usd:.2f} ceiling for this book was reached with "
                   f"${result.book_cost_usd:.4f} billed in total (${result.cost_usd:.4f} in this run); "

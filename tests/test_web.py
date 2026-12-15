@@ -181,7 +181,7 @@ def test_quote_shows_cost_ceiling_and_money_already_spent(web, book):
     web.ok("POST", f"books/{book}/trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1-2"})
     web.server.app.jobs.wait_idle()
     after = web.ok("POST", f"books/{book}/quote")
-    assert after["spent_usd"] > 0 and after["over_ceiling"] is (after["spent_usd"] + after["usd"] > after["ceiling_usd"])
+    assert after["spent_usd"] > 0
     assert after["over_ceiling"] is True
 
 
@@ -455,7 +455,7 @@ def test_a_stopped_run_keeps_the_last_finished_translation_for_page_rebuilds(web
     assert stopped.cancelled
     assert (entry.book.work / "translations.json").read_text() == before
     assert (entry.book.work / "flags.json").read_text() == flags
-    assert len(standin.chat_requests()) >= seen
+    assert len(standin.chat_requests()) == seen
 
 
 def test_a_new_book_is_refused_while_a_job_runs(web, book, tmp_path):

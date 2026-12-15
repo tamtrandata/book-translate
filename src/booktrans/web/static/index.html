@@ -228,7 +228,8 @@ function vTranslate(){
   const go = el("button",{class:"btn primary",disabled:!b.prepared,onclick:async()=>{
     try{ const j = await api("POST",`books/${b.id}/translate`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
-  const reread = !b.prepared && !b.job ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
+  const reading = !!(b.job && b.job.state==="running");
+  const reread = !b.prepared && !reading ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
     el("button",{class:"btn",onclick:async()=>{ try{ const j = await api("POST",`books/${b.id}/prepare`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
   root.append(
     reread,
@@ -240,7 +241,7 @@ function vTranslate(){
       el("div",{class:"row"},el("label",{},"Trần tiền cho cả cuốn (USD): ",ceiling),quoteBtn),quoteBox,
       el("p",{class:"muted"},"Trần tính cả tiền các lần chạy trước, bảng tên và dịch thử của cuốn này. Muốn làm tiếp lần dừng, đặt trần cao hơn tổng đã tốn.")),
     el("div",{class:"card"},el("h2",{},"4. Dịch"),
-      b.prepared?null:msg("Đang đọc sách, vui lòng chờ..."),
+      b.prepared||!reading?null:msg("Đang đọc sách, vui lòng chờ..."),
       b.glossary&&!b.glossary.approved?msg("Bảng tên đang chờ duyệt: mở mục Bảng tên và bấm Duyệt trước khi dịch.","bad"):null,
       el("div",{class:"row"},go),el("div",{id:"job-translate"}),el("div",{id:"job-prepare"})),
     layoutReport(b));
