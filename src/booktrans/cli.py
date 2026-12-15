@@ -17,7 +17,7 @@ from .providers.base import ProviderError
 from .providers.deepseek import seconds_until_offpeak
 from .providers.openrouter import fetch_models
 from .quote import OverCeiling
-from .secrets import delete_key, install_log_redaction, set_key
+from .secrets import delete_key, set_key
 from .trial import run_trial, write_report
 
 
@@ -88,7 +88,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    install_log_redaction()
     args = build_parser().parse_args(argv)
     try:
         return _dispatch(args)
@@ -141,14 +140,22 @@ def _dispatch(args) -> int:
             if wait:
                 print(f"Waiting {wait / 3600:.1f} h for the DeepSeek half-price window...")
                 time.sleep(wait)
-        if not book.paragraphs_file.exists():
-            bk.prepare(book, engine, args.pages)
-        print(bk.quote(book, provider, args.genre).line())
+        bk.ensure_prepared(book, engine, args.pages)
+        quote = bk.quote(book, provider, args.genre)
+        print(quote.line())
         result = bk.translate(book, provider, genre=args.genre, workers=args.workers, max_usd=args.max_usd,
                               progress=lambda d, n: print(f"\r{d}/{n}", end="", file=sys.stderr))
         print(f"\nreplaced {result.replaced}/{result.total} ({result.replaced_ratio:.1%}), "
               f"{result.requests} requests, {result.cache_hits} cache hits, ${result.cost_usd:.4f}, "
               f"{len(result.flags)} flagged -> {book.work / 'flags.json'}")
+        if result.stopped_by_ceiling:
+            print(f"Stopped: the ${args.max_usd:.2f} ceiling was reached after ${result.cost_usd:.4f}; "
+                  f"{result.skipped} paragraph(s) are not translated. Nothing was rendered. "
+                  f"Run again with a higher --max-usd: finished paragraphs come from the cache.", file=sys.stderr)
+            return 3
+        if result.requests:
+            print(f"quoted ~${quote.usd:.4f}, billed ${result.cost_usd:.4f} "
+                  f"({result.prompt_tokens} prompt + {result.completion_tokens} output tokens)")
         out = bk.render_outputs(book, engine, Path(args.out), args.formats.split(","), args.pages)
         import json as _json
         lr = _json.loads((book.work / "layout-report.json").read_text())
@@ -156,8 +163,7 @@ def _dispatch(args) -> int:
               f"{len(lr['shrunk_over_15_percent'])} shrunk >15%, {len(lr['source_left'])} source lines left "
               f"-> {book.work / 'layout-report.json'}")
         for k, v in out.items():
-            if not k.startswith("_"):
-                print(f"{k}: {v}")
+            print(f"{k}: {v}")
     elif args.cmd == "trial":
         engine_paragraphs = engine.extract(book.pdf, book.work, args.pages)
         providers = [make_provider(s) for s in args.models.split(",")]

@@ -9,16 +9,7 @@ without touching translation, checks, cache or export.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
 from pathlib import Path
-
-
-@dataclass
-class RenderReport:
-    output: Path
-    pages: int
-    seconds: float
-    details: dict = field(default_factory=dict)
 
 
 class LayoutEngine(ABC):
@@ -31,5 +22,5 @@ class LayoutEngine(ABC):
 
     @abstractmethod
     def render(self, pdf: Path, translations: dict[str, str], out_pdf: Path, work: Path,
-               pages: str | None = None) -> RenderReport:
+               pages: str | None = None) -> None:
         """Rebuild the pages with each paragraph replaced by its translation (keyed by source text)."""

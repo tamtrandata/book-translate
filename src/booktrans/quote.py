@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 
-# Output is estimated at twice the source tokens: the approved plan's own deliberate
-# over-estimate, because Vietnamese needs 1.27x the tokens of English on measured text.
+# Output is estimated at twice the source tokens (times the provider's reasoning allowance): the
+# approved plan's own deliberate over-estimate, because Vietnamese needs 1.27x the tokens of English
+# on measured text.
 OUTPUT_TOKEN_FACTOR = 2.0
 
 

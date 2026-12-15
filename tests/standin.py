@@ -21,7 +21,17 @@ TOKEN = re.compile(r"\{\s*v\s*\d+\s*\}|<\s*style\s+id\s*=\s*'\s*\d+\s*'\s*>|<\s*
 KEEP_CAPITALISED = re.compile(r"^[A-Z][a-z]+$")
 
 
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]+")
+
+
+def _cjk_to_syllables(run: str) -> str:
+    """One syllable per two characters: Vietnamese comes out about 2.5x as long as Chinese or Japanese."""
+    return " ".join(SYLLABLES[int(hashlib.sha256(run[i:i + 2].encode()).hexdigest(), 16) % len(SYLLABLES)]
+                    for i in range(0, len(run), 2)) + " "
+
+
 def pseudo_vi(text: str, keep: set[str] = frozenset()) -> str:
+    text = CJK.sub(lambda m: _cjk_to_syllables(m.group(0)), text)
     out = []
     for m in TOKEN.finditer(text):
         t = m.group(0)

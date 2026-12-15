@@ -19,7 +19,7 @@ def test_shrink_over_15_percent_is_flagged_and_under_is_not(tmp_path):
     assert font_shrinks(src, pdf(tmp_path / "b.pdf", 10.5)) == []  # 12.5% smaller is allowed
 
 
-def test_overlapping_lines_from_different_blocks_are_found(tmp_path):
+def test_overlapping_lines_are_found(tmp_path):
     d = pymupdf.open()
     p = d.new_page(width=420, height=595)
     p.insert_textbox(pymupdf.Rect(50, 100, 300, 160), "first paragraph of the book " * 2, fontsize=12)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +45,15 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[
     book.work.mkdir(parents=True, exist_ok=True)
     book.paragraphs_file.write_text(json.dumps({"pages": pages, "paragraphs": paragraphs}, ensure_ascii=False))
     return paragraphs
+
+
+def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None) -> list[str]:
+    """Reuse the stored paragraphs only when they were extracted from the same pages."""
+    if book.paragraphs_file.exists():
+        stored = json.loads(book.paragraphs_file.read_text())
+        if stored.get("pages") == pages:
+            return stored["paragraphs"]
+    return prepare(book, engine, pages)
 
 
 def load_paragraphs(book: Book) -> list[str]:
@@ -92,19 +100,19 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
 def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: list[str],
                    pages: str | None = None) -> dict[str, Path]:
     translations = json.loads((book.work / "translations.json").read_text())
+    out_dir.mkdir(parents=True, exist_ok=True)
     stem = book.pdf.stem
     mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
-    started = time.time()
     engine.render(book.pdf, translations, mono, book.work, pages)
     outputs = {"full": mono}
-    write_layout_report(book, mono, translations, pages)
+    original = book.pdf if pages is None else _slice(book, pages)
+    write_layout_report(book, original, mono, translations)
     if "print" in formats:
         outputs["print"] = out_dir / f"{stem}.{book.pair}.print.pdf"
-        export_print(book.pdf if pages is None else _slice(book, pages), mono, outputs["print"])
+        export_print(original, mono, outputs["print"])
     if "side-by-side" in formats:
         outputs["side-by-side"] = out_dir / f"{stem}.{book.pair}.side-by-side.pdf"
-        export_side_by_side(book.pdf if pages is None else _slice(book, pages), mono, outputs["side-by-side"])
-    outputs["_seconds"] = Path(str(round(time.time() - started, 1)))
+        export_side_by_side(original, mono, outputs["side-by-side"])
     return outputs
 
 
@@ -126,17 +134,20 @@ def _slice(book: Book, pages: str) -> Path:
     return out
 
 
-def write_layout_report(book: Book, translated: Path, translations: dict[str, str], pages: str | None) -> dict:
+def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str]) -> dict:
     """Measure the rendered book: text over text, text cut off, font shrink above 15%, source left behind.
 
     BabelDOC's own typesetter picks sizes, so the 15% limit is checked here after the render and the
-    paragraphs beyond it are listed for the owner, never silently accepted.
+    paragraphs beyond it are listed for the owner, never silently accepted. `original` holds exactly the
+    rendered pages (the page slice), so page numbers in the report count from the first rendered page.
     """
-    first = int(pages.split("-")[0].split(",")[0]) if pages else 1
+    flags_file = book.work / "flags.json"
+    flags = json.loads(flags_file.read_text()) if flags_file.exists() else []
     report = {
+        "blanked_lone_letters": [f["source"] for f in flags if any(i["kind"] == "blanked" for i in f["issues"])],
         "overlaps": [vars(o) for o in find_overlaps(translated)],
         "cut_off": missing_translations(translated, translations),
-        "shrunk_over_15_percent": [vars(s) for s in font_shrinks(book.pdf, translated, first)],
+        "shrunk_over_15_percent": [vars(s) for s in font_shrinks(original, translated)],
         "source_left": [{"page": p, "text": t[:80]} for p, t in leftover_source_lines(translated, book.pair)],
     }
     (book.work / "layout-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))

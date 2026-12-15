@@ -27,9 +27,18 @@ class Unit:
         return "".join(self.parts) if self.dropcap else " ".join(self.parts)
 
 
+OPENING_QUOTES = ('"', "“", "‘", "'")
+
+
 def is_dropcap_pair(letter: str, rest: str) -> bool:
-    """A large first letter is its own text box; the paragraph after it starts mid-word in lowercase."""
+    """A large first letter is its own text box; the paragraph after it starts mid-word in lowercase.
+
+    BabelDOC also hands a paragraph's opening quote mark over as a box of its own; that mark and the
+    paragraph after it are one unit too, or the mark is drawn over the translated first line."""
     l = letter.strip().lstrip("“\"‘'")  # a big letter may carry its opening quote mark
+    if not l:
+        return (letter.strip() in OPENING_QUOTES and rest.lstrip()[:1].isalpha()
+                and sum(ch.isalpha() for ch in rest) >= 3)
     return len(l) == 1 and l.isalpha() and l.isupper() and _starts_continuation(rest)
 
 

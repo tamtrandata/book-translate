@@ -36,6 +36,8 @@ class Price:
 class Provider(ABC):
     name: str
     model: str
+    # Hidden reasoning is billed as output: how many times the visible answer a quote must allow for.
+    output_factor: float = 1.0
 
     @abstractmethod
     def complete(self, system: str, user: str) -> Completion: ...

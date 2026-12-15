@@ -80,3 +80,28 @@ def test_relevant_entries_match_case_insensitively_and_addresses_are_global():
 def test_chunk_text_samples_a_long_book_to_a_bounded_number_of_chunks():
     book = ["word " * 500] * 400
     assert len(chunk_text(book, max_chars=12000, max_chunks=8)) == 8
+
+
+class SliceEngine:
+    """Renders 'translated' pages for exactly the requested pages, as BabelDOC does."""
+    def render(self, pdf, translations, out_pdf, work, pages=None):
+        import shutil
+        shutil.copy(bk._slice(bk.Book(pdf, work, parse_pair("en-vi")), pages), out_pdf)
+
+
+@pytest.mark.parametrize("pages,count", [("-2", 2), ("1,3", 2), ("2-3", 2)])
+def test_partial_page_lists_render_exports_and_layout_report(tmp_path, pages, count):
+    """A page spec such as '-2' crashed after the paid translation; lists were measured against the wrong pages."""
+    book = bk.Book(__import__("pathlib").Path(FIXTURE).resolve(), tmp_path / "work", parse_pair("en-vi"))
+    book.work.mkdir()
+    (book.work / "translations.json").write_text("{}")
+    out = bk.render_outputs(book, SliceEngine(), tmp_path / "out", ["print", "side-by-side"], pages)
+    with pymupdf.open(out["print"]) as d:
+        assert len(d) == 2 * count + 2  # blank first page, a pair per page, closing blank
+    with pymupdf.open(out["side-by-side"]) as d:
+        assert len(d) == count
+    report = json.loads((book.work / "layout-report.json").read_text())
+    from booktrans.verify import font_shrinks
+    sliced = book.work / "original-slice.pdf"  # original and render hold the same pages: measure them in step
+    assert report["shrunk_over_15_percent"] == [vars(s) for s in font_shrinks(sliced, sliced)]
+    assert all(s["page"] <= count for s in report["shrunk_over_15_percent"])

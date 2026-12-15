@@ -21,29 +21,32 @@ PEAK_PRICES = {
 }
 MODELS = tuple(PEAK_PRICES)
 
-# Half price in these Vietnam-time windows on weekdays (approved plan).
-OFFPEAK_WINDOWS = ((8, 11), (13, 17))
+# deepseek-v4-pro thinks before answering and bills the thinking as output. Same three Alice paragraphs
+# cost 19x on v4-pro against 3.3-4.4x in list price, i.e. about 8x the answer tokens in thinking.
+# An estimate: the quote is printed next to the billed cost after every run so it can be judged.
+OUTPUT_FACTORS = {"deepseek-flash": 1.0, "deepseek-v4-pro": 8.0}
+
+# Full price in these Vietnam-time windows on weekdays; half price at every other hour
+# and all weekend (approved plan: "giảm 50% ngoài giờ 8–11h và 13–17h").
+PEAK_WINDOWS = ((8, 11), (13, 17))
+
+
+def _in_peak(local: dt.datetime) -> bool:
+    return local.weekday() < 5 and any(a <= local.hour < b for a, b in PEAK_WINDOWS)
 
 
 def is_offpeak(now: dt.datetime) -> bool:
-    local = now.astimezone(VN)
-    return local.weekday() < 5 and any(a <= local.hour < b for a, b in OFFPEAK_WINDOWS)
+    return not _in_peak(now.astimezone(VN))
 
 
 def seconds_until_offpeak(now: dt.datetime) -> float:
-    """0 when already inside a window; otherwise time to the next window start."""
-    if is_offpeak(now):
-        return 0.0
+    """0 when the half price already applies; otherwise time to the end of the current peak window."""
     local = now.astimezone(VN)
-    for day in range(0, 8):
-        d = (local + dt.timedelta(days=day)).date()
-        if d.weekday() >= 5:
-            continue
-        for start, _ in OFFPEAK_WINDOWS:
-            at = dt.datetime(d.year, d.month, d.day, start, tzinfo=VN)
-            if at > local:
-                return (at - local).total_seconds()
-    raise AssertionError("a weekday window always exists within 8 days")
+    if not _in_peak(local):
+        return 0.0
+    end = next(b for a, b in PEAK_WINDOWS if a <= local.hour < b)
+    at = local.replace(hour=end, minute=0, second=0, microsecond=0)
+    return (at - local).total_seconds()
 
 
 class DeepSeekProvider(OpenAICompatProvider):
@@ -57,6 +60,7 @@ class DeepSeekProvider(OpenAICompatProvider):
             api_key=api_key if api_key is not None else get_key("deepseek"), client=client, **kw,
         )
         self._now = now
+        self.output_factor = OUTPUT_FACTORS[model]
 
     def price(self) -> Price:
         peak = PEAK_PRICES[self.model]

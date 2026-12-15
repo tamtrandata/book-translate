@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+from pathlib import Path
 
 import httpx
 import pytest
@@ -13,7 +14,7 @@ from booktrans.providers import ClaudePlanProvider, DeepSeekProvider, OpenRouter
 from booktrans.providers.deepseek import VN, is_offpeak, seconds_until_offpeak
 from booktrans.providers.openrouter import fetch_models, parse_models
 
-NOON_TUE = dt.datetime(2026, 12, 15, 9, 0, tzinfo=VN)  # Tuesday 9:00 Vietnam, inside 8-11
+NOON_TUE = dt.datetime(2026, 12, 15, 9, 0, tzinfo=VN)  # Tuesday 9:00 Vietnam, inside the 8-11 full-price window
 SAT = dt.datetime(2026, 12, 19, 9, 0, tzinfo=VN)
 
 
@@ -36,19 +37,23 @@ def test_deepseek_rejects_unknown_model():
         DeepSeekProvider("gpt-9", api_key="k")
 
 
-@pytest.mark.parametrize("when,half", [(NOON_TUE, True), (SAT, False),
-                                       (dt.datetime(2026, 12, 15, 12, 0, tzinfo=VN), False),
-                                       (dt.datetime(2026, 12, 15, 13, 0, tzinfo=VN), True)])
-def test_deepseek_offpeak_halves_price_in_vietnam_weekday_windows(when, half):
+@pytest.mark.parametrize("when,half", [(NOON_TUE, False), (SAT, True),
+                                       (dt.datetime(2026, 12, 15, 12, 0, tzinfo=VN), True),
+                                       (dt.datetime(2026, 12, 15, 13, 0, tzinfo=VN), False),
+                                       (dt.datetime(2026, 12, 15, 17, 0, tzinfo=VN), True),
+                                       (dt.datetime(2026, 12, 15, 7, 59, tzinfo=VN), True)])
+def test_deepseek_half_price_outside_weekday_8_11_and_13_17_vietnam(when, half):
+    """Approved plan: 50% off outside 8-11h and 13-17h; weekends are all discounted."""
     p = DeepSeekProvider("deepseek-flash", api_key="k", now=lambda: when)
     assert is_offpeak(when) is half
     assert p.price().input == (0.15 if half else 0.30)
     assert p.price().output == (0.60 if half else 1.20)
 
 
-def test_seconds_until_offpeak_from_saturday_is_to_monday_8am():
-    assert seconds_until_offpeak(SAT) == (2 * 24 - 1) * 3600  # Sat 9:00 -> Mon 8:00
-    assert seconds_until_offpeak(NOON_TUE) == 0
+def test_seconds_until_offpeak_waits_for_the_end_of_the_peak_window():
+    assert seconds_until_offpeak(NOON_TUE) == 2 * 3600  # Tue 9:00 -> 11:00
+    assert seconds_until_offpeak(dt.datetime(2026, 12, 15, 14, 30, tzinfo=VN)) == 2.5 * 3600
+    assert seconds_until_offpeak(SAT) == 0
 
 
 def test_retries_on_429_then_succeeds(standin, monkeypatch):
@@ -66,6 +71,19 @@ def test_401_is_not_retried(standin, monkeypatch):
     with pytest.raises(ProviderRejected):
         p.complete("s", "u")
     assert len(standin.chat_requests()) == 1
+
+
+def test_408_is_retried_and_per_paragraph_refusals_do_not_stop_the_run(standin, monkeypatch):
+    """OpenRouter answers 408 on a timeout and 403 for moderated input; DeepSeek 400 for refused content."""
+    no_sleep(monkeypatch)
+    p = DeepSeekProvider(api_key="k", base_url=standin.url)
+    standin.fail_next = [408]
+    assert p.complete("s", "u").text == "ok" and len(standin.chat_requests()) == 2
+    for status in (400, 403, 413, 422):
+        standin.fail_next = [status]
+        with pytest.raises(ProviderError) as e:
+            p.complete("s", "u")
+        assert not isinstance(e.value, ProviderRejected)
 
 
 def test_gives_up_after_retries_without_leaking_key(standin, monkeypatch):
@@ -114,6 +132,7 @@ def test_parse_models_skips_entries_without_pricing():
 
 FAKE_CLAUDE = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_ARGV"
+pwd > "$FAKE_CWD"
 cat > "$FAKE_STDIN"
 printf '{"result":"Xin chào","is_error":false,"usage":{"input_tokens":12,"output_tokens":3}}'
 """
@@ -126,6 +145,7 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     exe.chmod(0o755)
     monkeypatch.setenv("FAKE_ARGV", str(tmp_path / "argv"))
     monkeypatch.setenv("FAKE_STDIN", str(tmp_path / "stdin"))
+    monkeypatch.setenv("FAKE_CWD", str(tmp_path / "cwd"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-be-needed")
     p = ClaudePlanProvider("opus", executable=str(exe))
     c = p.complete("system text", "Hello")
@@ -133,6 +153,8 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     assert argv[argv.index("--model") + 1] == "opus"
     assert argv[argv.index("--tools") + 1] == ""
     assert "--no-session-persistence" in argv and "--strict-mcp-config" in argv
+    assert "--safe-mode" in argv  # personal CLAUDE.md and hooks must not reach the book
+    assert Path((tmp_path / "cwd").read_text().strip()).resolve() != Path.cwd().resolve()
     assert argv[argv.index("--system-prompt") + 1] == "system text"
     assert not any("token" in a.lower() or "should-not" in a for a in argv)
     assert (tmp_path / "stdin").read_text() == "Hello"
@@ -147,10 +169,26 @@ def test_claude_plan_nonzero_exit_is_an_error(tmp_path):
         ClaudePlanProvider(executable=str(exe)).complete("s", "u")
 
 
-def test_key_store_is_owner_only_outside_project(tmp_path):
+def test_claude_plan_timeout_and_missing_program_are_provider_errors(tmp_path):
+    slow = tmp_path / "slow"
+    slow.write_text("#!/bin/sh\nsleep 5\n")
+    slow.chmod(0o755)
+    with pytest.raises(ProviderError, match="no answer"):
+        ClaudePlanProvider(executable=str(slow), timeout=0.3).complete("s", "u")
+    notexec = tmp_path / "notexec"
+    notexec.write_text("x")
+    with pytest.raises(ProviderError, match="could not be started"):
+        ClaudePlanProvider(executable=str(notexec)).complete("s", "u")
+
+
+def test_key_store_is_owner_only_outside_project(tmp_path, monkeypatch):
+    monkeypatch.delenv("BOOKTRANS_HOME")  # the real default location, not the test override
+    monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
+    (tmp_path / "project").mkdir()
+    monkeypatch.chdir(tmp_path / "project")
     path = secrets.set_key("deepseek", "sk-abcdefghijkl")
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert str(path).startswith(str(tmp_path))
+    assert path.is_relative_to(tmp_path / "userhome") and not path.is_relative_to(Path.cwd().resolve())
     assert secrets.get_key("deepseek") == "sk-abcdefghijkl"
     assert "sk-abcdefghijkl" not in secrets.redact("failed with key sk-abcdefghijkl and Bearer abcdefgh12345")
     assert "[redacted]" in secrets.redact("Bearer abcdefgh12345")

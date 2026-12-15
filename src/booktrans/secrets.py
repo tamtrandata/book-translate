@@ -1,13 +1,12 @@
-"""API key storage and log redaction.
+"""API key storage and error-message redaction.
 
 Keys are stored in one JSON file with owner-only permissions. The only way a
-key leaves this module is `get_key`; nothing here logs a value.
+key leaves this module is `get_key`; `redact` scrubs error messages before they are shown.
 """
 
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 from pathlib import Path
@@ -72,18 +71,3 @@ def redact(text: str) -> str:
         if value:
             text = text.replace(value, "[redacted]")
     return _KEY_SHAPES.sub("[redacted]", text)
-
-
-class RedactingFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact(record.getMessage())
-        record.args = ()
-        return True
-
-
-def install_log_redaction() -> None:
-    f = RedactingFilter()
-    root = logging.getLogger()
-    root.addFilter(f)
-    for handler in root.handlers:
-        handler.addFilter(f)

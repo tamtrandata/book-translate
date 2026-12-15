@@ -5,6 +5,7 @@ from alice_text import P1, P2, SPLIT_A, SPLIT_B_LOWER
 from booktrans.cache import Cache
 from booktrans.glossary import Entry, Glossary
 from booktrans.languages import parse_pair
+from booktrans import book as bk
 from booktrans.providers import DeepSeekProvider, ProviderRejected
 from booktrans.quote import OverCeiling
 from booktrans.translate import BookTranslator
@@ -70,6 +71,7 @@ def test_ceiling_stops_a_run_midway_and_keeps_progress(standin, tmp_path):
     bt = BookTranslator(p, Cache(tmp_path / "c.sqlite"), PAIR, workers=1, max_usd=2.5)
     r = bt.run(PARAS)
     assert r.stopped_by_ceiling and len(standin.chat_requests()) == 3  # stops once $3 > $2.5
+    assert r.skipped == 1 and not r.flags  # the unsent paragraph is counted, not blamed on the provider
     assert 0 < len(bt.cache._db.execute("select * from t").fetchall()) <= 3
 
 
@@ -118,3 +120,50 @@ def test_lone_letter_that_is_a_drop_cap_anywhere_is_blanked_everywhere(standin, 
     r = bt.run(["A", "lice was beginning to get very tired of sitting by her sister on the bank,", "A"])
     assert r.translations["A"] == "​"
     assert r.translations["lice was beginning to get very tired of sitting by her sister on the bank,"].startswith("Alice")
+    assert [i.kind for f in r.flags for i in f.issues] == ["blanked"]  # the stray 'A' is erased, so it says so
+
+
+def test_refused_paragraph_is_flagged_and_the_rest_of_the_book_goes_on(standin, tmp_path):
+    standin.fail_next = [403]  # e.g. OpenRouter moderation of one passage
+    bt, _ = make(standin, tmp_path, workers=1)
+    r = bt.run(PARAS)
+    assert [f.issues[0].kind for f in r.flags] == ["provider"] and r.flags[0].kept_source
+    assert r.replaced == r.total - 1
+
+
+def test_real_token_counts_are_kept_with_the_cached_answer(standin, tmp_path):
+    bt, _ = make(standin, tmp_path, workers=1)
+    r = bt.run(PARAS[:1])
+    assert r.prompt_tokens > 0 and r.completion_tokens > 0
+    row = bt.cache._db.execute("select pt, ct from t").fetchone()
+    assert row == (r.prompt_tokens, r.completion_tokens)
+
+
+def test_reasoning_model_quote_allows_for_the_thinking_it_bills(standin, tmp_path):
+    flash = BookTranslator(DeepSeekProvider("deepseek-flash", api_key="k", base_url=standin.url),
+                           Cache(tmp_path / "a.sqlite"), PAIR)
+    pro = BookTranslator(DeepSeekProvider("deepseek-v4-pro", api_key="k", base_url=standin.url),
+                         Cache(tmp_path / "b.sqlite"), PAIR)
+    qf, qp = flash.quote(PARAS), pro.quote(PARAS)
+    assert qp.completion_tokens == 8 * qf.completion_tokens
+    assert qp.usd / qf.usd > 8  # observed on real runs: 19x billed for list prices 3.3-4.4x apart
+
+
+class FakeEngine:
+    """Stands in for BabelDOC so the stored-pages rule is tested without a render."""
+    def __init__(self):
+        self.extracted = []
+
+    def extract(self, pdf, work, pages=None):
+        self.extracted.append(pages)
+        return [f"paragraph of {pages}"]
+
+
+def test_stored_paragraphs_are_reused_only_for_the_same_pages(tmp_path):
+    """Translating pages 5-7 and then the whole book must not render the whole book from pages 5-7."""
+    book = bk.Book(tmp_path / "b.pdf", tmp_path / "work", PAIR)
+    eng = FakeEngine()
+    assert bk.ensure_prepared(book, eng, "5-7") == ["paragraph of 5-7"]
+    assert bk.ensure_prepared(book, eng, "5-7") == ["paragraph of 5-7"]
+    assert bk.ensure_prepared(book, eng, None) == ["paragraph of None"]
+    assert eng.extracted == ["5-7", None]

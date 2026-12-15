@@ -31,13 +31,13 @@ def _lines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str, int]]:
 
 
 def find_overlaps(pdf: Path, pages: list[int] | None = None) -> list[Overlap]:
-    """Lines from different text blocks whose boxes cover each other: text printed over text."""
+    """Pairs of lines (from any blocks, one block included) whose boxes cover each other: text over text."""
     found: list[Overlap] = []
     with pymupdf.open(pdf) as doc:
         for pno in pages if pages is not None else range(len(doc)):
             lines = _lines(doc[pno])
-            for i, (ra, ta, ba) in enumerate(lines):
-                for rb, tb, bb in lines[i + 1:]:
+            for i, (ra, ta, _) in enumerate(lines):
+                for rb, tb, _ in lines[i + 1:]:
                     inter = ra & rb
                     if inter.is_empty:
                         continue

@@ -14,6 +14,10 @@ from ..secrets import redact
 from .base import Completion, Price, Provider, ProviderError, ProviderRejected
 
 
+RETRYABLE = (408, 429)
+PER_REQUEST_REFUSALS = (400, 403, 413, 422)
+
+
 class OpenAICompatProvider(Provider):
     def __init__(
         self,
@@ -66,7 +70,10 @@ class OpenAICompatProvider(Provider):
                 if resp.status_code == 200:
                     return self._parse(resp)
                 last = redact(f"HTTP {resp.status_code}: {resp.text[:300]}")
-                if resp.status_code != 429 and resp.status_code < 500:
+                if resp.status_code in PER_REQUEST_REFUSALS:
+                    # Concerns this paragraph only (moderation, too long): flag it, keep the book going.
+                    raise ProviderError(f"{self.name} refused this request ({last})")
+                if resp.status_code not in RETRYABLE and resp.status_code < 500:
                     raise ProviderRejected(f"{self.name} rejected the request ({last})")
             if attempt < self._max_retries:
                 time.sleep(self._backoff * (2**attempt))
@@ -87,14 +94,3 @@ class OpenAICompatProvider(Provider):
 
     def price(self) -> Price:  # overridden by concrete providers
         raise NotImplementedError
-
-    def ping(self) -> None:
-        """Cheapest live check that the key and model work (one-token answer)."""
-        body = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": "ok"}],
-            "max_tokens": 1,
-        }
-        resp = self._client.post(f"{self.base_url}/chat/completions", json=body, headers=self._headers())
-        if resp.status_code != 200:
-            raise ProviderError(f"{self.name} test failed: HTTP {resp.status_code} {redact(resp.text[:200])}")

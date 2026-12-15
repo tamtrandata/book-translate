@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 
 from .base import Completion, Price, Provider, ProviderError
 
@@ -36,6 +37,7 @@ class ClaudePlanProvider(Provider):
             self._exe, "-p",
             "--model", self.model,
             "--tools", "",
+            "--safe-mode",  # no CLAUDE.md, hooks or skills: only the book text reaches the model
             "--strict-mcp-config",
             "--disable-slash-commands",
             "--no-session-persistence",
@@ -44,9 +46,17 @@ class ClaudePlanProvider(Provider):
         ]
 
     def complete(self, system: str, user: str) -> Completion:
-        proc = subprocess.run(
-            self.command(system), input=user, capture_output=True, text=True, timeout=self._timeout
-        )
+        command = self.command(system)
+        # An empty working folder, so no project CLAUDE.md is found from where booktrans was started.
+        with tempfile.TemporaryDirectory() as cwd:
+            try:
+                proc = subprocess.run(
+                    command, input=user, capture_output=True, text=True, timeout=self._timeout, cwd=cwd
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ProviderError(f"claude gave no answer within {self._timeout:.0f} s") from exc
+            except OSError as exc:
+                raise ProviderError(f"claude could not be started: {exc}") from exc
         if proc.returncode != 0:
             raise ProviderError(f"claude exited with {proc.returncode}: {proc.stderr.strip()[:300]}")
         try:

@@ -39,10 +39,18 @@ class Result:
     cache_hits: int = 0
     cost_usd: float = 0.0
     stopped_by_ceiling: bool = False
+    skipped: int = 0  # paragraphs not sent because the ceiling stopped the run
+    prompt_tokens: int = 0  # billed counts as the provider reported them
+    completion_tokens: int = 0
 
     @property
     def replaced_ratio(self) -> float:
         return self.replaced / self.total if self.total else 1.0
+
+
+@dataclass(frozen=True)
+class CeilingReached(Exception):
+    """The money ceiling is spent: not a provider fault, so it is neither flagged nor counted as a failure."""
 
 
 @dataclass(frozen=True)
@@ -81,7 +89,8 @@ class BookTranslator:
         needed = [reqs[i] for i in self._model_units(units)]
         todo = [r for r in needed if self.cache.get(r.key) is None]
         pt = sum(count_tokens(r.system) + count_tokens(r.user) for r in todo)
-        ct = int(sum(count_tokens(r.user) for r in todo) * OUTPUT_TOKEN_FACTOR * 0.8)
+        source_tokens = sum(count_tokens(units[r.unit_index].text) for r in todo)
+        ct = int(source_tokens * OUTPUT_TOKEN_FACTOR * self.provider.output_factor)
         price = self.provider.price()
         return Quote(self.provider.identity(), len(todo), len(needed) - len(todo), pt, ct, price.cost(pt, ct))
 
@@ -102,13 +111,24 @@ class BookTranslator:
                 with self._lock:
                     if units[i].text not in dropcap_letters:
                         result.translations[units[i].text] = units[i].text
+                    elif not units[i].dropcap:
+                        result.flags.append(Flag(units[i].text, "", [Issue(
+                            "blanked", "warn", "a lone letter that is a drop cap elsewhere in the book: "
+                            "BabelDOC maps text to one answer, so this one is erased too")], False))
                     result.total -= 1  # nothing to translate, so it does not count toward the ratio
                     state["done"] += 1
                 return
-            if state["fatal"] is not None or (result.stopped_by_ceiling):
+            if state["fatal"] is not None:
+                return
+            if result.stopped_by_ceiling:
+                with self._lock:
+                    result.skipped += 1
                 return
             try:
                 self._do_unit(units, i, reqs[i], result, state)
+            except CeilingReached:
+                with self._lock:
+                    result.skipped += 1
             except ProviderRejected as exc:
                 state["fatal"] = exc
             except ProviderError:
@@ -132,16 +152,18 @@ class BookTranslator:
             raise state["fatal"]
         return result
 
-    def _call(self, system: str, user: str, result: Result) -> str:
+    def _call(self, system: str, user: str, result: Result) -> tuple[str, int, int]:
         with self._lock:
             if self.max_usd is not None and result.cost_usd >= self.max_usd:
                 result.stopped_by_ceiling = True
-                raise ProviderError("money ceiling reached")
+                raise CeilingReached()
         completion = self.provider.complete(system, user)
         with self._lock:
             result.requests += 1
             result.cost_usd += completion.cost_usd
-        return prompts.clean_answer(completion.text)
+            result.prompt_tokens += completion.prompt_tokens
+            result.completion_tokens += completion.completion_tokens
+        return prompts.clean_answer(completion.text), completion.prompt_tokens, completion.completion_tokens
 
     def _translate_text(self, text: str, req: Request, result: Result) -> tuple[str, list[Issue]]:
         cached = self.cache.get(req.key)
@@ -149,16 +171,17 @@ class BookTranslator:
             with self._lock:
                 result.cache_hits += 1
             return cached, check(text, cached, self.pair, self.glossary)
-        answer = self._call(req.system, req.user, result)
+        answer, pt, ct = self._call(req.system, req.user, result)
         issues = check(text, answer, self.pair, self.glossary)
         if has_error(issues):
             note = "; ".join(i.detail for i in issues if i.severity == "error")
             retry_user = req.user + f"\n\nYour previous answer had problems: {note}. Translate again and fix them."
-            answer2 = self._call(req.system, retry_user, result)
+            answer2, pt2, ct2 = self._call(req.system, retry_user, result)
+            pt, ct = pt + pt2, ct + ct2
             issues2 = check(text, answer2, self.pair, self.glossary)
             if len(issues2) <= len(issues):
                 answer, issues = answer2, issues2
-        self.cache.put(req.key, answer)
+        self.cache.put(req.key, answer, pt, ct)
         return answer, issues
 
     def _do_unit(self, units: list[Unit], i: int, req: Request, result: Result, state: dict) -> None:

@@ -19,6 +19,11 @@ def test_complete_paragraphs_and_capital_starts_stay_separate():
     assert [len(u.parts) for u in group([P1, P2, SPLIT_A, SPLIT_B])] == [1, 1, 1, 1]
 
 
+def test_finished_sentence_is_not_joined_even_when_the_next_line_starts_lowercase():
+    """Verse and lists start lowercase after a full stop; only an unfinished sentence continues."""
+    assert [len(u.parts) for u in group(["So ends the first chapter.", "and then the verse begins in lowercase"])] == [1, 1]
+
+
 def test_unbalanced_style_fragment_is_not_joined():
     a = "She was going to say <style id='1'>something and"
     assert len(group([a, "then stopped"])) == 2

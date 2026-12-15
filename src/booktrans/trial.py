@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cache import Cache
-from .glossary import Glossary
 from .languages import Pair
 from .providers.base import Provider, ProviderError
 from .translate import BookTranslator
@@ -26,14 +25,14 @@ class TrialColumn:
 
 
 def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work: Path, *,
-              genre: str | None = None, glossary: Glossary | None = None) -> list[TrialColumn]:
+              genre: str | None = None) -> list[TrialColumn]:
     if not MIN_MODELS <= len(providers) <= MAX_MODELS:
         raise ValueError(f"a trial compares {MIN_MODELS} to {MAX_MODELS} models, got {len(providers)}")
     columns = []
     for p in providers:
         cache = Cache(work / f"trial-{p.name}-{p.model.replace('/', '_')}.sqlite")
         try:
-            r = BookTranslator(p, cache, pair, genre=genre, glossary=glossary).run(paragraphs)
+            r = BookTranslator(p, cache, pair, genre=genre).run(paragraphs)
             columns.append(TrialColumn(p.identity(), [r.translations.get(t, "") for t in paragraphs],
                                        r.cost_usd, len(r.flags)))
         except ProviderError as exc:  # one failing model must not hide the others

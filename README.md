@@ -13,11 +13,18 @@ landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `bookt
     booktrans translate book.pdf --model claude:sonnet --max-usd 3 --formats full,print,side-by-side
     booktrans trial book.pdf --models deepseek:deepseek-flash,claude:sonnet --pages 5-7
 
-Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (`--offpeak` waits for the half-price
-window), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the
+Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (DeepSeek charges half outside 8-11h and 13-17h Vietnam time on weekdays and all weekend; `--offpeak` waits until the full-price window ends), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the
 signed-in official `claude -p`.
 
 You may sell a translation only of books out of copyright, under a licence that allows it, or whose
 translation rights you hold. This tool cannot check that for you.
 
 Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on a real PDF (about 1.5 GB RAM).
+
+## Text that does not fit
+
+BabelDOC chooses type sizes in its compiled typesetter, so booktrans cannot cap shrinking at 15%.
+It measures after rendering instead: `layout-report.json` in the work folder lists every block set
+more than 15% smaller than the original, text over text, text cut off, source-language lines left,
+and lone letters erased because they look like a drop cap elsewhere. Review that list; nothing is
+cut from the meaning.
