@@ -12,6 +12,7 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
+from .linebreaks import BrokenWord, find_broken_words, nudge
 from .providers.base import Provider
 from .quote import Quote
 from .translate import BookTranslator, Result
@@ -20,6 +21,9 @@ from .verify import find_overlaps, font_shrinks, leftover_source_lines, missing_
 
 class GlossaryNotApproved(RuntimeError):
     pass
+
+
+MAX_NUDGE_PASSES = 2  # extra layout passes per book; a word still cut after them is listed, not hidden
 
 
 @dataclass
@@ -121,9 +125,18 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     stem = book.pdf.stem
     mono = out_dir / f"{stem}.{book.pair.dst}.pdf"
     engine.render(book.pdf, translations, mono, book.work, pages)
+    nudge_passes = 0
+    broken = find_broken_words(mono)
+    while broken and nudge_passes < MAX_NUDGE_PASSES:
+        nudged, placed = nudge(translations, broken)
+        if not placed:
+            break
+        engine.render(book.pdf, nudged, mono, book.work, pages)
+        translations, nudge_passes = nudged, nudge_passes + 1
+        broken = find_broken_words(mono)
     outputs = {"full": mono}
     original = book.pdf if pages is None else _slice(book, pages)
-    write_layout_report(book, original, mono, translations)
+    write_layout_report(book, original, mono, translations, broken, nudge_passes)
     if "print" in formats:
         outputs["print"] = out_dir / f"{stem}.{book.pair}.print.pdf"
         export_print(original, mono, outputs["print"])
@@ -155,8 +168,9 @@ def _slice(book: Book, pages: str) -> Path:
     return out
 
 
-def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str]) -> dict:
-    """Measure the rendered book: text over text, text cut off, font shrink above 15%, source left behind.
+def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
+                        broken: list[BrokenWord], nudge_passes: int) -> dict:
+    """Measure the rendered book: text over text, text cut off, words cut at a line end, font shrink above 15%, source left behind.
 
     BabelDOC's own typesetter picks sizes, so the 15% limit is checked here after the render and the
     paragraphs beyond it are listed for the owner, never silently accepted. `original` holds exactly the
@@ -169,6 +183,8 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
         "overlaps": [vars(o) for o in find_overlaps(translated)],
         "cut_off": missing_translations(translated, translations),
         "shrunk_over_15_percent": [vars(s) for s in font_shrinks(original, translated)],
+        "broken_words": [vars(b) for b in broken],
+        "broken_word_render_passes": nudge_passes,
         "source_left": [{"page": p, "text": t[:80]} for p, t in leftover_source_lines(translated, book.pair)],
     }
     (book.work / "layout-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))

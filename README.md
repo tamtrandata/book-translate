@@ -33,3 +33,8 @@ It measures after rendering instead: `layout-report.json` in the work folder lis
 more than 15% smaller than the original, text over text, text cut off, source-language lines left,
 and lone letters erased because they look like a drop cap elsewhere. Review that list; nothing is
 cut from the meaning.
+
+BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
+finds those lines, puts a forced line break before each cut word in a copy of the translations and
+renders again, at most twice, with no new translation request. `broken_words` in `layout-report.json`
+lists what is still cut; a fragment that ends in a vowel is not detected.
