@@ -35,6 +35,9 @@ and lone letters erased because they look like a drop cap elsewhere. Review that
 cut from the meaning.
 
 BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
-finds those lines, puts a forced line break before each cut word in a copy of the translations and
-renders again, at most twice, with no new translation request. `broken_words` in `layout-report.json`
-lists what is still cut; a fragment that ends in a vowel is not detected.
+compares the printed lines with the translations to find cut words and two words printed as one. For
+each cut word it widens the gap before the word in a copy of the translations and renders again, at
+most twice, with no new translation request (BabelDOC drops a forced line break and glues the words,
+so none is used). A re-render is kept only if it has fewer defects and no more glued words. The
+`broken_words` and `glued_words` of the final render are in `layout-report.json` and counted in the
+`layout:` line.

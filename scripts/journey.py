@@ -43,7 +43,9 @@ stats = {"exit": code, "paragraphs": len(paras), "flagged": len(flags), "kept_so
          "overlaps_in_source": len(find_overlaps(original)), "overlaps_in_output": len(report["overlaps"]),
          "overlaps": report["overlaps"], "font_shrink_over_15pct": report["shrunk_over_15_percent"],
          "translations_cut_off": report["cut_off"][:5], "leftover_source_lines": report["source_left"][:5],
-         "blanked_lone_letters": report["blanked_lone_letters"]}
+         "blanked_lone_letters": report["blanked_lone_letters"],
+         "broken_words": report["broken_words"], "glued_words": report["glued_words"],
+         "broken_word_render_passes": report["broken_word_render_passes"]}
 print(json.dumps(stats, ensure_ascii=False, indent=1))
 (out / "stats.json").write_text(json.dumps(stats, ensure_ascii=False, indent=1))
 
