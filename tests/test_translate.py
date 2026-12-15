@@ -101,6 +101,15 @@ def test_persistent_error_is_flagged_for_review_not_hidden(standin, tmp_path):
     assert r.replaced == 1 and [i.kind for i in r.flags[0].issues] == ["numbers"] and not r.flags[0].kept_source
 
 
+def test_trial_costs_what_a_model_billed_before_it_failed(standin, tmp_path):
+    """A model that answers once and then fails (balance used up) still billed that answer."""
+    standin.fail_next = [200, 402]
+    flaky = DeepSeekProvider("deepseek-flash", api_key="k", base_url=standin.url)
+    other = DeepSeekProvider("deepseek-v4-pro", api_key="k", base_url=standin.url)
+    cols = run_trial(PARAS[:2], [flaky, other], PAIR, tmp_path)
+    assert cols[0].error and cols[0].cost_usd > 0
+
+
 def test_trial_compares_two_to_four_models_and_survives_one_failing(standin, tmp_path):
     good = DeepSeekProvider("deepseek-flash", api_key="k", base_url=standin.url)
     pro = DeepSeekProvider("deepseek-v4-pro", api_key="k", base_url=standin.url)

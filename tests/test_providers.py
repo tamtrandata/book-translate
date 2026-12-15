@@ -150,7 +150,7 @@ def test_claude_plan_runs_official_cli_with_tools_off_one_turn(tmp_path, monkeyp
     monkeypatch.setenv("FAKE_ENV", str(tmp_path / "env"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-be-needed")
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
-    monkeypatch.setenv("CLAUDE_CODE_USE_MANTLE", "1")  # switches named in Claude Code's docs after this test was written
+    monkeypatch.setenv("CLAUDE_CODE_USE_MANTLE", "1")
     monkeypatch.setenv("ANTHROPIC_PROFILE", "other-account")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "plan-sign-in")  # the plan's own sign-in stays
     p = ClaudePlanProvider("opus", executable=str(exe))

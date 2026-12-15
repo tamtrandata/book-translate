@@ -22,7 +22,6 @@ def run(job: dict) -> dict:
 
     collected: list[str] = []
     mapping: dict[str, str] = job.get("translations", {})
-    missing: list[str] = []
     collect = job["mode"] == "collect"
 
     class MapTranslator(BaseTranslator):
@@ -38,7 +37,6 @@ def run(job: dict) -> dict:
                 return text
             if text in mapping:
                 return mapping[text]
-            missing.append(text)
             return text
 
         # Same placeholder shapes BabelDOC's own OpenAI translator uses, which the prompts and checks expect.
@@ -92,7 +90,7 @@ def run(job: dict) -> dict:
                 result["mono"] = str(r.mono_pdf_path) if r.mono_pdf_path else None
 
     asyncio.run(go())
-    return {"collected": collected, "missing": missing, "mono": result.get("mono")}
+    return {"collected": collected, "mono": result.get("mono")}
 
 
 def main() -> None:

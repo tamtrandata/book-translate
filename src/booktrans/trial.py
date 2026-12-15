@@ -31,12 +31,14 @@ def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work
     columns = []
     for p in providers:
         cache = Cache(work / f"trial-{p.name}-{p.model.replace('/', '_')}.sqlite")
+        before = cache.spent()
         try:
             r = BookTranslator(p, cache, pair, genre=genre).run(paragraphs)
             columns.append(TrialColumn(p.identity(), [r.translations.get(t, "") for t in paragraphs],
-                                       r.cost_usd, len(r.flags)))
+                                       cache.spent() - before, len(r.flags)))
         except ProviderError as exc:  # one failing model must not hide the others
-            columns.append(TrialColumn(p.identity(), [""] * len(paragraphs), 0.0, 0, str(exc)))
+            # What it answered before failing was billed all the same, and the cache holds that amount.
+            columns.append(TrialColumn(p.identity(), [""] * len(paragraphs), cache.spent() - before, 0, str(exc)))
         finally:
             cache.close()
     return columns
