@@ -146,7 +146,9 @@ def test_stop_kills_the_build_and_leaves_the_previous_files(served, frozen):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["ctrl-c", "sigterm"])
-def test_a_server_that_exits_takes_its_frozen_build_with_it_and_stays_paused(tmp_path, standin, sig):
+# The operating system also ends a stopped, orphaned process group, so this proves the outcome, not that
+# App.close did it; test_pause.py owns the kill by RunControl.close.
+def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, standin, sig):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

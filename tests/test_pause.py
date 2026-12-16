@@ -424,3 +424,32 @@ def test_a_worker_whose_server_is_still_running_is_left_alone(web, book):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_closing_the_control_kills_a_frozen_process_and_releases_its_waiting_thread():
+    """Server exit (plan DISS-39: a frozen process is killed when the server exits)."""
+    from booktrans.control import RunControl
+
+    control = RunControl()
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], process_group=0)
+    left = threading.Event()
+
+    def hold():
+        with control.process(proc):
+            proc.wait()
+        left.set()
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    try:
+        until(lambda: control._process is proc, "the control holds the process")
+        control.pause()
+        until(lambda: subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True,
+                                     text=True).stdout.startswith("T"), "the process is frozen")
+        control.close()
+        until(left.is_set, "the waiting thread is released", seconds=5)
+        assert proc.returncode == -signal.SIGKILL
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        thread.join(5)
