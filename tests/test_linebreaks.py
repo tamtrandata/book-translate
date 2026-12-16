@@ -212,7 +212,7 @@ def test_real_babeldoc_cut_words_on_alice_pages_are_re_laid_without_gluing_words
     first = tmp_path / "first.pdf"
     engine.render(pdf, translations, first, book.work, "7,35")
     cut_before, glued_before = find_line_defects(first, translations)
-    assert len(cut_before) >= 3 and glued_before == []  # the pages do show the defect
+    assert cut_before and glued_before == []  # the pages do show the defect; how many words are cut depends on the typeface
 
     out = bk.render_outputs(book, engine, tmp_path / "out", [], "7,35")
     report = json.loads((book.work / "layout-report.json").read_text())

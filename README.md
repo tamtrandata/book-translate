@@ -2,7 +2,8 @@
 
 Translate PDF books (with a text layer) keeping the page layout, and export a full translation,
 a print edition (each original page followed by its translation, no added blank page) or a
-landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `booktrans.engine`.
+landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `booktrans.engine`, patched on
+macOS with Apple Silicon (see "The patched BabelDOC").
 
 ## Install and run
 
@@ -74,12 +75,26 @@ translation rights you hold. This tool cannot check that for you.
 
 Hand edits from the review screen are kept in `edits.json` of the work folder and win over the model's text in every later render.
 
-Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on a real PDF (about 1.5 GB RAM).
+Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on real PDFs (about 1.5 GB RAM).
+
+## The patched BabelDOC
+
+Released BabelDOC 0.8.2 prints Vietnamese in Noto Serif, about a fifth wider than usual book faces, and shrinks a
+paragraph to 70% before it makes the box any larger, so body text comes out in many sizes. `vendor/babeldoc/booktrans.patch`
+changes three things in its Rust code: it accepts fonts BabelDOC does not ship, it widens a box to the column edge before
+shrinking (and no longer grows boxes downwards), and it spaces Latin lines at 1.2 instead of 1.3. booktrans then prints
+Vietnamese serif text in Crimson Pro (OFL, in `src/booktrans/fonts/crimson-pro`).
+
+The patched build is committed as a wheel in `vendor/babeldoc` and pinned by hash in `uv.lock`, so `uv sync` needs no Rust.
+It exists for macOS 11+ on Apple Silicon only; on other machines `uv sync` installs BabelDOC 0.8.2 from PyPI and pages are
+typeset as before, in Noto Serif. To change the patch, edit `booktrans.patch`, raise the `+booktrans.N` version in it, run
+`vendor/babeldoc/build.sh` (needs Rust), point `[tool.uv.sources]` at the new wheel and run `uv lock`.
 
 ## Text that does not fit
 
-BabelDOC chooses type sizes in its compiled typesetter, so booktrans cannot cap shrinking at 15%.
-It measures after rendering instead: `layout-report.json` in the work folder lists every block set
+BabelDOC chooses type sizes in its compiled typesetter. The patched one first widens a paragraph's box to the
+right edge of the text column and only then shrinks the text, and never grows a box downwards; it has no cap
+on shrinking. booktrans measures after rendering instead: `layout-report.json` in the work folder lists every block set
 more than 15% smaller than the original, text over text, text cut off, source-language lines left,
 and lone letters erased because they look like a drop cap elsewhere. Review that list; nothing is
 cut from the meaning.

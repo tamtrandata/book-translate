@@ -1,6 +1,10 @@
 version = 1
 revision = 3
 requires-python = "==3.12.*"
+resolution-markers = [
+    "platform_machine != 'arm64' or sys_platform != 'darwin'",
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+]
 
 [[package]]
 name = "annotated-types"
@@ -28,6 +32,9 @@ wheels = [
 name = "babeldoc"
 version = "0.8.2"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_machine != 'arm64' or sys_platform != 'darwin'",
+]
 dependencies = [
     { name = "chardet" },
     { name = "charset-normalizer" },
@@ -67,11 +74,85 @@ wheels = [
 ]
 
 [[package]]
+name = "babeldoc"
+version = "0.8.2+booktrans.1"
+source = { path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.1-cp311-abi3-macosx_11_0_arm64.whl" }
+resolution-markers = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+]
+dependencies = [
+    { name = "chardet" },
+    { name = "charset-normalizer" },
+    { name = "configargparse" },
+    { name = "cryptography" },
+    { name = "freetype-py" },
+    { name = "httpx", extra = ["socks"] },
+    { name = "hyperscan" },
+    { name = "msgpack" },
+    { name = "numpy" },
+    { name = "onnx" },
+    { name = "onnxruntime" },
+    { name = "openai" },
+    { name = "opencv-python-headless" },
+    { name = "orjson" },
+    { name = "peewee" },
+    { name = "psutil" },
+    { name = "pydantic" },
+    { name = "pymupdf" },
+    { name = "rich" },
+    { name = "scikit-image" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "tenacity" },
+    { name = "tiktoken" },
+    { name = "toml" },
+    { name = "tqdm" },
+    { name = "xsdata" },
+]
+wheels = [
+    { filename = "babeldoc-0.8.2+booktrans.1-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:fac915c9896a03b861398a420ebb2b5af7d40a387508da4a4e3625aa4c505c12" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "chardet", specifier = ">=5.2.0" },
+    { name = "charset-normalizer", specifier = ">=2.0.0" },
+    { name = "configargparse", specifier = ">=1.7" },
+    { name = "cryptography", specifier = ">=46.0.7" },
+    { name = "freetype-py", specifier = ">=2.5.1" },
+    { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
+    { name = "hyperscan", specifier = ">=0.7.13" },
+    { name = "msgpack", specifier = ">=1.1.0" },
+    { name = "numpy", specifier = ">=2.0.2" },
+    { name = "onnx", specifier = ">=1.21.0" },
+    { name = "onnxruntime", specifier = ">=1.16.1" },
+    { name = "onnxruntime-directml", marker = "extra == 'directml'", specifier = ">=1.16.1" },
+    { name = "openai", specifier = ">=1.59.3" },
+    { name = "opencv-python-headless", specifier = ">=4.10.0.84" },
+    { name = "orjson", specifier = ">=3.10.14" },
+    { name = "peewee", specifier = ">=3.17.8" },
+    { name = "psutil", specifier = ">=7.0.0" },
+    { name = "pydantic", specifier = ">=2.10.6" },
+    { name = "pymupdf", specifier = ">=1.26.7,<2" },
+    { name = "rich", specifier = ">=13.9.4" },
+    { name = "scikit-image", specifier = ">=0.25.2" },
+    { name = "scikit-learn", specifier = ">=1.7.1" },
+    { name = "scipy", specifier = ">=1.15.3" },
+    { name = "tenacity", specifier = ">=9.0.0" },
+    { name = "tiktoken", specifier = ">=0.9.0" },
+    { name = "toml", specifier = ">=0.10.2" },
+    { name = "tqdm", specifier = ">=4.67.1" },
+    { name = "xsdata", specifier = ">=24.12" },
+]
+provides-extras = ["directml"]
+
+[[package]]
 name = "booktrans"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "babeldoc" },
+    { name = "babeldoc", version = "0.8.2", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'arm64' or sys_platform != 'darwin'" },
+    { name = "babeldoc", version = "0.8.2+booktrans.1", source = { path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.1-cp311-abi3-macosx_11_0_arm64.whl" }, marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "httpx" },
     { name = "pymupdf" },
     { name = "tiktoken" },
@@ -84,7 +165,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "babeldoc", specifier = "==0.8.2" },
+    { name = "babeldoc", marker = "platform_machine != 'arm64' or sys_platform != 'darwin'", specifier = "==0.8.2" },
+    { name = "babeldoc", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.1-cp311-abi3-macosx_11_0_arm64.whl" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pymupdf", specifier = ">=1.24" },
     { name = "tiktoken" },

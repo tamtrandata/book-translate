@@ -15,6 +15,7 @@ from .. import formulas
 from ..languages import Pair
 from ..paragraphs import Piece
 from .base import LayoutEngine
+from .fonts import is_patched
 from .ordering import locate, reading_order
 
 PINNED_VERSION = "0.8.2"
@@ -30,7 +31,8 @@ class BabelDocEngine(LayoutEngine):
     def __init__(self, pair: Pair):
         self.pair = pair
         self.version = version("babeldoc")
-        if self.version != PINNED_VERSION:
+        public = self.version.split("+")[0]
+        if public != PINNED_VERSION or (self.version != public and not is_patched(self.version)):
             raise EngineError(
                 f"BabelDOC {self.version} is installed but booktrans is tested with {PINNED_VERSION}; "
                 "BabelDOC's Python API is internal and changes between releases."

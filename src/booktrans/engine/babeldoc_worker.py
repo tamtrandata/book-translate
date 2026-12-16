@@ -20,6 +20,9 @@ def run(job: dict) -> dict:
     from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
     from babeldoc.translator.translator import BaseTranslator
 
+    from booktrans.engine import fonts
+
+    fonts.install(job["lang_out"])
     collected: list[str] = []
     mapping: dict[str, str] = job.get("translations", {})
     collect = job["mode"] == "collect"
