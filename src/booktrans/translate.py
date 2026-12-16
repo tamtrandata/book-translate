@@ -153,7 +153,7 @@ class BookTranslator:
             raise OverCeiling(quote, self.max_usd, spent)
         result = Result(total=len(paragraphs), spent_before_usd=spent)
         state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": "", "milestone": 0}
-        started = time.monotonic()
+        started = self.control.clock()
         self._flag_lines = self._provider_errors = 0
         self.log.line(f"Cần dịch {len(units)} đoạn · {quote.cached} đoạn có sẵn trong bộ nhớ đệm"
                       f" · đã tốn trước ${spent:.4f}")
@@ -227,7 +227,7 @@ class BookTranslator:
                 state["done"] += 1
                 if progress:
                     progress(state["done"], len(units))
-                self._milestone(state, len(units), result, time.monotonic() - started)
+                self._milestone(state, len(units), result, self.control.clock() - started)
             return True
 
         pool = ThreadPoolExecutor(max_workers=self.workers)
@@ -251,7 +251,7 @@ class BookTranslator:
         if not (result.cancelled or result.stopped_by_ceiling):
             self.log.line(f"Dịch xong · thay {result.replaced}/{result.total} đoạn · {result.requests} yêu cầu"
                           f" · ${result.cost_usd:.4f} · {len(result.flags)} đoạn bị đánh dấu"
-                          f" · {duration(time.monotonic() - started)}", "ok")
+                          f" · {duration(self.control.clock() - started)}", "ok")
         return result
 
     def _flag_inexact_formulas(self, paragraphs: list[str], pieces: list[Piece | None] | None, result: Result) -> None:

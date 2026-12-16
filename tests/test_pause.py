@@ -453,3 +453,50 @@ def test_closing_the_control_kills_a_frozen_process_and_releases_its_waiting_thr
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
         thread.join(5)
+
+
+def test_the_work_clock_stands_still_while_paused():
+    """Estimates and durations must not count a night's pause (review finding eta-after-pause)."""
+    from booktrans.control import RunControl
+
+    control = RunControl()
+    start = control.clock()
+    control.pause()
+    time.sleep(0.3)
+    during = control.clock()
+    control.resume()
+    time.sleep(0.1)
+    end = control.clock()
+    assert during - start < 0.1
+    assert 0.1 <= end - start < 0.25
+
+
+@pytest.mark.parametrize("press", ["pause", "stop"])
+def test_a_press_just_as_the_build_exits_is_not_lost(monkeypatch, press):
+    """macOS answers EPERM for a group whose only member has exited unreaped (review finding signal-eperm)."""
+    from booktrans.control import RunControl
+
+    control = RunControl()
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], process_group=0)
+    control._process = proc
+
+    def refused(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", refused)
+    getattr(control, press)()
+    proc.wait()
+    assert control.holding()
+    assert control.stopped == (press == "stop")
+
+
+def test_a_stop_pressed_while_paragraphs_are_in_flight_says_stopping(web, book, held, sending):
+    """Review finding stop-shows-running: the page must not read "running" with a Pause button that does nothing."""
+    before = web.ok("GET", f"jobs/{sending}")
+    assert before["stopping"] is False
+    web.ok("POST", f"jobs/{sending}/cancel")
+    after = web.ok("GET", f"jobs/{sending}")
+    assert (after["state"], after["stopping"], after["waiting"]) == ("running", True, 4)
+    held.open()
+    until(lambda: web.ok("GET", f"jobs/{sending}")["state"] == "cancelled", "the run ends")
+    assert web.ok("GET", f"jobs/{sending}")["stopping"] is False

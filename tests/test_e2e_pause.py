@@ -145,10 +145,12 @@ def test_stop_kills_the_build_and_leaves_the_previous_files(served, frozen):
     assert not (work / "babeldoc.pid").exists()
 
 
-@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["ctrl-c", "sigterm"])
-# The operating system also ends a stopped, orphaned process group, so this proves the outcome, not that
-# App.close did it; test_pause.py owns the kill by RunControl.close.
-def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, standin, sig):
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=["ctrl-c", "sigterm", "terminal-closed"])
+@pytest.mark.parametrize("stage", ["building", "sending"])
+# While building, the operating system also ends a stopped, orphaned process group, so that case proves the
+# outcome, not that App.close did it (test_pause.py owns the kill by RunControl.close). While sending, only
+# App.close releases the paused workers: without it the interpreter waits for them for ever.
+def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, standin, sig, stage):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -170,12 +172,20 @@ def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, s
         client = Booktrans(url)
         client.open_book()
         work = tmp_path / "home" / "library" / client.book / "work"
-        pid = client.freeze_the_build(client.start(), work)
-        assert process_state(pid).startswith("T")
+        if stage == "building":
+            pid = client.freeze_the_build(client.start(), work)
+            assert process_state(pid).startswith("T")
+        else:
+            standin.delay = 1.0
+            job = client.start()
+            until(lambda: standin.chat_requests(), "a paragraph is sent")
+            client.call("POST", f"jobs/{job}/pause")
+            until(lambda: client.call("GET", f"jobs/{job}")["state"] == "paused", "the run settles", seconds=30)
 
         server.send_signal(sig)
         assert server.wait(timeout=15) == 0
-        until(lambda: not group_members(pid), "the frozen BabelDOC is gone", seconds=5)
+        if pid:
+            until(lambda: not group_members(pid), "the frozen BabelDOC is gone", seconds=5)
         assert (work / "run-state.json").exists()
         assert "Lỗi" not in (work / "run-log.txt").read_text()
     finally:

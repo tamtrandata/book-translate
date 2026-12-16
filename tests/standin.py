@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -99,6 +100,7 @@ class StandIn:
                 with standin._lock:
                     standin.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
                     status = standin.fail_next.pop(0) if standin.fail_next else 200
+                time.sleep(standin.delay)
                 if status != 200:
                     return self._send(status, {"error": "injected"})
                 user = body["messages"][-1]["content"]

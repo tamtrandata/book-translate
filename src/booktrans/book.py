@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -176,7 +177,7 @@ def quote(book: Book, provider: Provider, genre: str | None) -> Quote:
 def translate(book: Book, provider: Provider, *, genre: str | None, workers: int,
               max_usd: float | None, progress=None, control: RunControl | None = None, log: RunLog = SILENT,
               glossary: Callable[[], Glossary | None] | None = None) -> Result:
-    """`glossary` supplies the table of a resumed run; without it the book's approved table is read now."""
+    """`glossary` supplies the table the run started with; without it the book's approved table is read now."""
     cache = book.cache
     glossary = glossary() if glossary else approved_glossary(book)
     log.line(f"Dùng bảng tên đã duyệt · {len(glossary.entries)} mục" if glossary else "Không có bảng tên cho cuốn này")
@@ -235,7 +236,7 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
         builds += 1
         count = "" if log is SILENT else f" · {page_count(book.pdf)} trang" if pages is None else f" · trang {pages}"
         log.line(f"Dựng PDF lần {builds} · BabelDOC{count}", "head")
-        with engine_run(log, f"Dựng PDF lần {builds}") as run:
+        with engine_run(log, f"Dựng PDF lần {builds}", clock=control.clock if control else time.monotonic) as run:
             engine.render(book.pdf, texts, out, book.work, pages, **extra, **run.kwargs)
         log.line(f"Dựng lần {builds} xong · {run.summary}")
         log.step("Dựng PDF · kiểm tra cuối dòng")

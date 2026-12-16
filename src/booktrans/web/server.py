@@ -64,7 +64,7 @@ class App:
         self.kill_orphaned_workers()
 
     def kill_orphaned_workers(self) -> None:
-        """End a BabelDOC process a server that died left behind; a frozen one never ends by itself."""
+        """End a BabelDOC process a server that died left behind; a running one builds on to the end, since it ignores a closed pipe."""
         for entry in self.library.list():
             pid_file = entry.book.work / PID_FILE
             try:
@@ -681,8 +681,9 @@ class LocalServer(ThreadingHTTPServer):
 def serve(port: int = 8765, open_browser: bool = True) -> int:
     server = LocalServer(App(), port)
     atexit.register(server.app.close)
-    # SIGTERM takes the same way out as Ctrl-C, through the `finally` below.
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # SIGTERM and SIGHUP (the Terminal window closed) take the same way out as Ctrl-C, through the `finally` below.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
     print(f"booktrans đang chạy tại {server.url} (chỉ máy này truy cập được). Nhấn Ctrl-C để tắt.")
     if open_browser:
         import webbrowser

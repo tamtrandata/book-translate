@@ -63,6 +63,8 @@ class Job(RunLog):
         self.started = time.time()
         self.finished: float | None = None
         self.control = RunControl()
+        self._t0 = self.control.clock()
+        self._worked: float | None = None  # seconds of work, fixed when the job ends
         self.paused: dict | None = None  # when the run last settled: the time and the book's money spent
         self._log_lock = threading.Lock()
         self._lines: deque[dict] = deque(maxlen=MAX_LOG_LINES)
@@ -111,6 +113,10 @@ class Job(RunLog):
             return {"job": self.id, "started": self.started, "seq": self._seq,
                     "lines": _view(lines, self._count - len(lines)), "live": self._live}
 
+    def worked(self) -> float:
+        """Seconds the job has worked, a pause not counted."""
+        return self._worked if self._worked is not None else self.control.clock() - self._t0
+
     def to_json(self, log: bool = False) -> dict:
         # A job reads as running until `finished` is set, which happens after its last log line is in:
         # the page stops polling at the first other state.
@@ -119,7 +125,7 @@ class Job(RunLog):
                "state": self.state if finished else self.control.state, "stage": self.stage,
                "waiting": self.control.units_in_flight, "paused": self.paused,
                "done": self.done, "total": self.total, "message": self.message, "result": self.result,
-               "step": self._step, "seconds": round((finished or time.time()) - self.started, 1)}
+               "step": self._step, "seconds": round(self.worked(), 1), "stopping": self.control.stopped and not finished}
         if log:
             out["log"] = self.log_json()
         return out
@@ -180,7 +186,7 @@ class Jobs:
                 if job.control.closing:
                     pass  # the server is going away: what the run left on disk is what the next server shows
                 elif job.state == "done":
-                    job.line(f"Xong · {duration(time.time() - job.started)}", "ok")
+                    job.line(f"Xong · {duration(job.worked())}", "ok")
                 elif job.state == "error":
                     job.line(f"Lỗi: {job.message}", "error")
                 elif job.state == "cancelled":
@@ -188,6 +194,7 @@ class Jobs:
                 else:
                     job.line(job.message, "warn")
             finally:
+                job._worked = job.worked()
                 job.finished = time.time()
 
     def get(self, job_id: str) -> Job:

@@ -145,6 +145,7 @@ function jobStatus(j){
   if (j.kind!=="translate" && j.kind!=="prepare") return [`${j.stage}${count} · ${j.seconds}s`, pct(j.done,j.total)];
   const what = j.stage==="Dịch" ? `Dịch${count}` : j.step ? j.step.text : j.stage;
   if (j.state==="paused") return [`${what} · đã tốn ${usd(j.paused.spent)} · dừng lúc ${j.paused.at}`, null];
+  if (j.stopping) return [`${what} · đang dừng${j.waiting ? `, chờ ${j.waiting} đoạn đang dịch trả về` : ""}`, null];
   if (j.state==="pausing") return [`${what} · ${j.waiting ? `chờ ${j.waiting} đoạn đang dịch trả về` : "chờ việc đang làm xong"}`, null];
   const time = duration(j.seconds);
   if (j.state==="done") return [time, null];
@@ -155,17 +156,18 @@ function jobStatus(j){
 }
 function jobView(j){
   const names = {running:"Đang chạy",pausing:"Đang tạm dừng…",paused:"Tạm dừng",done:"Xong",error:"Lỗi",stopped:"Đã dừng",cancelled:"Đã dừng"};
-  const badge = {running:"",pausing:"warn",paused:"warn",done:"ok"}[j.state] ?? "bad";
+  const badge = j.stopping ? "warn" : {running:"",pausing:"warn",paused:"warn",done:"ok"}[j.state] ?? "bad";
+  const label = j.stopping ? "Đang dừng…" : names[j.state]||j.state;
   const cls = j.state==="done"?"ok":(j.state==="running"?"":"bad");
   const [text, pct] = jobStatus(j);
-  const out = [el("div",{},el("span",{class:"badge "+badge},names[j.state]||j.state)," ",text)];
+  const out = [el("div",{},el("span",{class:"badge "+badge},label)," ",text)];
   if (j.state==="running" && pct!==null) out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
   if (j.kind==="translate" && (active(j) || j.state==="paused")){
     const paused = j.state==="paused";
     out.push(el("div",{class:"row"},
       paused ? el("button",{class:"btn primary",onclick:()=>control(j,"resume")},"Tiếp tục")
-             : el("button",{class:"btn",disabled:j.state==="pausing",onclick:()=>control(j,"pause")},"Tạm dừng"),
-      el("button",{class:"btn danger",onclick:()=>control(j,"cancel")},"Dừng hẳn")));
+             : el("button",{class:"btn",disabled:j.state==="pausing"||j.stopping,onclick:()=>control(j,"pause")},"Tạm dừng"),
+      el("button",{class:"btn danger",disabled:j.stopping,onclick:()=>control(j,"cancel")},"Dừng hẳn")));
     if (paused) out.push(el("p",{class:"muted"},"Đổi cài đặt lúc này chỉ áp dụng cho lần dịch sau."));
   }
   if (j.message) out.push(msg(j.message, cls));

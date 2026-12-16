@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from typing import Callable, Iterator
 
@@ -32,6 +33,8 @@ class RunControl:
         self._units = 0
         self._paused = self._settled = self._stopped = self._closing = False
         self._process: subprocess.Popen | None = None
+        self._paused_for = 0.0  # seconds spent paused so far, without the pause in progress
+        self._paused_at = 0.0
 
     @property
     def stopped(self) -> bool:
@@ -52,6 +55,12 @@ class RunControl:
     def units_in_flight(self) -> int:
         return self._units
 
+    def clock(self) -> float:
+        """Seconds of work: time.monotonic() with every pause taken out, for durations and estimates."""
+        with self._cond:
+            now = time.monotonic()
+            return now - self._paused_for - ((now - self._paused_at) if self._paused else 0.0)
+
     def holding(self) -> bool:
         """True once a pause or a stop was asked for: nothing new may be sent, and a failed send is not retried."""
         return self._paused or self._stopped or self._closing
@@ -60,7 +69,7 @@ class RunControl:
         with self._cond:
             if self.holding():
                 return
-            self._paused = True
+            self._paused, self._paused_at = True, time.monotonic()
             self._signal(signal.SIGSTOP)
             self._settle()
 
@@ -69,6 +78,7 @@ class RunControl:
             if not self._paused or self._stopped or self._closing:
                 return
             was_settled = self._settled
+            self._paused_for += time.monotonic() - self._paused_at
             self._paused = self._settled = False
             if was_settled:
                 self.on_resumed()
@@ -77,8 +87,8 @@ class RunControl:
 
     def stop(self) -> None:
         with self._cond:
+            self._stopped = True  # first: a fault while signalling must not lose the press
             self._end()
-            self._stopped = True
 
     def close(self) -> None:
         with self._cond:
@@ -95,8 +105,8 @@ class RunControl:
         if proc is not None and proc.returncode is None:
             try:
                 os.killpg(proc.pid, sig)  # the group: BabelDOC starts processes of its own for some stages
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                pass  # macOS answers EPERM, not ESRCH, for a group whose only member has exited unreaped
 
     def _settle(self) -> None:
         if self._paused and not self._settled and self._working == 0:
