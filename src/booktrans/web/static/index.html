@@ -43,13 +43,17 @@ th{background:#f0eee9}
 .pagebox{position:relative;border:1px solid var(--line);background:#fff;line-height:0}
 .pagebox img{width:100%;height:auto}
 .hl{position:absolute;border:2px solid rgba(43,95,217,.35);border-radius:2px;line-height:1;cursor:pointer}
-.hl.warn{border-color:#d9a400;background:rgba(217,164,0,.18)} .hl.error{border-color:#c62828;background:rgba(198,40,40,.16)}
-.hl.sel{border-color:var(--accent);background:rgba(43,95,217,.18);border-width:3px}
+.hl.warn{border-style:dashed;border-color:#b8901f;background:rgba(227,207,150,.35)} .hl.error{border-width:3px;border-color:#b3261e;background:rgba(179,38,30,.16)}
+.hl.sel{border-style:solid;border-color:var(--accent);background:rgba(43,95,217,.18);border-width:3px}
 .para{border:1px solid var(--line);border-radius:var(--radius);padding:10px;margin:10px 0;background:#fff}
-.para.sel{border-color:var(--accent)} .para.error{border-left:5px solid var(--bad)} .para.warn{border-left:5px solid #d9a400}
+.para.sel{border-color:var(--accent)} .para.error{border-left:6px solid #b3261e} .para.warn{border-left:6px solid #e3cf96}
 .src{color:var(--muted);font-size:13px;white-space:pre-wrap;margin-bottom:6px}
 .chips button{margin:2px}
-.chips button.error{border-color:var(--bad);color:var(--bad)} .chips button.warn{border-color:#d9a400;color:var(--warn)}
+.chips button.error,.legend i.error{background:#b3261e;border-color:#b3261e;color:#fff;font-weight:600}
+.chips button.error:hover{background:#9c1f18}
+.chips button.warn,.legend i.warn{background:#fbf1d6;border-color:#e3cf96;color:#6b4f00}
+.legend{display:inline-flex;gap:12px;flex-wrap:wrap;font-size:13px}
+.legend i{display:inline-block;width:18px;height:14px;border-radius:3px;border:1px solid;vertical-align:-2px;margin-right:5px}
 .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
 @media (max-width:800px){.pages{grid-template-columns:1fr}}
 </style>
@@ -327,7 +331,7 @@ function vGlossary(){
 function vReview(){
   const b = cur(); const root = el("div"); const R = S.review;
   if (!b.prepared) return msg("Sách chưa đọc xong.");
-  const chips = el("div",{class:"chips"}); const pagesBox = el("div"); const paras = el("div"); const out = el("div");
+  const chips = el("div",{class:"chips"}); const legend = el("span"); const pagesBox = el("div"); const paras = el("div"); const out = el("div");
   const input = el("input",{type:"number",min:1,max:b.pages,value:R.page,style:"width:80px",onchange:e=>go(Number(e.target.value))});
   async function go(p){
     R.page = Math.min(b.pages,Math.max(1,p||1)); R.sel=null; input.value=R.page;
@@ -383,9 +387,12 @@ function vReview(){
   }
   root.append(el("div",{class:"card"},el("div",{class:"row"},
       el("button",{class:"btn",onclick:()=>go(R.page-1)},"◀ Trước"),el("label",{},"Trang ",input," / "+b.pages),el("button",{class:"btn",onclick:()=>go(R.page+1)},"Sau ▶"),
-      el("span",{class:"muted"},"Trang có đoạn bị đánh dấu: ")),chips),out,pagesBox,el("div",{class:"card"},el("h2",{},"Các đoạn trên trang"),paras));
+      el("span",{class:"muted"},"Trang có đoạn bị đánh dấu: "),legend),chips),out,pagesBox,el("div",{class:"card"},el("h2",{},"Các đoạn trên trang"),paras));
   if (S.notice){ out.replaceChildren(msg(...S.notice)); S.notice=null; }
-  api("GET",`books/${b.id}/flagged-pages`).then(list=>{ chips.replaceChildren(...(list.length?list.map(f=>el("button",{class:"btn "+f.level,onclick:()=>go(f.page)},String(f.page))):[el("span",{class:"muted"},"không có")])); });
+  api("GET",`books/${b.id}/flagged-pages`).then(list=>{
+    // The class is set only with entries: .legend's display would override a hidden attribute.
+    if (list.length){ legend.className="legend"; legend.replaceChildren(...[["error","Lỗi"],["warn","Cảnh báo"]].map(([lv,name])=>el("span",{},el("i",{class:lv}),`${name} · ${list.filter(f=>f.level===lv).length} trang`))); }
+    chips.replaceChildren(...(list.length?list.map(f=>el("button",{class:"btn "+f.level,onclick:()=>go(f.page)},String(f.page))):[el("span",{class:"muted"},"không có")])); });
   go(R.page);
   return root;
 }
