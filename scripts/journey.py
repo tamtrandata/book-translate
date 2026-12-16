@@ -1,8 +1,10 @@
 """Run the whole CLI on a book against the local stand-in server and report the measures.
 
-usage: journey.py <pdf> <out-dir> [--pair en-vi] [--pages 5-7]
+usage: journey.py <pdf> <out-dir> [--pair en-vi] [--pages 5-7] [--real <max-usd>]
 Stand-in output is pseudo-Vietnamese (see tests/standin.py): this proves layout, replacement
 ratio, overlaps and exports, not translation quality.
+--real sends the book to DeepSeek with the key booktrans already uses, under the given money
+ceiling, and reports the endpoint and the billed cost; it needs a new out-dir.
 """
 import hashlib
 import json
@@ -15,6 +17,7 @@ import pymupdf  # noqa: E402
 from standin import StandIn  # noqa: E402
 
 from booktrans import cli  # noqa: E402
+from booktrans.cache import Cache  # noqa: E402
 from booktrans.languages import parse_pair  # noqa: E402
 from booktrans.verify import find_overlaps, strokes_over_text  # noqa: E402
 
@@ -23,17 +26,25 @@ pair = sys.argv[sys.argv.index("--pair") + 1] if "--pair" in sys.argv else "en-v
 pages = sys.argv[sys.argv.index("--pages") + 1] if "--pages" in sys.argv else None
 out.mkdir(parents=True, exist_ok=True)
 
-with StandIn() as s:
-    s.keep_words = {"Alice", "ALICE", "Rabbit", "Duchess", "Peter", "Rabbit"}
-    os.environ.update(BOOKTRANS_DEEPSEEK_URL=s.url, DEEPSEEK_API_KEY="standin-key")
-    args = ["translate", str(pdf), "--work", str(out / "work"), "--out", str(out), "--pair", pair,
-            "--model", "deepseek:deepseek-flash", "--formats", "full,print,side-by-side", "--workers", "4"]
-    if pages:
-        args += ["--pages", pages]
-    code = cli.main(args)
-    sent = sorted(m["content"] for r in s.chat_requests() for m in r["body"]["messages"])
-    requests = {"count": len(s.chat_requests()), "digest": hashlib.sha256(json.dumps(sent).encode()).hexdigest()}
-    out.mkdir(parents=True, exist_ok=True)
+args = ["translate", str(pdf), "--work", str(out / "work"), "--out", str(out), "--pair", pair,
+        "--model", "deepseek:deepseek-flash", "--formats", "full,print,side-by-side", "--workers", "4"]
+if pages:
+    args += ["--pages", pages]
+if "--real" in sys.argv:
+    if (out / "work").exists():
+        sys.exit("--real needs a new out-dir: a work folder holds cached answers, which may be the stand-in's")
+    code = cli.main(args + ["--max-usd", sys.argv[sys.argv.index("--real") + 1]])
+    ledger = Cache(out / "work" / "cache.sqlite")
+    requests = {"endpoint": os.environ.get("BOOKTRANS_DEEPSEEK_URL") or "DeepSeek API", "billed_usd": ledger.spent()}
+    ledger.close()
+else:
+    with StandIn() as s:
+        s.keep_words = {"Alice", "ALICE", "Rabbit", "Duchess", "Peter", "Rabbit"}
+        os.environ.update(BOOKTRANS_DEEPSEEK_URL=s.url, DEEPSEEK_API_KEY="standin-key")
+        code = cli.main(args)
+        sent = sorted(m["content"] for r in s.chat_requests() for m in r["body"]["messages"])
+        requests = {"endpoint": "stand-in", "count": len(s.chat_requests()),
+                    "digest": hashlib.sha256(json.dumps(sent).encode()).hexdigest()}
     (out / "requests.json").write_text(json.dumps(sent, ensure_ascii=False, indent=1))  # to diff two runs
 
 stem = pdf.stem
