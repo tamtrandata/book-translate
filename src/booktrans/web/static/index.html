@@ -112,10 +112,12 @@ async function refresh(){
   S.state = await api("GET","state");
   if (S.book && !bookById(S.book)) S.book = null;
   const b = cur();
-  if (b && b.job && b.job.state==="running") watch(b.job.id);
-  else if (S.state.busy) watch(S.state.busy.id);
+  if (b && b.job && active(b.job)) watch(b.job.id);
+  else if (S.state.busy && active(S.state.busy)) watch(S.state.busy.id);
   draw();
 }
+// A paused job changes only when someone presses a button, so the page stops asking about it.
+function active(j){ return j.state==="running" || j.state==="pausing"; }
 function watch(jobId){
   if (S.poll) return;
   S.poll = setInterval(async()=>{
@@ -123,7 +125,7 @@ function watch(jobId){
       const j = await api("GET","jobs/"+jobId);
       showJob(j);
       if (j.kind==="translate" || j.kind==="prepare") paintLog(j.book, j.log);
-      if (j.state!=="running"){ clearInterval(S.poll); S.poll=null; S.state = await api("GET","state"); draw(); showJob(j); }
+      if (!active(j)){ clearInterval(S.poll); S.poll=null; S.state = await api("GET","state"); draw(); showJob(j); }
     }catch(e){ clearInterval(S.poll); S.poll=null; }
   },1000);
 }
@@ -141,6 +143,9 @@ function jobStatus(j){
   const pct = (done,total) => total ? Math.round(100*done/total) : 0;
   const count = j.total ? ` — ${j.done}/${j.total} đoạn (${pct(j.done,j.total)}%)` : "";
   if (j.kind!=="translate" && j.kind!=="prepare") return [`${j.stage}${count} · ${j.seconds}s`, pct(j.done,j.total)];
+  const what = j.stage==="Dịch" ? `Dịch${count}` : j.step ? j.step.text : j.stage;
+  if (j.state==="paused") return [`${what} · đã tốn ${usd(j.paused.spent)} · dừng lúc ${j.paused.at}`, null];
+  if (j.state==="pausing") return [`${what} · ${j.waiting ? `chờ ${j.waiting} đoạn đang dịch trả về` : "chờ việc đang làm xong"}`, null];
   const time = duration(j.seconds);
   if (j.state==="done") return [time, null];
   if (j.state!=="running") return [`${j.stage} · ${time}`, null];
@@ -149,14 +154,19 @@ function jobStatus(j){
   return [`${j.stage} · ${time}`, null];
 }
 function jobView(j){
-  const names = {running:"Đang chạy",done:"Xong",error:"Lỗi",stopped:"Đã dừng",cancelled:"Đã dừng"};
+  const names = {running:"Đang chạy",pausing:"Đang tạm dừng…",paused:"Tạm dừng",done:"Xong",error:"Lỗi",stopped:"Đã dừng",cancelled:"Đã dừng"};
+  const badge = {running:"",pausing:"warn",paused:"warn",done:"ok"}[j.state] ?? "bad";
   const cls = j.state==="done"?"ok":(j.state==="running"?"":"bad");
   const [text, pct] = jobStatus(j);
-  const out = [el("div",{},el("span",{class:"badge "+(j.state==="done"?"ok":j.state==="running"?"":"bad")},names[j.state]||j.state)," ",text)];
-  if (j.state==="running"){
-    if (pct!==null) out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
-    // Only the translating stage reads the stop flag; at other stages the button would promise a stop that does not come.
-    if (j.kind==="translate" && j.stage==="Dịch") out.push(el("button",{class:"btn danger",onclick:()=>api("POST","jobs/"+j.id+"/cancel",{})},"Dừng"));
+  const out = [el("div",{},el("span",{class:"badge "+badge},names[j.state]||j.state)," ",text)];
+  if (j.state==="running" && pct!==null) out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
+  if (j.kind==="translate" && (active(j) || j.state==="paused")){
+    const paused = j.state==="paused";
+    out.push(el("div",{class:"row"},
+      paused ? el("button",{class:"btn primary",onclick:()=>control(j,"resume")},"Tiếp tục")
+             : el("button",{class:"btn",disabled:j.state==="pausing",onclick:()=>control(j,"pause")},"Tạm dừng"),
+      el("button",{class:"btn danger",onclick:()=>control(j,"cancel")},"Dừng hẳn")));
+    if (paused) out.push(el("p",{class:"muted"},"Đổi cài đặt lúc này chỉ áp dụng cho lần dịch sau."));
   }
   if (j.message) out.push(msg(j.message, cls));
   if (j.state==="done" && j.kind==="translate" && j.result.total!==undefined){
@@ -164,6 +174,13 @@ function jobView(j){
     out.push(msg(`Đã thay ${r.replaced}/${r.total} đoạn · ${r.requests} yêu cầu, ${r.cache_hits} lấy từ bộ nhớ đệm · lần này ${usd(r.cost_usd)}, cả cuốn ${usd(r.book_cost_usd)} · ${r.flagged} đoạn bị đánh dấu.`,"ok"));
   }
   return el("div",{},out);
+}
+// A run paused before this server started has no job id; its two buttons address the book.
+async function control(j, action){
+  try{
+    await api("POST", j.id ? `jobs/${j.id}/${action}` : `books/${j.book}/${action==="cancel"?"stop":"resume"}`, {});
+  }catch(e){ alert(e.message); }
+  await refresh();
 }
 
 /* ---------- Nhật ký ---------- */
@@ -314,7 +331,7 @@ function vTranslate(){
         msg(`Đã tốn cho cuốn này: ${usd(q.spent_usd)} · trần cả cuốn: ${q.ceiling_usd==null?"không đặt":usd(q.ceiling_usd)}.`+(q.over_ceiling?" Báo giá cộng số đã tốn vượt trần, nên bấm Dịch sẽ bị từ chối; hãy nâng trần.":""), q.over_ceiling?"bad":"ok"));
     }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Xem báo giá");
-  const go = el("button",{class:"btn primary",disabled:!b.prepared,onclick:async()=>{
+  const go = el("button",{class:"btn primary",disabled:!b.prepared || b.job?.state==="paused" || b.job?.state==="pausing",onclick:async()=>{
     try{ const j = await api("POST",`books/${b.id}/translate`,{}); await refresh(); watch(j.id); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
   const reading = !!(b.job && b.job.state==="running");

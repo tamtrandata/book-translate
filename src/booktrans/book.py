@@ -6,8 +6,10 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
 
 from .cache import Cache
+from .control import RunControl
 from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
@@ -172,12 +174,14 @@ def quote(book: Book, provider: Provider, genre: str | None) -> Quote:
 
 
 def translate(book: Book, provider: Provider, *, genre: str | None, workers: int,
-              max_usd: float | None, progress=None, cancelled=lambda: False, log: RunLog = SILENT) -> Result:
+              max_usd: float | None, progress=None, control: RunControl | None = None, log: RunLog = SILENT,
+              glossary: Callable[[], Glossary | None] | None = None) -> Result:
+    """`glossary` supplies the table of a resumed run; without it the book's approved table is read now."""
     cache = book.cache
-    glossary = approved_glossary(book)
+    glossary = glossary() if glossary else approved_glossary(book)
     log.line(f"Dùng bảng tên đã duyệt · {len(glossary.entries)} mục" if glossary else "Không có bảng tên cho cuốn này")
     bt = BookTranslator(provider, cache, book.pair, genre=genre, glossary=glossary,
-                        workers=workers, max_usd=max_usd, cancelled=cancelled, log=log)
+                        workers=workers, max_usd=max_usd, control=control, log=log)
     try:
         result = bt.run(load_paragraphs(book), progress, load_pieces(book))
     finally:
@@ -217,7 +221,8 @@ def current_translations(book: Book) -> dict[str, str]:
 
 
 def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, str], mono: Path,
-                      pages: str | None, log: RunLog = SILENT) -> tuple[list[BrokenWord], list[Gap], int]:
+                      pages: str | None, log: RunLog = SILENT,
+                      control: RunControl | None = None) -> tuple[list[BrokenWord], list[Gap], int]:
     """Render `mono`, then re-render up to MAX_NUDGE_PASSES times with wider gaps before words cut at a line end."""
     erase = strokes_to_erase(book, translations)
     extra = {"erase": erase} if erase else {}
@@ -225,6 +230,8 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
 
     def build(texts: dict[str, str], out: Path) -> None:
         nonlocal builds
+        if control:
+            control.checkpoint()
         builds += 1
         count = "" if log is SILENT else f" · {page_count(book.pdf)} trang" if pages is None else f" · trang {pages}"
         log.line(f"Dựng PDF lần {builds} · BabelDOC{count}", "head")
@@ -270,32 +277,55 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
 
 
 def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: list[str],
-                   pages: str | None = None, log: RunLog = SILENT) -> dict[str, Path]:
+                   pages: str | None = None, log: RunLog = SILENT,
+                   control: RunControl | None = None) -> dict[str, Path]:
+    check = control.checkpoint if control else lambda: None
+    if control:
+        engine.control = control
     translations = current_translations(book)
     out_dir.mkdir(parents=True, exist_ok=True)
     mono = book.mono_path(out_dir)
-    broken, glued, nudge_passes = render_with_gaps(book, engine, translations, mono, pages, log)
-    outputs = {"full": mono}
-    original = book.pdf if pages is None else _slice(book, pages)
-    log.step("Dựng PDF · đo bố cục")
-    report = write_layout_report(book, original, mono, translations, broken, glued, nudge_passes)
-    log.line(f"Đo bố cục: {len(report['overlaps'])} chỗ chữ đè chữ · {len(report['cut_off'])} đoạn bị cắt · "
-             f"{len(report['shrunk_over_15_percent'])} đoạn nhỏ hơn 15% · {len(report['source_left'])} dòng còn tiếng gốc")
+    staged: dict[Path, Path] = {}
+
+    def stage(final: Path) -> Path:
+        staged[final] = final.with_name(final.name + ".new")
+        return staged[final]
 
     def exported(name: str, label: str) -> None:
-        log.line(f"Xuất {label} · {outputs[name].name} · {size(outputs[name].stat().st_size)}")
+        log.line(f"Xuất {label} · {outputs[name].name} · {size(staged[outputs[name]].stat().st_size)}")
 
-    exported("full", "bản dịch đầy đủ")
-    if "print" in formats:
-        log.step("Dựng PDF · xuất sách in song ngữ")
-        outputs["print"] = book.export_path(out_dir, "print")
-        export_print(original, mono, outputs["print"])
-        exported("print", "sách in song ngữ")
-    if "side-by-side" in formats:
-        log.step("Dựng PDF · xuất hai trang ngang")
-        outputs["side-by-side"] = book.export_path(out_dir, "side-by-side")
-        export_side_by_side(original, mono, outputs["side-by-side"])
-        exported("side-by-side", "hai trang ngang")
+    # Everything is made beside the files it replaces and moved in at the end, so a run that is stopped or
+    # fails at any step leaves the previous PDFs and their layout report as one consistent set.
+    built = stage(mono)
+    try:
+        broken, glued, nudge_passes = render_with_gaps(book, engine, translations, built, pages, log, control)
+        outputs = {"full": mono}
+        original = book.pdf if pages is None else _slice(book, pages)
+        check()
+        log.step("Dựng PDF · đo bố cục")
+        report = write_layout_report(book, original, built, translations, broken, glued, nudge_passes,
+                                     dest=stage(book.work / "layout-report.json"))
+        log.line(f"Đo bố cục: {len(report['overlaps'])} chỗ chữ đè chữ · {len(report['cut_off'])} đoạn bị cắt · "
+                 f"{len(report['shrunk_over_15_percent'])} đoạn nhỏ hơn 15% · {len(report['source_left'])} dòng còn tiếng gốc")
+        exported("full", "bản dịch đầy đủ")
+        if "print" in formats:
+            check()
+            log.step("Dựng PDF · xuất sách in song ngữ")
+            outputs["print"] = book.export_path(out_dir, "print")
+            export_print(original, built, stage(outputs["print"]))
+            exported("print", "sách in song ngữ")
+        if "side-by-side" in formats:
+            check()
+            log.step("Dựng PDF · xuất hai trang ngang")
+            outputs["side-by-side"] = book.export_path(out_dir, "side-by-side")
+            export_side_by_side(original, built, stage(outputs["side-by-side"]))
+            exported("side-by-side", "hai trang ngang")
+        check()
+        for final, made in staged.items():
+            made.replace(final)
+    finally:
+        for made in [*staged.values(), built.with_name(built.name + ".try")]:
+            made.unlink(missing_ok=True)
     log.step(None)
     return outputs
 
@@ -323,7 +353,8 @@ def _slice(book: Book, pages: str) -> Path:
 
 
 def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
-                        broken: list[BrokenWord], glued: list[Gap], nudge_passes: int) -> dict:
+                        broken: list[BrokenWord], glued: list[Gap], nudge_passes: int,
+                        dest: Path | None = None) -> dict:
     """Measure the rendered book: text over text, drawn brackets over text, text cut off, words cut or glued at a line end, wide holes
     in a line, font shrink above 15%, source left behind.
 
@@ -345,5 +376,5 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
         "broken_word_render_passes": nudge_passes,
         "source_left": [{"page": p, "text": t[:80]} for p, t in leftover_source_lines(translated, book.pair)],
     }
-    (book.work / "layout-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
+    (dest or book.work / "layout-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
     return report

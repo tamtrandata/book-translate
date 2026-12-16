@@ -7,10 +7,14 @@ page, and every change needs the token printed into the page when it was served.
 
 from __future__ import annotations
 
+import atexit
 import hmac
 import json
+import os
 import re
 import secrets as token_source
+import signal
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,7 +25,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .. import book as bk
 from .. import review
 from ..cache import Cache
-from ..engine.babeldoc_engine import BabelDocEngine
+from ..control import Closing, Stopped
+from ..engine.babeldoc_engine import PID_FILE, BabelDocEngine
 from ..glossary import KINDS, Entry, Glossary
 from ..languages import GENRES, SUPPORTED_PAIRS
 from ..providers import make_provider
@@ -31,7 +36,7 @@ from ..providers.deepseek import MODELS as DEEPSEEK_MODELS
 from ..providers.openrouter import fetch_models
 from ..quote import OverCeiling
 from ..secrets import PROVIDERS_WITH_KEYS, delete_key, get_key, redact, set_key
-from . import connection
+from . import connection, runstate
 from .jobs import Busy, Job, Jobs, read_log_file
 from .library import BookRefused, Library, Settings, MAX_PDF_BYTES
 
@@ -56,6 +61,61 @@ class App:
         self.token = token_source.token_urlsafe(24)
         self.hosts: set[str] = set()
         self._models: tuple[float, list] | None = None
+        self.kill_orphaned_workers()
+
+    def kill_orphaned_workers(self) -> None:
+        """End a BabelDOC process a server that died left behind; a frozen one never ends by itself."""
+        for entry in self.library.list():
+            pid_file = entry.book.work / PID_FILE
+            try:
+                pid = int(pid_file.read_text())
+            except (FileNotFoundError, ValueError):
+                continue
+            found = subprocess.run(["ps", "-ww", "-o", "ppid=,command=", "-p", str(pid)],
+                                   capture_output=True, text=True).stdout.split(maxsplit=1)
+            # The pid may belong to anything by now. Only this book's worker is ours, and only once its
+            # server is gone (parent 1): another server on the same library may be running it.
+            ours = len(found) == 2 and "booktrans.engine.babeldoc_worker" in found[1] and str(entry.book.work) in found[1]
+            if ours and found[0] != "1":
+                continue
+            if ours:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            pid_file.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        """The server is going away: end the running job's BabelDOC process and release its waiting threads."""
+        job = self.jobs.running()
+        if job:
+            job.control.close()
+
+    def paused_entry(self):
+        """The book whose translation is paused, in this server or in the one before it."""
+        job = self.jobs.running()
+        for entry in self.library.list():
+            if job is None and runstate.load(entry.book.work) is not None:
+                return entry
+            if job is not None and job.book_id == entry.id and job.control.state != "running":
+                return entry
+        return None
+
+    def refuse_if_paused(self) -> None:
+        entry = self.paused_entry()
+        if entry:
+            raise Busy(f"Sách «{entry.meta['name']}» đang tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
+
+    def job_json(self, entry) -> dict | None:
+        job = self.jobs.latest(entry.id)
+        if job is None or job.finished:
+            saved = runstate.load(entry.book.work)
+            if saved is not None:
+                return {"id": None, "kind": "translate", "book": entry.id, "state": "paused", "stage": saved["stage"],
+                        "done": saved["done"], "total": saved["total"], "message": "", "result": saved["result"],
+                        "waiting": 0, "paused": {"at": saved["at"], "spent": saved["spent"]},
+                        "step": saved["step"], "seconds": 0}
+        return job.to_json() if job else None
 
     # -- helpers -------------------------------------------------------------------------------
 
@@ -94,13 +154,12 @@ class App:
         if book.glossary_file.exists():
             g = Glossary.load(book.glossary_file)
             glossary = {"approved": g.approved, "entries": len(g.entries)}
-        job = self.jobs.latest(entry.id)
         report = work / "layout-report.json"
         return {
             "id": entry.id, "name": entry.meta["name"], "pair": entry.meta["pair"], "pages": entry.meta["pages"],
             "settings": entry.meta["settings"], "prepared": bk.is_prepared(book),
             "translated": (work / "translations.json").exists() and mono.exists(), "spent_usd": spent,
-            "glossary": glossary, "job": job.to_json() if job else None,
+            "glossary": glossary, "job": self.job_json(entry),
             "files": sorted(p.name for p in entry.out.glob("*.pdf")) if entry.out.exists() else [],
             "rev": mono.stat().st_mtime_ns if mono.exists() else 0,
             "layout": json.loads(report.read_text()) if report.exists() else None,
@@ -125,13 +184,14 @@ class App:
 
     def state(self) -> dict:
         running = self.jobs.running()
+        paused = None if running else self.paused_entry()
         return {
             "pairs": list(SUPPORTED_PAIRS), "genres": sorted(GENRES),
             "models": {"deepseek": [f"deepseek:{m}" for m in DEEPSEEK_MODELS],
                        "claude": [f"claude:{m}" for m in CLAUDE_MODELS]},
             "keys": {p: bool(get_key(p)) for p in PROVIDERS_WITH_KEYS},
             "books": [self.book_json(e) for e in self.library.list()],
-            "busy": running.to_json() if running else None,
+            "busy": running.to_json() if running else self.job_json(paused) if paused else None,
         }
 
     def quote(self, entry) -> dict:
@@ -166,10 +226,11 @@ class App:
             review.locations(book, engine)
             job.step(None)
 
-        return self.jobs.start("prepare", entry.id, work)
+        return self.jobs.start("prepare", entry.id, work, refuse=self.refuse_if_paused)
 
-    def start_translate(self, entry) -> Job:
-        s = entry.meta["settings"]
+    def start_translate(self, entry, resumed: dict | None = None) -> Job:
+        """A new translation run, or with `resumed` the paused one a previous server saved."""
+        s = resumed["settings"] if resumed else entry.meta["settings"]
         provider = self.provider(s["model"])
         formats = ["print"] if s["mode"] == "bilingual" and s["layout"] == "print" else \
                   ["side-by-side"] if s["mode"] == "bilingual" else []
@@ -177,33 +238,88 @@ class App:
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
 
         def work(job: Job) -> None:
-            book, engine = entry.book, self.engine(entry)
-            job.stage = "Dịch"
-            ceiling = "không đặt trần" if s["max_usd"] is None else f"trần ${s['max_usd']:.2f} cho cả cuốn"
-            job.line(f"Bắt đầu dịch · {s['model'].partition(':')[2]} · {MODE_NAMES[formats[0] if formats else 'full']}"
-                     f" · {ceiling}", "head")
-            try:
-                result = bk.translate(book, provider, genre=s["genre"], workers=4, max_usd=s["max_usd"],
-                                      progress=job.progress, cancelled=job.cancel.is_set, log=job)
-            except bk.GlossaryNotApproved:
-                raise RuntimeError("Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
-            job.result = {"replaced": result.replaced, "total": result.total, "requests": result.requests,
-                          "cache_hits": result.cache_hits, "cost_usd": result.cost_usd,
-                          "book_cost_usd": result.book_cost_usd, "flagged": len(result.flags)}
-            if result.cancelled:
-                job.state, job.message = "cancelled", "Đã dừng. Phần đã dịch được giữ lại; bấm Dịch để làm tiếp."
-                return
-            if result.stopped_by_ceiling:
-                job.state = "stopped"
-                job.message = (f"Dừng vì chạm trần ${s['max_usd']:.2f} cho cả cuốn: đã tốn ${result.book_cost_usd:.4f}, "
-                               f"còn {result.skipped} đoạn chưa dịch và chưa dựng PDF. Nâng trần cao hơn tổng đã tốn "
-                               f"(không phải mức tốn thêm) rồi dịch tiếp; phần đã dịch lấy từ bộ nhớ đệm.")
-                return
-            job.stage = "Dựng PDF"
-            outputs = bk.render_outputs(book, engine, entry.out, formats, log=job)
-            job.result["files"] = sorted(p.name for p in outputs.values())
+            book, engine, control = entry.book, self.engine(entry), job.control
+            snapshot = {"settings": s, "glossary": resumed["glossary"] if resumed else None}
 
-        return self.jobs.start("translate", entry.id, work, log_file=entry.book.work / "run-log.txt")
+            def on_paused() -> None:
+                ledger = book.cache
+                try:
+                    spent = ledger.spent()
+                finally:
+                    ledger.close()
+                at = time.strftime("%H:%M")
+                runstate.save(book.work, {**snapshot, "stage": job.stage, "step": job.to_json()["step"],
+                                          "done": job.done, "total": job.total, "result": job.result,
+                                          "at": at, "spent": spent})
+                job.paused = {"at": at, "spent": spent}
+                job.line(f"Tạm dừng · {job.done}/{job.total} đoạn · ${spent:.4f}", "warn")
+
+            def on_resumed() -> None:
+                runstate.clear(book.work)
+                job.line("Tiếp tục", "head")
+
+            if resumed:
+                job.stage, job.done, job.total, job.result = \
+                    resumed["stage"], resumed["done"], resumed["total"], resumed["result"]
+                runstate.clear(book.work)
+                job.line("Tiếp tục sau khi mở lại máy chủ", "head")
+            else:
+                job.stage = "Dịch"
+                ceiling = "không đặt trần" if s["max_usd"] is None else f"trần ${s['max_usd']:.2f} cho cả cuốn"
+                job.line(f"Bắt đầu dịch · {s['model'].partition(':')[2]} · {MODE_NAMES[formats[0] if formats else 'full']}"
+                         f" · {ceiling}", "head")
+                try:
+                    snapshot["glossary"] = runstate.glossary_to_json(bk.approved_glossary(book))
+                except bk.GlossaryNotApproved:
+                    raise RuntimeError("Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
+            job.control.on_paused, job.control.on_resumed = on_paused, on_resumed
+            try:
+                # A run paused while building has its translations on disk: going back through the translator
+                # would send the paragraphs the provider had failed, and resuming a build costs nothing.
+                if job.stage == "Dịch":
+                    result = bk.translate(book, provider, genre=s["genre"], workers=4, max_usd=s["max_usd"],
+                                          progress=job.progress, control=control, log=job,
+                                          glossary=lambda: runstate.glossary_from_json(snapshot["glossary"]))
+                    job.result = {"replaced": result.replaced, "total": result.total, "requests": result.requests,
+                                  "cache_hits": result.cache_hits, "cost_usd": result.cost_usd,
+                                  "book_cost_usd": result.book_cost_usd, "flagged": len(result.flags)}
+                    if result.cancelled:
+                        raise Closing() if control.closing else Stopped()
+                    if result.stopped_by_ceiling:
+                        job.state = "stopped"
+                        job.message = (f"Dừng vì chạm trần ${s['max_usd']:.2f} cho cả cuốn: đã tốn ${result.book_cost_usd:.4f}, "
+                                       f"còn {result.skipped} đoạn chưa dịch và chưa dựng PDF. Nâng trần cao hơn tổng đã tốn "
+                                       f"(không phải mức tốn thêm) rồi dịch tiếp; phần đã dịch lấy từ bộ nhớ đệm.")
+                        return
+                    job.stage = "Dựng PDF"
+                outputs = bk.render_outputs(book, engine, entry.out, formats, log=job, control=control)
+                job.result["files"] = sorted(p.name for p in outputs.values())
+            finally:
+                if not control.closing:
+                    runstate.clear(book.work)
+
+        return self.jobs.start("translate", entry.id, work, log_file=entry.book.work / "run-log.txt",
+                               resume=resumed is not None,
+                               refuse=(lambda: None) if resumed else self.refuse_if_paused)
+
+    def resume_saved(self, entry) -> Job:
+        saved = runstate.load(entry.book.work)
+        if saved is None:
+            raise Refused(409, "Cuốn này không có lần dịch nào đang tạm dừng.")
+        return self.start_translate(entry, resumed=saved)
+
+    def stop_saved(self, entry) -> Job:
+        """Stop a run that was paused by a previous server: there is nothing running to tell."""
+        saved = runstate.load(entry.book.work)
+        if saved is None:
+            raise Refused(409, "Cuốn này không có lần dịch nào đang tạm dừng.")
+
+        def work(job: Job) -> None:
+            job.stage, job.done, job.total = saved["stage"], saved["done"], saved["total"]
+            runstate.clear(entry.book.work)
+            raise Stopped()
+
+        return self.jobs.start("translate", entry.id, work, log_file=entry.book.work / "run-log.txt", resume=True)
 
     def run_log(self, entry) -> dict:
         """The log section 4 shows: of this server's latest reading or translation, else what the last
@@ -227,7 +343,7 @@ class App:
             g, cost = bk.build_glossary(book, provider)
             job.result = {"entries": len(g.entries), "cost_usd": cost}
 
-        return self.jobs.start("glossary", entry.id, work)
+        return self.jobs.start("glossary", entry.id, work, refuse=self.refuse_if_paused)
 
     def start_trial(self, entry, models: list[str], pages: str) -> Job:
         if not 2 <= len(models) <= 4:
@@ -244,7 +360,7 @@ class App:
             job.result = {"models": [{"model": c.model, "cost_usd": c.cost_usd, "flagged": c.flagged, "error": c.error}
                                      for c in cols]}
 
-        return self.jobs.start("trial", entry.id, work)
+        return self.jobs.start("trial", entry.id, work, refuse=self.refuse_if_paused)
 
     def start_rebuild(self, entry, page: int) -> Job:
         mono = entry.book.mono_path(entry.out)
@@ -258,7 +374,7 @@ class App:
             outputs = review.rebuild_page(entry.book, self.engine(entry), entry.out, page)
             job.result = {"page": page, "files": sorted(p.name for p in outputs.values())}
 
-        return self.jobs.start("rebuild", entry.id, work)
+        return self.jobs.start("rebuild", entry.id, work, refuse=self.refuse_if_paused)
 
     # -- writes --------------------------------------------------------------------------------
 
@@ -415,8 +531,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, connection.TESTS[parts[1]]())
         if method == "GET" and parts[0] == "jobs" and len(parts) == 2:
             return self._json(200, app.jobs.get(parts[1]).to_json(log=True))
-        if method == "POST" and parts[0] == "jobs" and len(parts) == 3 and parts[2] == "cancel":
-            app.jobs.get(parts[1]).cancel.set()
+        if method == "POST" and parts[0] == "jobs" and len(parts) == 3 and parts[2] in ("pause", "resume", "cancel"):
+            job = app.jobs.get(parts[1])
+            if parts[2] == "cancel":
+                job.control.stop()
+            elif job.kind != "translate" or job.finished:
+                raise Refused(409, "Việc này không tạm dừng hay tiếp tục được.")
+            elif parts[2] == "pause":
+                job.control.pause()
+            else:
+                job.control.resume()
             return self._json(200, {"ok": True})
         if parts[0] == "books":
             return self._books(method, parts[1:], query)
@@ -424,6 +548,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _upload(self, query: dict) -> None:
         app = self.server.app
+        app.refuse_if_paused()
         if app.jobs.running():
             raise Refused(409, "Đang có một việc chạy; đợi xong hoặc dừng nó rồi mở sách mới.")
         length = int(self.headers.get("Content-Length") or 0)
@@ -463,6 +588,8 @@ class Handler(BaseHTTPRequestHandler):
         if key == ("DELETE", "", 0):
             if app.jobs.running() and app.jobs.running().book_id == entry.id:
                 raise Refused(409, "Sách đang có việc chạy; dừng việc đó trước.")
+            if runstate.load(entry.book.work) is not None:
+                app.refuse_if_paused()
             app.library.remove(entry.id)
             return self._json(200, {"ok": True})
         if key == ("PUT", "settings", 1):
@@ -473,6 +600,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, app.quote(entry))
         if key == ("POST", "translate", 1):
             return self._json(200, app.start_translate(entry).to_json())
+        if key == ("POST", "resume", 1):
+            return self._json(200, app.resume_saved(entry).to_json())
+        if key == ("POST", "stop", 1):
+            return self._json(200, app.stop_saved(entry).to_json())
         if key == ("GET", "log", 1):
             return self._json(200, app.run_log(entry))
         if key == ("GET", "glossary", 1):
@@ -549,6 +680,9 @@ class LocalServer(ThreadingHTTPServer):
 
 def serve(port: int = 8765, open_browser: bool = True) -> int:
     server = LocalServer(App(), port)
+    atexit.register(server.app.close)
+    # SIGTERM takes the same way out as Ctrl-C, through the `finally` below.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     print(f"booktrans đang chạy tại {server.url} (chỉ máy này truy cập được). Nhấn Ctrl-C để tắt.")
     if open_browser:
         import webbrowser
@@ -559,5 +693,7 @@ def serve(port: int = 8765, open_browser: bool = True) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        # Before the interpreter waits for translation threads, which wait for ever while a run is paused.
+        server.app.close()
         server.server_close()
     return 0

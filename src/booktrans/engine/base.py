@@ -14,12 +14,14 @@ from typing import Callable
 
 Progress = Callable[[dict], None]  # receives the engine's progress events while a call runs
 
+from ..control import RunControl
 from ..paragraphs import Piece
 
 
 class LayoutEngine(ABC):
     name: str
     version: str
+    control: RunControl | None = None  # set for a run the owner can pause or stop
 
     @abstractmethod
     def extract(self, pdf: Path, work: Path, pages: str | None = None,

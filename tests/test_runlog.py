@@ -165,14 +165,14 @@ def test_pressing_stop_ends_the_log_with_the_stop(web, book, monkeypatch):
     plain = DeepSeekProvider.complete
 
     def complete(self, system, user):
-        web.server.app.jobs.running().cancel.set()
+        web.server.app.jobs.running().control.stop()
         return plain(self, system, user)
 
     monkeypatch.setattr(DeepSeekProvider, "complete", complete)
     job = translate(web, book, mode="full", max_usd=5)
     lines = job["log"]["lines"]
     assert job["state"] == "cancelled"
-    assert (lines[-1]["level"], lines[-1]["text"]) == ("warn", "Đã dừng. Phần đã dịch được giữ lại; bấm Dịch để làm tiếp.")
+    assert (lines[-1]["level"], lines[-1]["text"]) == ("warn", "Dừng hẳn · Phần đã dịch được giữ lại; bấm Bắt đầu dịch để làm tiếp.")
     assert not [t for t in texts(job["log"]) if t.startswith(("Dịch xong", "Dựng PDF"))]
 
 

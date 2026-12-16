@@ -243,17 +243,22 @@ def test_bilingual_side_by_side_makes_one_landscape_page_per_source_page(web, bo
 
 def test_stopping_a_run_sends_nothing_more_and_the_next_run_continues_from_the_cache(web, book, standin):
     from booktrans import book as bk
+    from booktrans.control import RunControl
     from booktrans.providers import make_provider
 
     entry = web.server.app.library.get(book)
-    sent = {"n": 0}
+    control = RunControl()
+    provider = make_provider("deepseek:deepseek-flash")
+    plain = provider.complete
 
-    def stop_after_three() -> bool:
-        sent["n"] = len(standin.chat_requests())
-        return sent["n"] >= 3
+    def stop_after_three(system, user):
+        answer = plain(system, user)
+        if len(standin.chat_requests()) >= 3:
+            control.stop()
+        return answer
 
-    stopped = bk.translate(entry.book, make_provider("deepseek:deepseek-flash"), genre=None, workers=1,
-                           max_usd=None, cancelled=stop_after_three)
+    provider.complete = stop_after_three
+    stopped = bk.translate(entry.book, provider, genre=None, workers=1, max_usd=None, control=control)
     assert stopped.cancelled and stopped.skipped > 0 and len(standin.chat_requests()) == 3
     done = translate(web, book, max_usd=5)
     assert done["state"] == "done" and done["result"]["cache_hits"] == 3
@@ -264,7 +269,7 @@ def test_the_stop_button_reaches_the_running_job(web, book):
     gate = threading.Event()
     job = web.server.app.jobs.start("x", book, lambda j: gate.wait(10))
     web.ok("POST", f"jobs/{job.id}/cancel")
-    assert job.cancel.is_set()
+    assert job.control.stopped
     gate.set()
     web.server.app.jobs.wait_idle()
 
@@ -451,6 +456,7 @@ def test_the_marks_of_an_edited_paragraph_survive_the_next_translation_run(web, 
 
 def test_a_stopped_run_keeps_the_last_finished_translation_for_page_rebuilds(web, book, standin):
     from booktrans import book as bk
+    from booktrans.control import RunControl
     from booktrans.providers import make_provider
 
     translate(web, book, mode="full", max_usd=5)
@@ -458,8 +464,10 @@ def test_a_stopped_run_keeps_the_last_finished_translation_for_page_rebuilds(web
     before = (entry.book.work / "translations.json").read_text()
     flags = (entry.book.work / "flags.json").read_text()
     seen = len(standin.chat_requests())
+    control = RunControl()
+    control.stop()
     stopped = bk.translate(entry.book, make_provider("deepseek:deepseek-flash"), genre=None, workers=1,
-                           max_usd=None, cancelled=lambda: True)
+                           max_usd=None, control=control)
     assert stopped.cancelled
     assert (entry.book.work / "translations.json").read_text() == before
     assert (entry.book.work / "flags.json").read_text() == flags

@@ -1,4 +1,4 @@
-"""Background work for the web app: one job at a time, with progress, a log and a stop button.
+"""Background work for the web app: one job at a time, with progress, a log, and pause and stop.
 
 BabelDOC needs about 1.3 GB of memory per run, so jobs never overlap, whichever book they belong to.
 """
@@ -12,6 +12,7 @@ from collections import deque
 from pathlib import Path
 from typing import Callable
 
+from ..control import Closing, RunControl, Stopped
 from ..quote import OverCeiling
 from ..runlog import RunLog, duration
 from ..secrets import redact
@@ -53,14 +54,16 @@ class Job(RunLog):
     def __init__(self, kind: str, book_id: str | None, log_file: Path | None = None):
         self.id = uuid.uuid4().hex[:10]
         self.kind, self.book_id = kind, book_id
-        self.state = "running"  # running | done | error | stopped | cancelled
+        # done | error | stopped | cancelled once finished; before that the control says running, pausing or paused.
+        self.state = "running"
         self.stage = ""
         self.done = self.total = 0
         self.message = ""
         self.result: dict = {}
         self.started = time.time()
         self.finished: float | None = None
-        self.cancel = threading.Event()
+        self.control = RunControl()
+        self.paused: dict | None = None  # when the run last settled: the time and the book's money spent
         self._log_lock = threading.Lock()
         self._lines: deque[dict] = deque(maxlen=MAX_LOG_LINES)
         self._count = 0  # lines ever added; also the number of the newest line
@@ -95,6 +98,13 @@ class Job(RunLog):
         with self._log_lock:
             self._step = {"text": text, "done": done, "total": total} if text else None
 
+    def continue_log(self) -> None:
+        """Start from the lines already in the log file, for a run that goes on after a server restart."""
+        saved = [l for l in read_log_file(self._log_file) if l["n"]] if self._log_file else []
+        with self._log_lock:
+            self._lines.extend(saved)
+            self._count = saved[-1]["n"] if saved else 0
+
     def log_json(self) -> dict:
         with self._log_lock:
             lines = list(self._lines)
@@ -106,7 +116,8 @@ class Job(RunLog):
         # the page stops polling at the first other state.
         finished = self.finished
         out = {"id": self.id, "kind": self.kind, "book": self.book_id,
-               "state": self.state if finished else "running", "stage": self.stage,
+               "state": self.state if finished else self.control.state, "stage": self.stage,
+               "waiting": self.control.units_in_flight, "paused": self.paused,
                "done": self.done, "total": self.total, "message": self.message, "result": self.result,
                "step": self._step, "seconds": round((finished or time.time()) - self.started, 1)}
         if log:
@@ -121,16 +132,23 @@ class Jobs:
         self._running: Job | None = None
         self._threads: list[threading.Thread] = []
 
-    def start(self, kind: str, book_id: str | None, work: Callable[[Job], None],
-              log_file: Path | None = None) -> Job:
-        """Run `work` in the background. `log_file` is emptied now and receives the job's log lines."""
+    def start(self, kind: str, book_id: str | None, work: Callable[[Job], None], log_file: Path | None = None,
+              resume: bool = False, refuse: Callable[[], None] = lambda: None) -> Job:
+        """Run `work` in the background. `log_file` receives the job's log lines; it is emptied first unless
+        the job resumes a paused run. `refuse` raises Busy for a reason this class cannot see."""
         with self._lock:
-            if self._running is not None and self._running.state == "running":
+            running = self.running()
+            if running is not None and running.control.state == "running":
                 raise Busy("Đang có một việc khác chạy; hãy chờ nó xong hoặc dừng nó.")
-            if log_file:
+            refuse()
+            if running is not None:
+                raise Busy("Đang có một việc tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
+            if log_file and not resume:
                 log_file.parent.mkdir(parents=True, exist_ok=True)
                 log_file.write_text("")
             job = Job(kind, book_id, log_file)
+            if resume:
+                job.continue_log()
             self._jobs[job.id] = job
             self._running = job
         thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
@@ -143,6 +161,13 @@ class Jobs:
             work(job)
             if job.state == "running":
                 job.state = "done"
+        except Closing:
+            pass
+        except Stopped:
+            job.state = "cancelled"
+            job.message = ("Đã dừng. Bản dịch mới chưa dựng PDF; bấm Bắt đầu dịch để dựng, không tốn tiền dịch."
+                           if job.stage == "Dựng PDF" else
+                           "Đã dừng. Phần đã dịch được giữ lại; bấm Bắt đầu dịch để làm tiếp.")
         except OverCeiling as exc:
             job.state = "stopped"
             job.message = (f"Báo giá ${exc.quote.usd:.4f}" + (f" cộng ${exc.spent:.4f} đã tốn cho cuốn này" if exc.spent else "")
@@ -152,10 +177,14 @@ class Jobs:
             job.state, job.message = "error", redact(str(exc) or exc.__class__.__name__)
         finally:
             try:
-                if job.state == "done":
+                if job.control.closing:
+                    pass  # the server is going away: what the run left on disk is what the next server shows
+                elif job.state == "done":
                     job.line(f"Xong · {duration(time.time() - job.started)}", "ok")
                 elif job.state == "error":
                     job.line(f"Lỗi: {job.message}", "error")
+                elif job.state == "cancelled":
+                    job.line("Dừng hẳn · " + job.message.removeprefix("Đã dừng. "), "warn")
                 else:
                     job.line(job.message, "warn")
             finally:
@@ -165,6 +194,7 @@ class Jobs:
         return self._jobs[job_id]
 
     def running(self) -> Job | None:
+        """The job that holds the machine: working, pausing or paused."""
         return self._running if self._running is not None and self._running.state == "running" else None
 
     def latest(self, book_id: str, kinds: tuple[str, ...] | None = None) -> Job | None:

@@ -18,6 +18,10 @@ class ProviderRejected(ProviderError):
     """The service refused the request itself (bad key, unknown model); retrying cannot help."""
 
 
+class ProviderInterrupted(ProviderError):
+    """A send failed after the owner asked to pause or stop: it is not retried, and the paragraph goes back unflagged."""
+
+
 # Hidden thinking billed as output, as a multiple of the plain output estimate. Measured on one Alice
 # page sent twice to the real deepseek-flash: the plain estimate was 1030 tokens and DeepSeek billed
 # 3262, then 3991 (3.2x, 3.9x). A single paragraph varies more from run to run, so the allowance holds
@@ -50,6 +54,10 @@ class Provider(ABC):
     model: str
     # How many times the plain output estimate a quote allows, for thinking billed as output.
     output_factor: float = 1.0
+
+    def holding(self) -> bool:
+        """True when the owner asked the run to pause or stop. The translator points this at its run's control."""
+        return False
 
     @abstractmethod
     def complete(self, system: str, user: str) -> Completion: ...

@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 
-from .base import Completion, Price, Provider, ProviderError, ProviderRejected
+from .base import Completion, Price, Provider, ProviderError, ProviderInterrupted, ProviderRejected
 
 MODELS = ("sonnet", "opus")
 
@@ -58,6 +58,16 @@ class ClaudePlanProvider(Provider):
         ]
 
     def complete(self, system: str, user: str) -> Completion:
+        try:
+            return self._complete(system, user)
+        except ProviderRejected:
+            raise
+        except ProviderError as exc:
+            if self.holding():
+                raise ProviderInterrupted(str(exc)) from exc
+            raise
+
+    def _complete(self, system: str, user: str) -> Completion:
         command = self.command(system)
         # An empty working folder, so no project CLAUDE.md is found from where booktrans was started.
         env = {k: v for k, v in os.environ.items() if not _bills_elsewhere(k)}

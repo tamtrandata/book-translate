@@ -12,7 +12,7 @@ import time
 import httpx
 
 from ..secrets import redact
-from .base import Completion, Price, Provider, ProviderError, ProviderRefused, ProviderRejected
+from .base import Completion, Price, Provider, ProviderError, ProviderInterrupted, ProviderRefused, ProviderRejected
 
 
 RETRYABLE = (408, 429)
@@ -71,9 +71,19 @@ class OpenAICompatProvider(Provider):
                     raise ProviderRefused(f"{self.name} refused this request ({last})")
                 if resp.status_code not in RETRYABLE and resp.status_code < 500:
                     raise ProviderRejected(f"{self.name} rejected the request ({last})")
-            if attempt < self._max_retries:
-                time.sleep(self._backoff * (2**attempt))
+            self._wait_to_retry(self._backoff * (2**attempt) if attempt < self._max_retries else 0, last)
         raise ProviderError(f"{self.name} failed after {self._max_retries + 1} attempts ({last})")
+
+    def _wait_to_retry(self, seconds: float, last: str) -> None:
+        # In short sleeps: a pause pressed during a 12 s backoff must not wait it out and send again.
+        until = time.monotonic() + seconds
+        while True:
+            if self.holding():
+                raise ProviderInterrupted(f"{self.name} failed and the run is on hold ({last})")
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(0.1, left))
 
     def _parse(self, resp: httpx.Response) -> Completion:
         try:

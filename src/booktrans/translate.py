@@ -12,11 +12,12 @@ from typing import Callable
 from . import prompts
 from .cache import Cache, request_key
 from .checks import Issue, check, has_error
+from .control import RunControl
 from .glossary import Glossary
 from .languages import Pair
 from .paragraphs import Piece, Unit, group, keep_as_is, split_translation
 from .placeholders import strip_placeholders
-from .providers.base import Provider, ProviderError, ProviderRefused, ProviderRejected
+from .providers.base import Provider, ProviderError, ProviderInterrupted, ProviderRefused, ProviderRejected
 from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
 from .runlog import SILENT, RunLog, duration
 
@@ -92,9 +93,11 @@ class Request:
 class BookTranslator:
     def __init__(self, provider: Provider, cache: Cache, pair: Pair, *, genre: str | None = None,
                  glossary: Glossary | None = None, workers: int = 4, max_usd: float | None = None,
-                 cancelled: Callable[[], bool] = lambda: False, log: RunLog = SILENT):
+                 control: RunControl | None = None, log: RunLog = SILENT):
         self.provider, self.cache, self.pair = provider, cache, pair
-        self.cancelled = cancelled
+        self.control = control or RunControl()
+        if control is not None:
+            provider.holding = control.holding
         self.log = log
         self._flag_lines = self._provider_errors = 0
         self.genre, self.glossary, self.workers, self.max_usd = genre, glossary, workers, max_usd
@@ -172,19 +175,33 @@ class BookTranslator:
                     result.total -= 1  # nothing to translate, so it does not count toward the ratio
                     state["done"] += 1
                 return
+            while True:
+                if not self.control.take_unit():
+                    with self._lock:
+                        result.cancelled = True
+                        result.skipped += 1
+                    return
+                try:
+                    if not attempt(i):
+                        return
+                    break
+                except ProviderInterrupted:
+                    continue  # back in the queue: take_unit waits out a pause, or says the run is over
+                finally:
+                    self.control.finish_unit()
+
+        def attempt(i: int) -> bool:
+            """One try at unit `i`; False when the run has already ended for another reason."""
             if state["fatal"] is not None:
-                return
-            if self.cancelled():
-                with self._lock:
-                    result.cancelled = True
-                    result.skipped += 1
-                return
+                return False
             if result.stopped_by_ceiling:
                 with self._lock:
                     result.skipped += 1
-                return
+                return False
             try:
                 self._do_unit(units, i, reqs[i], result, state)
+            except ProviderInterrupted:
+                raise
             except CeilingReached:
                 with self._lock:
                     result.skipped += 1
@@ -205,16 +222,19 @@ class BookTranslator:
                             f"too many consecutive provider failures; run stopped, progress is saved. Last: {exc}")
                     for part in units[i].parts:
                         result.flags.append(Flag(part, "", [Issue("provider", "error", f"provider failed: {exc}")], True))
+            # Counted while the worker still holds the unit, so a pause that settles now saves this count.
             with self._lock:
                 state["done"] += 1
                 if progress:
                     progress(state["done"], len(units))
                 self._milestone(state, len(units), result, time.monotonic() - started)
+            return True
 
         pool = ThreadPoolExecutor(max_workers=self.workers)
         try:
             try:
-                list(pool.map(work, range(len(units))))
+                with self.control.waiting():
+                    list(pool.map(work, range(len(units))))
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
             self._flag_inexact_formulas(paragraphs, pieces, result)
@@ -313,8 +333,10 @@ class BookTranslator:
         pieces = split_translation(translated, shown, unit.dropcap, unit.seams)
         if pieces is None:
             # No cut keeps placeholders with their owners: translate the fragments separately instead.
-            for part, seen, fs in zip(unit.parts, shown, formulas):
-                sub, sub_issues = self._translate_text(seen, self._request(units, i, seen, fs), result, fs)
+            # All answers before the first is recorded: a unit interrupted halfway is run again from its start.
+            answers = [self._translate_text(seen, self._request(units, i, seen, fs), result, fs)
+                       for seen, fs in zip(shown, formulas)]
+            for part, (sub, sub_issues) in zip(unit.parts, answers):
                 self._record(part, sub, sub_issues, result)
             return
         body_kept = False

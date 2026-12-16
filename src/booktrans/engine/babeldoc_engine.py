@@ -19,6 +19,7 @@ from .fonts import is_patched
 from .ordering import locate, reading_order
 
 PINNED_VERSION = "0.8.2"
+PID_FILE = "babeldoc.pid"  # in the book's work folder while a pausable BabelDOC run is alive
 
 
 class EngineError(RuntimeError):
@@ -57,26 +58,46 @@ class BabelDocEngine(LayoutEngine):
     def _run_worker(self, job_file: Path, errors: Path, progress: Progress | None) -> int:
         # Only stdout is a pipe, and it is read until it closes. stderr goes to a file: a second pipe that
         # nobody reads while stdout is being read would fill up and block the worker for good.
+        command = [sys.executable, "-m", "booktrans.engine.babeldoc_worker", str(job_file)]
+        control = self.control
+        if control is None:
+            with errors.open("wb") as err, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=err) as proc:
+                try:
+                    self._drain(proc, progress)
+                except BaseException:
+                    proc.kill()
+                    raise
+            return proc.returncode
+        control.checkpoint()
+        pid_file = job_file.parent / PID_FILE
+        # Its own process group, so one signal reaches it and whatever BabelDOC starts.
         with errors.open("wb") as err, subprocess.Popen(
-            [sys.executable, "-m", "booktrans.engine.babeldoc_worker", str(job_file)],
-            stdout=subprocess.PIPE, stderr=err,
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, process_group=0,
         ) as proc:
             try:
-                for raw in proc.stdout:
-                    if progress is None:
-                        continue  # still drained, or the worker would block on a full pipe
-                    try:
-                        event = json.loads(raw)
-                    except ValueError:
-                        continue
-                    try:
-                        progress(event)
-                    except Exception:  # progress is only for display; a fault in it must not lose the build
-                        progress = None
-            except BaseException:
-                proc.kill()
-                raise
+                with control.process(proc):
+                    pid_file.write_text(str(proc.pid))
+                    self._drain(proc, progress)
+                    proc.wait()
+            finally:
+                if proc.poll() is not None:
+                    pid_file.unlink(missing_ok=True)
+        control.checkpoint()  # a killed worker is the owner's stop, not a BabelDOC failure
         return proc.returncode
+
+    @staticmethod
+    def _drain(proc: subprocess.Popen, progress: Progress | None) -> None:
+        for raw in proc.stdout:
+            if progress is None:
+                continue  # still drained, or the worker would block on a full pipe
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            try:
+                progress(event)
+            except Exception:  # progress is only for display; a fault in it must not lose the build
+                progress = None
 
     def extract(self, pdf: Path, work: Path, pages: str | None = None,
                 progress: Progress | None = None) -> list[str]:

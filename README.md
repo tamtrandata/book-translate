@@ -49,7 +49,7 @@ Or translate from the command line. Each command below is run as `uv run booktra
 
 Open a PDF with selectable text, choose a full translation or bilingual pages (print edition, or two pages side by
 side), pick a provider and model, read the quote against the ceiling for the whole book, and start. The page
-shows progress with a stop button, compares 2-4 models on a few pages, edits the names, terms and forms of address
+shows progress with pause ("Tạm dừng") and stop ("Dừng hẳn") buttons, compares 2-4 models on a few pages, edits the names, terms and forms of address
 table, and enters API keys (stored outside the project, never shown again) with a Test button per provider.
 The review screen puts the original page beside the translated page, marks the paragraphs the checks flagged,
 lets you edit one paragraph and rebuilds only that page into the finished PDF and the bilingual file. Books live in
@@ -58,6 +58,11 @@ While a book is read or translated, section "4. Dịch" shows a scrolling log ("
 milestones and flagged paragraphs, each BabelDOC build with a live count of its current sub-step, the line-end checks
 and the exported files. The log of the last translation is saved as `work/run-log.txt` in the book's folder, so it is
 still shown after the server restarts; the next translation replaces it.
+"Tạm dừng" works at every step of a translation: no new paragraph is sent, the paragraphs already sent are waited for,
+and a BabelDOC build is frozen where it is (it keeps its memory, about 1.5 GB). "Tiếp tục" goes on with the settings and
+glossary the run started with. A paused run is saved as `work/run-state.json` and is still paused after the server
+restarts (a build then starts over, at no translation cost); until it is continued or stopped no other job can run.
+"Dừng hẳn" ends the run: paragraphs already translated stay in the cache and the previous PDFs stay as they were.
 The page and its Vietnamese labels are static files in `src/booktrans/web`; the server uses only the standard library.
 
 Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (DeepSeek charges half outside 8-11h and 13-17h Vietnam time on weekdays and all weekend; `--offpeak` waits until the full-price window ends), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the

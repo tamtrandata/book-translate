@@ -1,0 +1,172 @@
+"""Pause and stop for one translation run, shared by its threads and the BabelDOC process it starts."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import threading
+from contextlib import contextmanager
+from typing import Callable, Iterator
+
+
+class Stopped(Exception):
+    """The owner stopped the run."""
+
+
+class Closing(Stopped):
+    """The server is shutting down: the run ends without being the owner's stop, so a pause on disk stays."""
+
+
+class RunControl:
+    """A run is settled ("paused") once a pause was asked for and none of its threads is doing work.
+
+    The thread that owns the run counts as working from the start. It stops counting while it waits for
+    translation workers or for BabelDOC; a worker counts while it holds a paragraph.
+    """
+
+    def __init__(self, on_paused: Callable[[], None] = lambda: None, on_resumed: Callable[[], None] = lambda: None):
+        self.on_paused, self.on_resumed = on_paused, on_resumed
+        self._cond = threading.Condition(threading.RLock())
+        self._working = 1
+        self._units = 0
+        self._paused = self._settled = self._stopped = self._closing = False
+        self._process: subprocess.Popen | None = None
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    @property
+    def state(self) -> str:
+        with self._cond:
+            if not self._paused:
+                return "running"
+            return "paused" if self._settled else "pausing"
+
+    @property
+    def units_in_flight(self) -> int:
+        return self._units
+
+    def holding(self) -> bool:
+        """True once a pause or a stop was asked for: nothing new may be sent, and a failed send is not retried."""
+        return self._paused or self._stopped or self._closing
+
+    def pause(self) -> None:
+        with self._cond:
+            if self.holding():
+                return
+            self._paused = True
+            self._signal(signal.SIGSTOP)
+            self._settle()
+
+    def resume(self) -> None:
+        with self._cond:
+            if not self._paused or self._stopped or self._closing:
+                return
+            was_settled = self._settled
+            self._paused = self._settled = False
+            if was_settled:
+                self.on_resumed()
+            self._signal(signal.SIGCONT)
+            self._cond.notify_all()
+
+    def stop(self) -> None:
+        with self._cond:
+            self._end()
+            self._stopped = True
+
+    def close(self) -> None:
+        with self._cond:
+            self._closing = True
+            self._end()
+
+    def _end(self) -> None:
+        self._paused = self._settled = False
+        self._signal(signal.SIGKILL)
+        self._cond.notify_all()
+
+    def _signal(self, sig: int) -> None:
+        proc = self._process
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, sig)  # the group: BabelDOC starts processes of its own for some stages
+            except ProcessLookupError:
+                pass
+
+    def _settle(self) -> None:
+        if self._paused and not self._settled and self._working == 0:
+            # Before the state reads "paused", so whoever sees it also finds what on_paused saved.
+            self.on_paused()
+            self._settled = True
+
+    def _leave(self) -> None:
+        self._working -= 1
+        self._settle()
+
+    def _wait_while_paused(self) -> None:
+        while self._paused:
+            self._cond.wait()
+
+    def checkpoint(self) -> None:
+        """Between two steps of the run: waits while paused, raises Stopped once the run is over."""
+        with self._cond:
+            if self._paused:
+                self._leave()
+                self._wait_while_paused()
+                self._working += 1
+            if self._closing:
+                raise Closing()
+            if self._stopped:
+                raise Stopped()
+
+    def take_unit(self) -> bool:
+        """A worker asks to start a paragraph: waits while paused, False once the run is over."""
+        with self._cond:
+            self._wait_while_paused()
+            if self._stopped or self._closing:
+                return False
+            self._working += 1
+            self._units += 1
+            return True
+
+    def finish_unit(self) -> None:
+        with self._cond:
+            self._units -= 1
+            self._leave()
+
+    @contextmanager
+    def waiting(self) -> Iterator[None]:
+        """The owning thread only waits for others inside. It comes back once the run is not paused."""
+        with self._cond:
+            self._leave()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._wait_while_paused()
+                self._working += 1
+
+    @contextmanager
+    def process(self, proc: subprocess.Popen) -> Iterator[None]:
+        """`proc` leads its own process group and is frozen, continued and killed with the run."""
+        with self._cond:
+            self._process = proc
+            if self._stopped or self._closing:
+                self._signal(signal.SIGKILL)
+            elif self._paused:
+                self._signal(signal.SIGSTOP)
+        try:
+            with self.waiting():
+                try:
+                    yield
+                except BaseException:
+                    self._signal(signal.SIGKILL)
+                    raise
+        finally:
+            with self._cond:
+                self._process = None
