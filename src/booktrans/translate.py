@@ -261,7 +261,7 @@ class BookTranslator:
                       f" · {len(result.flags)} đoạn bị đánh dấu · {eta}")
 
     def _flag(self, result: Result, flag: Flag) -> None:
-        """Record a paragraph the checks marked. Called with the lock held."""
+        """Record a paragraph the checks marked. Called with the lock held, or after the workers have finished."""
         result.flags.append(flag)
         self._flag_lines += 1
         if self._flag_lines <= MAX_FLAG_LINES:
