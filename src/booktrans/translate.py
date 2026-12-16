@@ -12,7 +12,7 @@ from .cache import Cache, request_key
 from .checks import Issue, check, has_error
 from .glossary import Glossary
 from .languages import Pair
-from .paragraphs import Unit, group, keep_as_is, split_translation
+from .paragraphs import Piece, Unit, group, keep_as_is, split_translation
 from .placeholders import strip_placeholders
 from .providers.base import Provider, ProviderError, ProviderRefused, ProviderRejected
 from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
@@ -80,20 +80,29 @@ class BookTranslator:
         prev = units[max(0, i - prompts.CONTEXT_PARAGRAPHS):i]
         return [" ".join(strip_placeholders(u.text).split()) for u in prev]
 
-    def _request(self, units: list[Unit], i: int, text: str | None = None) -> Request:
+    def _request(self, units: list[Unit], i: int, text: str | None = None,
+                 formulas: tuple[str, ...] | None = None) -> Request:
+        unit = units[i]
+        if formulas is None:
+            formulas = tuple(f for part in unit.part_formulas for f in part)
         system = prompts.system_prompt(self.pair, self.genre)
-        user = prompts.user_prompt(text if text is not None else units[i].text, self._context(units, i), self.glossary)
+        user = prompts.user_prompt(text if text is not None else unit.text, self._context(units, i), self.glossary,
+                                   formulas, marked=text is None and bool(unit.seams))
         return Request(i, system, user, request_key(self.provider.identity() + self.pair.src + self.pair.dst, system, user))
 
-    def plan(self, paragraphs: list[str]) -> tuple[list[Unit], list[Request]]:
-        units = group(paragraphs)
+    def plan(self, paragraphs: list[str], pieces: list[Piece | None] | None = None) -> tuple[list[Unit], list[Request]]:
+        units = group(paragraphs, pieces)
         return units, [self._request(units, i) for i in range(len(units))]
 
-    def _model_units(self, units: list[Unit]) -> list[int]:
-        return [i for i, u in enumerate(units) if not (len(u.parts) == 1 and keep_as_is(u.text))]
+    @staticmethod
+    def _answered_by_itself(unit: Unit) -> bool:
+        return unit.verbatim or (len(unit.parts) == 1 and keep_as_is(unit.text))
 
-    def quote(self, paragraphs: list[str]) -> Quote:
-        units, reqs = self.plan(paragraphs)
+    def _model_units(self, units: list[Unit]) -> list[int]:
+        return [i for i, u in enumerate(units) if not self._answered_by_itself(u)]
+
+    def quote(self, paragraphs: list[str], pieces: list[Piece | None] | None = None) -> Quote:
+        units, reqs = self.plan(paragraphs, pieces)
         needed = [reqs[i] for i in self._model_units(units)]
         todo = [r for r in needed if self.cache.get(r.key) is None]
         pt = sum(count_tokens(r.system) + count_tokens(r.user) for r in todo)
@@ -104,9 +113,10 @@ class BookTranslator:
         return Quote(self.provider.identity(), len(todo), len(needed) - len(todo), pt, ct, price.cost(pt, ct),
                      thinking)
 
-    def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None) -> Result:
-        units, reqs = self.plan(paragraphs)
-        quote = self.quote(paragraphs)
+    def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None,
+            pieces: list[Piece | None] | None = None) -> Result:
+        units, reqs = self.plan(paragraphs, pieces)
+        quote = self.quote(paragraphs, pieces)
         spent = self.cache.spent()
         price = self.provider.price()
         self._free = price.input == 0 and price.output == 0  # the Claude plan: no money to ceiling
@@ -121,12 +131,13 @@ class BookTranslator:
         dropcap_letters = {u.parts[0] for u in units if u.dropcap}
 
         def work(i: int) -> None:
-            if len(units[i].parts) == 1 and keep_as_is(units[i].text):
+            if self._answered_by_itself(units[i]):
                 with self._lock:
-                    if units[i].text not in dropcap_letters:
-                        result.translations[units[i].text] = units[i].text
+                    source = units[i].parts[0]
+                    if source not in dropcap_letters:
+                        result.translations[source] = source
                     else:
-                        result.flags.append(Flag(units[i].text, "", [Issue(
+                        result.flags.append(Flag(source, "", [Issue(
                             "blanked", "warn", "a lone letter that is a drop cap elsewhere in the book: "
                             "BabelDOC maps text to one answer, so this one is erased too")], False))
                     result.total -= 1  # nothing to translate, so it does not count toward the ratio
@@ -172,6 +183,19 @@ class BookTranslator:
             list(pool.map(work, range(len(units))))
         finally:
             pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
+        for i, piece in enumerate(pieces or []):
+            # A bracket that had to move past a placeholder: the model copied the formula as shown, which is
+            # not exactly as printed, so no formulas check can see it.
+            source = paragraphs[i]
+            if piece is not None and piece.inexact and result.translations.get(source, source) != source:
+                warning = Issue("formulas", "warn", "a bracket was placed beside a placeholder: check "
+                                + ", ".join(piece.formulas))
+                # One flag per source: the review screen keeps only the last one it reads.
+                flag = next((f for f in result.flags if f.source == source), None)
+                if flag is None:
+                    result.flags.append(Flag(source, result.translations[source], [warning], False))
+                elif warning not in flag.issues:
+                    flag.issues.append(warning)
         if state["fatal"] is not None:
             raise state["fatal"]
         if state["last_error"] and not state["answered"] and not result.cache_hits:
@@ -192,20 +216,21 @@ class BookTranslator:
             result.completion_tokens += completion.completion_tokens
         return prompts.clean_answer(completion.text), completion.prompt_tokens, completion.completion_tokens
 
-    def _translate_text(self, text: str, req: Request, result: Result) -> tuple[str, list[Issue]]:
+    def _translate_text(self, text: str, req: Request, result: Result,
+                        formulas: tuple[str, ...] = ()) -> tuple[str, list[Issue]]:
         cached = self.cache.get(req.key)
         if cached is not None:
             with self._lock:
                 result.cache_hits += 1
-            return cached, check(text, cached, self.pair, self.glossary)
+            return cached, check(text, cached, self.pair, self.glossary, formulas)
         answer, pt, ct = self._call(req.system, req.user, result)
-        issues = check(text, answer, self.pair, self.glossary)
+        issues = check(text, answer, self.pair, self.glossary, formulas)
         if has_error(issues):
             note = "; ".join(i.detail for i in issues if i.severity == "error")
             retry_user = req.user + f"\n\nYour previous answer had problems: {note}. Translate again and fix them."
             answer2, pt2, ct2 = self._call(req.system, retry_user, result)
             pt, ct = pt + pt2, ct + ct2
-            issues2 = check(text, answer2, self.pair, self.glossary)
+            issues2 = check(text, answer2, self.pair, self.glossary, formulas)
             if len(issues2) <= len(issues):
                 answer, issues = answer2, issues2
         self.cache.put(req.key, answer, pt, ct)
@@ -213,22 +238,23 @@ class BookTranslator:
 
     def _do_unit(self, units: list[Unit], i: int, req: Request, result: Result, state: dict) -> None:
         unit = units[i]
-        translated, issues = self._translate_text(unit.text, req, result)
+        shown, formulas = unit.shown_parts, unit.part_formulas
+        translated, issues = self._translate_text(unit.text, req, result, tuple(f for fs in formulas for f in fs))
         with self._lock:
             state["failures"] = 0
             state["answered"] += 1
-        pieces = split_translation(translated, unit.parts, unit.dropcap)
+        pieces = split_translation(translated, shown, unit.dropcap, unit.seams)
         if pieces is None:
             # No cut keeps placeholders with their owners: translate the fragments separately instead.
-            for part in unit.parts:
-                sub, sub_issues = self._translate_text(part, self._request(units, i, part), result)
+            for part, seen, fs in zip(unit.parts, shown, formulas):
+                sub, sub_issues = self._translate_text(seen, self._request(units, i, seen, fs), result, fs)
                 self._record(part, sub, sub_issues, result)
             return
         body_kept = False
-        for part, piece in zip(unit.parts, pieces):
-            if unit.dropcap and part is unit.parts[0]:
+        for k, (part, piece) in enumerate(zip(unit.parts, pieces)):
+            if unit.dropcap and k == 0:
                 continue
-            part_issues = check(part, piece, self.pair, self.glossary) if len(unit.parts) > 1 else issues
+            part_issues = check(shown[k], piece, self.pair, self.glossary, formulas[k]) if len(unit.parts) > 1 else issues
             body_kept = self._record(part, piece, part_issues, result)
         if unit.dropcap:
             letter, blank = unit.parts[0], pieces[0]

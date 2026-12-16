@@ -30,16 +30,14 @@ def page_texts(path):
         return [p.get_text().strip().replace("\n", " ")[:20] for p in d], [(p.rect.width, p.rect.height) for p in d]
 
 
-def test_print_edition_blank_first_original_on_even_pages(tmp_path):
+def test_print_edition_starts_with_the_original_first_page_and_adds_no_blank_page(tmp_path):
+    """Captain: 'bỏ thêm 1 trang trắng ở đầu của output đi'."""
     out = tmp_path / "print.pdf"
     n = export_print(FIXTURE, translated_copy(tmp_path), out)
     texts, _ = page_texts(out)
-    assert n == 8 and texts[0] == ""  # blank + 3 pairs + closing blank so the count is even
+    assert n == 6 and texts[0].startswith("Copyright, 1916")  # 3 pairs, nothing before or after
     for i in range(3):
-        original_page, translation_page = 2 + 2 * i, 3 + 2 * i  # 1-based
-        assert original_page % 2 == 0 and translation_page % 2 == 1
-        assert texts[translation_page - 1] == f"VI-{i + 1}"
-    assert texts[1].startswith("Copyright, 1916")
+        assert texts[2 * i + 1] == f"VI-{i + 1}"  # each translation follows its original
 
 
 def test_side_by_side_is_landscape_original_left_translation_right(tmp_path):
@@ -117,8 +115,7 @@ def test_partial_page_lists_pair_the_right_original_and_translated_pages(tmp_pat
     (book.work / "translations.json").write_text("{}")
     out = bk.render_outputs(book, SliceEngine(selected), tmp_path / "out", ["print", "side-by-side"], pages)
     texts, _ = page_texts(out["print"])
-    assert texts[0] == ""  # blank first page keeps the original on even pages
-    assert texts[1:-1] == [t for n in selected for t in (f"EN-{n}", f"VI-{n}")]
+    assert texts == [t for n in selected for t in (f"EN-{n}", f"VI-{n}")]  # no blank page added
     with pymupdf.open(out["side-by-side"]) as d:
         assert [p.get_text().split() for p in d] == [[f"EN-{n}", f"VI-{n}"] for n in selected]
     report = json.loads((book.work / "layout-report.json").read_text())

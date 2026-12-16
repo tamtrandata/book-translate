@@ -24,8 +24,17 @@ def system_prompt(pair: Pair, genre: str | None) -> str:
     )
 
 
-def user_prompt(text: str, context: list[str], glossary: Glossary | None) -> str:
+def user_prompt(text: str, context: list[str], glossary: Glossary | None,
+                formulas: tuple[str, ...] = (), marked: bool = False) -> str:
     parts: list[str] = []
+    if formulas:
+        # Only asked of paragraphs that have formulas, so every other request, and its cache entry, is unchanged.
+        parts.append("<formulas>\nCopy these formulas into your translation exactly as printed, character by "
+                     "character, including the words and spaces inside the brackets: "
+                     + ", ".join(formulas) + "\n</formulas>")
+    if marked:
+        parts.append("<markers>\nA marker such as {cut1} stands where a displayed formula or block of code "
+                     "interrupts the sentence. Keep each marker exactly once, at the matching point of your translation.\n</markers>")
     entries = glossary.relevant(text + "\n" + "\n".join(context)) if glossary else []
     if entries:
         lines = "\n".join(f"{e.source} => {e.target}" + (f"  ({e.note})" if e.note else "") for e in entries[:60])

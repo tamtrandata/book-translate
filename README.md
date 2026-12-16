@@ -1,7 +1,7 @@
 # booktrans
 
 Translate PDF books (with a text layer) keeping the page layout, and export a full translation,
-a print edition (blank first page, original on even/left pages, translation on the right) or a
+a print edition (each original page followed by its translation, no added blank page) or a
 landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `booktrans.engine`.
 
 ## Install and run
@@ -96,3 +96,19 @@ but the line reflowed around it. A re-render is kept only if it has fewer defect
 fewer gaps, and no more glued words. The `broken_words`, `glued_words` and `wide_gaps` (holes of
 two or more spaces inside a line) of the final render are in `layout-report.json` and counted in the
 `layout:` line.
+
+## Formulas
+
+Some PDFs (O'Reilly books, for example) draw the brackets and bars of a formula such as p(A|B) as
+vector strokes, not as letters, so a text reader sees only "p A B". booktrans reads those strokes
+inside each paragraph and puts them back into the text the model receives, and the model is told to
+copy each formula exactly as printed. The check `formulas` in `flags.json` flags a translation that
+lost or changed one (it asks once more before flagging). When a paragraph is translated, the strokes
+inside it are erased from a copy of the PDF given to BabelDOC, so they do not print over the new
+text; a formula on a line of its own keeps its strokes and is returned unchanged without a model
+request (table cells with words are translated as before). A code block is sent as any paragraph is.
+A sentence cut in two by a standalone formula or code block is sent with a `{cutN}` marker at that
+spot and the translation is cut exactly there. When BabelDOC hides part of a formula in a
+placeholder (a subscript, an equals sign), the bracket cannot go back in its place: that paragraph
+gets a `formulas` warning naming its formulas, to check by hand. `strokes_over_text` in
+`layout-report.json` counts strokes left over printed text.

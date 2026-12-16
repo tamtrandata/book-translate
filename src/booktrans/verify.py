@@ -8,9 +8,17 @@ from pathlib import Path
 import pymupdf
 
 from .checks import _sentence_untranslated
+from .formulas import page_strokes
 from .languages import Pair
 
 OVERLAP_FRACTION = 0.3  # share of the smaller line's area covered by another line
+
+
+@dataclass
+class StrokeOverText:
+    page: int
+    char: str  # the bracket or bar the stroke draws
+    over: str  # the text it covers
 
 
 @dataclass
@@ -117,3 +125,26 @@ def missing_translations(pdf: Path, translations: dict[str, str]) -> list[str]:
         if len(n) >= 20 and n[-15:] not in stream:
             missing.append(dst[-40:])
     return missing
+
+
+def strokes_over_text(pdf: Path) -> list[StrokeOverText]:
+    """Drawn brackets and bars (formulas that print them as lines, not letters) that cover a letter.
+
+    A stroke in the original sits in the gap a printed space leaves; after translation, one the
+    translated text no longer accounts for lands on the words that moved there.
+    """
+    found: list[StrokeOverText] = []
+    with pymupdf.open(pdf) as doc:
+        for page in doc:
+            strokes = page_strokes(page)
+            if not strokes:
+                continue
+            chars = [c for b in page.get_text("rawdict")["blocks"] if b["type"] == 0
+                     for l in b["lines"] for s in l["spans"] for c in s["chars"] if not c["c"].isspace()]
+            for st in strokes:
+                core = pymupdf.Rect(st.rect) + (0.4, 0.4, -0.4, -0.4)  # touching a letter's edge is not covering it
+                hit = next((c["c"] for c in chars if core.intersects(pymupdf.Rect(c["bbox"]))
+                            and (core & pymupdf.Rect(c["bbox"])).get_area() > 0.15 * core.get_area()), None)
+                if hit:
+                    found.append(StrokeOverText(page.number + 1, st.char, hit))
+    return found

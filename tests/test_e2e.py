@@ -1,5 +1,5 @@
 """Intent: full journey on a real book PDF through real BabelDOC (captain's words: done when >=95% of
-paragraphs are replaced, no text over text, bilingual print with the original on even pages).
+paragraphs are replaced, no text over text, bilingual print: original page, then its translation).
 Needs BabelDOC's model files and ~1.5 GB memory; run with: pytest -m e2e"""
 import pymupdf
 import pytest
@@ -34,7 +34,7 @@ def test_alice_pages_translate_keep_layout_and_export_print(standin, tmp_path):
         assert len(d) == len(o)
         assert len(d[1].get_images()) == len(o[1].get_images()) > 0  # illustrations kept
     with pymupdf.open(out["print"]) as d:
-        assert len(d) % 2 == 0 and d[0].get_text().strip() == ""
+        assert len(d) == 2 * len(pymupdf.open(FIXTURE)) and d[0].get_text().strip() != ""
 
 
 def test_one_edited_paragraph_rebuilds_only_its_page_with_the_real_engine(standin, tmp_path):

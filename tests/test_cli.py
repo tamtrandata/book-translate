@@ -5,10 +5,11 @@ from pathlib import Path
 import pytest
 
 from alice_text import P1, P2
+from booktrans.engine.base import LayoutEngine
 from booktrans import cli
 
 
-class Engine:
+class Engine(LayoutEngine):
     """Stands in for BabelDOC: extraction returns fixed paragraphs per page selection; nothing is rendered."""
     extracted: list = []
 

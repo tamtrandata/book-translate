@@ -1,8 +1,7 @@
 """Build the sellable PDFs from the original and the translated PDF (same page count).
 
-print:        blank first page, then original on even pages and translation on the next odd
-              page. A printed book opens on a right-hand page, so page 1 is blank and every
-              later open spread (2-3, 4-5, ...) shows original left, translation right.
+print:        the original page, then its translation, for every page: no added blank page, so
+              the file starts with the original's first page.
 side-by-side: one landscape page per source page, original on the left, translation on the right.
 """
 
@@ -28,14 +27,9 @@ def _check_pair(original: pymupdf.Document, translated: pymupdf.Document) -> Non
 def export_print(original: Path, translated: Path, out: Path) -> int:
     with pymupdf.open(original) as a, pymupdf.open(translated) as b, pymupdf.open() as doc:
         _check_pair(a, b)
-        first = a[0].rect
-        doc.new_page(width=first.width, height=first.height)  # blank page 1
         for i in range(len(a)):
             doc.insert_pdf(a, from_page=i, to_page=i)
             doc.insert_pdf(b, from_page=i, to_page=i)
-        if len(doc) % 2:
-            last = b[len(b) - 1].rect
-            doc.new_page(width=last.width, height=last.height)  # even total for the printer
         out.parent.mkdir(parents=True, exist_ok=True)
         doc.save(out, garbage=3, deflate=True)
         return len(doc)

@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pymupdf
 
 from ..paragraphs import OPENING_QUOTES
-from ..placeholders import strip_placeholders
+from ..placeholders import PLACEHOLDER, strip_placeholders
 
 PREFIX = 24  # alphanumeric characters used to find a paragraph
 
@@ -81,6 +81,13 @@ def _place(pdf: Path, paragraphs: list[str]):
         if len(norm) < 6:
             continue
         at = find(norm[:PREFIX])
+        if at is None and PLACEHOLDER.search(p):
+            # A placeholder stands for printed characters the paragraph's text lacks ('p(vanilla|Bowl 1)=3/4'
+            # reads 'p vanilla Bowl {v1}/ 4'), so only the words before the first placeholder can match.
+            head = _norm(PLACEHOLDER.split(p)[0])
+            if len(head) >= 6:
+                at = find(head[:PREFIX])
+                norm = head
         if at is not None:
             placed[i] = at
             claim(at, len(norm))
@@ -129,11 +136,11 @@ def _place(pdf: Path, paragraphs: list[str]):
         if i not in placed and p.strip() in OPENING_QUOTES and openers:
             placed[i] = openers.pop(0) - 0.5
 
-    return blocks, placed, block_at
+    return blocks, placed, block_at, taken
 
 
 def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
-    _, placed, _ = _place(pdf, paragraphs)
+    _, placed, _, _ = _place(pdf, paragraphs)
     # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-offset key)
     # never serves as the anchor, so stray fragments cannot land between a big letter and its paragraph.
     keyed: list[tuple[float, int]] = []
@@ -154,16 +161,32 @@ def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
 class Location:
     page: int  # 1-based
     box: tuple[float, float, float, float]  # the PDF text block the paragraph sits in, in points
+    offset: int = 0  # where the paragraph starts in the block's text, counted in letters and digits
+    interrupted: bool = False  # a text block no paragraph holds (a displayed formula, code) lies between this
+    # paragraph and the next one on the same page: a sentence that goes on after it was cut there
 
 
 def locate(pdf: Path, paragraphs: list[str]) -> list[Location | None]:
     """Page and block of each paragraph, in the order given (None where the text cannot be found)."""
-    blocks, placed, block_at = _place(pdf, paragraphs)
+    blocks, placed, block_at, taken = _place(pdf, paragraphs)
     out: list[Location | None] = []
+    where: list[int | None] = []  # index of each paragraph's block
     for i in range(len(paragraphs)):
         if i not in placed:
             out.append(None)
+            where.append(None)
             continue
         b = block_at(math.ceil(placed[i]))  # a drop cap or opening quote sorts half a character early
-        out.append(Location(b.page + 1, b.box))
+        out.append(Location(b.page + 1, b.box, max(0, math.ceil(placed[i]) - b.start)))
+        where.append(blocks.index(b))
+
+    def unheld(k: int) -> bool:
+        b = blocks[k]
+        return bool(b.text) and sum(taken[b.start:b.start + len(b.text)]) < len(b.text) / 2
+
+    for i in range(len(paragraphs) - 1):
+        a, c = where[i], where[i + 1]
+        if a is not None and c is not None and a < c and blocks[a].page == blocks[c].page \
+                and any(unheld(k) for k in range(a + 1, c)):
+            out[i] = replace(out[i], interrupted=True)
     return out

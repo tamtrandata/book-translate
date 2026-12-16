@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from alice_text import P1, P2, SPLIT_A, SPLIT_B_LOWER
+from booktrans.engine.base import LayoutEngine
 from booktrans.cache import Cache
 from booktrans.glossary import Entry, Glossary
 from booktrans.languages import parse_pair
@@ -171,7 +172,7 @@ def test_the_v4_pro_quote_allows_for_thinking_beyond_flash(standin, tmp_path):
     assert pro.quote(PARAS).completion_tokens >= 19.1 / 3.3 * flash.quote(PARAS).completion_tokens
 
 
-class FakeEngine:
+class FakeEngine(LayoutEngine):
     """Stands in for BabelDOC so the stored-pages rule is tested without a render."""
     def __init__(self):
         self.extracted = []
@@ -179,6 +180,9 @@ class FakeEngine:
     def extract(self, pdf, work, pages=None):
         self.extracted.append(pages)
         return [f"paragraph of {pages}"]
+
+    def render(self, *args, **kwargs):
+        raise AssertionError("this stand-in never renders")
 
 
 def test_stored_paragraphs_are_reused_only_for_the_same_pages_and_the_same_pdf(tmp_path):

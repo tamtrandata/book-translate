@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .cache import Cache
@@ -12,13 +12,14 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
+from .paragraphs import Piece
 from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudge
 from .providers import make_provider
 from .providers.base import Provider
 from .quote import Quote
 from .translate import BookTranslator, Result
 from .trial import TrialColumn, run_trial, write_report
-from .verify import find_overlaps, font_shrinks, leftover_source_lines, missing_translations
+from .verify import find_overlaps, font_shrinks, leftover_source_lines, missing_translations, strokes_over_text
 
 
 class GlossaryNotApproved(RuntimeError):
@@ -61,8 +62,12 @@ class Book:
 
 def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[str]:
     paragraphs = engine.extract(book.pdf, book.work, pages)
+    pieces = engine.read_pieces(book.pdf, paragraphs)
     book.work.mkdir(parents=True, exist_ok=True)
-    book.paragraphs_file.write_text(json.dumps({"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs}, ensure_ascii=False))
+    (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
+    book.paragraphs_file.write_text(json.dumps(
+        {"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs, "pieces": [asdict(p) for p in pieces]},
+        ensure_ascii=False))
     return paragraphs
 
 
@@ -71,17 +76,49 @@ def fingerprint(pdf: Path) -> str:
     return hashlib.sha256(pdf.read_bytes()).hexdigest()
 
 
+def is_prepared(book: Book) -> bool:
+    """True when the book was read with what the page says about each paragraph; a file written before
+    that was read has no pieces and counts as not read, so it is read again."""
+    return book.paragraphs_file.exists() and "pieces" in json.loads(book.paragraphs_file.read_text())
+
+
 def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None) -> list[str]:
     """Reuse the stored paragraphs only when they came from this PDF's content and the same pages."""
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
-        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf):
+        # A file written before pieces were read has none, and its paragraphs know nothing of drawn formulas.
+        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored:
             return stored["paragraphs"]
     return prepare(book, engine, pages)
 
 
 def load_paragraphs(book: Book) -> list[str]:
     return json.loads(book.paragraphs_file.read_text())["paragraphs"]
+
+
+def load_pieces(book: Book) -> list[Piece] | None:
+    """What the page tells about each paragraph; None for a work folder prepared without it."""
+    stored = json.loads(book.paragraphs_file.read_text()).get("pieces") if book.paragraphs_file.exists() else None
+    if stored is None:
+        return None
+    return [Piece(p["located"], p["shown"], tuple(p["formulas"]), p["standalone"],
+                  tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"]) for p in stored]
+
+
+def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list[tuple[float, float, float, float]]]:
+    """Drawn strokes of the paragraphs that are translated, by page: their text carries the brackets now.
+
+    A paragraph kept as it is (a formula on a line of its own, a table cell) keeps its drawing.
+    """
+    pieces = load_pieces(book)
+    if pieces is None:
+        return {}
+    out: dict[int, list[tuple[float, float, float, float]]] = {}
+    for source, piece in zip(load_paragraphs(book), pieces):
+        if piece.strokes and translations.get(source, source) != source:
+            for page, *box in piece.strokes:
+                out.setdefault(page, []).append(tuple(box))
+    return out
 
 
 def build_glossary(book: Book, provider: Provider) -> tuple[Glossary, float]:
@@ -116,7 +153,7 @@ def approved_glossary(book: Book) -> Glossary | None:
 def quote(book: Book, provider: Provider, genre: str | None) -> Quote:
     cache = book.cache
     try:
-        return BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book)).quote(load_paragraphs(book))
+        return BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book)).quote(load_paragraphs(book), load_pieces(book))
     finally:
         cache.close()
 
@@ -127,7 +164,7 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
     bt = BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book),
                         workers=workers, max_usd=max_usd, cancelled=cancelled)
     try:
-        result = bt.run(load_paragraphs(book), progress)
+        result = bt.run(load_paragraphs(book), progress, load_pieces(book))
     finally:
         cache.close()
     if result.cancelled or result.stopped_by_ceiling:
@@ -144,7 +181,8 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
 def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre: str | None) -> list[TrialColumn]:
     """Translate `pages` with each model, side by side; the money spent counts toward the book's ceiling."""
     paragraphs = engine.extract(book.pdf, book.work, pages)
-    columns = run_trial(paragraphs, [make_provider(s) for s in specs], book.pair, book.work, genre=genre)
+    columns = run_trial(paragraphs, [make_provider(s) for s in specs], book.pair, book.work, genre=genre,
+                        pieces=engine.read_pieces(book.pdf, paragraphs))
     ledger = book.cache
     try:
         for c in columns:
@@ -166,7 +204,9 @@ def current_translations(book: Book) -> dict[str, str]:
 def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, str], mono: Path,
                       pages: str | None) -> tuple[list[BrokenWord], list[Gap], int]:
     """Render `mono`, then re-render up to MAX_NUDGE_PASSES times with wider gaps before words cut at a line end."""
-    engine.render(book.pdf, translations, mono, book.work, pages)
+    erase = strokes_to_erase(book, translations)
+    extra = {"erase": erase} if erase else {}
+    engine.render(book.pdf, translations, mono, book.work, pages, **extra)
     broken, glued = find_line_defects(mono, translations)
     nudge_passes, gapped = 0, []  # gapped: cuts that have a wider gap in the render on disk
     while broken and nudge_passes < MAX_NUDGE_PASSES:
@@ -179,7 +219,7 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
         if not placed:
             break
         trial = mono.with_name(mono.name + ".try")
-        engine.render(book.pdf, current, trial, book.work, pages)
+        engine.render(book.pdf, current, trial, book.work, pages, **extra)
         trial_broken, trial_glued = find_line_defects(trial, translations)
         # BabelDOC may print two words as one after a nudge; a render is kept only if it has fewer defects,
         # or as many with fewer gaps, and no more glued words.
@@ -234,7 +274,7 @@ def _slice(book: Book, pages: str) -> Path:
 
 def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
                         broken: list[BrokenWord], glued: list[Gap], nudge_passes: int) -> dict:
-    """Measure the rendered book: text over text, text cut off, words cut or glued at a line end, wide holes
+    """Measure the rendered book: text over text, drawn brackets over text, text cut off, words cut or glued at a line end, wide holes
     in a line, font shrink above 15%, source left behind.
 
     BabelDOC's own typesetter picks sizes, so the 15% limit is checked here after the render and the
@@ -246,6 +286,7 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
     report = {
         "blanked_lone_letters": [f["source"] for f in flags if any(i["kind"] == "blanked" for i in f["issues"])],
         "overlaps": [vars(o) for o in find_overlaps(translated)],
+        "strokes_over_text": [vars(o) for o in strokes_over_text(translated)],
         "cut_off": missing_translations(translated, translations),
         "shrunk_over_15_percent": [vars(s) for s in font_shrinks(original, translated)],
         "broken_words": [vars(b) for b in broken],

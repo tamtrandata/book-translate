@@ -11,6 +11,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+from ..paragraphs import Piece
+
 
 class LayoutEngine(ABC):
     name: str
@@ -22,8 +24,16 @@ class LayoutEngine(ABC):
 
     @abstractmethod
     def render(self, pdf: Path, translations: dict[str, str], out_pdf: Path, work: Path,
-               pages: str | None = None) -> None:
-        """Rebuild the pages with each paragraph replaced by its translation (keyed by source text)."""
+               pages: str | None = None, erase: dict[int, list[tuple[float, float, float, float]]] | None = None) -> None:
+        """Rebuild the pages with each paragraph replaced by its translation (keyed by source text).
+
+        `erase` lists drawn strokes (page from 0 -> boxes) to take off the pages first; the engine reads a copy.
+        """
+
+    def read_pieces(self, pdf: Path, paragraphs: list[str]) -> list[Piece]:
+        """What the page tells about each paragraph beyond its text: whether it was found, the formulas it
+        prints with drawn brackets and bars, and whether it stands alone as a formula or block of code."""
+        return [Piece() for _ in paragraphs]
 
     def locate(self, pdf: Path, paragraphs: list[str]) -> list[tuple[int, tuple[float, float, float, float]] | None]:
         """Page (1-based) and box of each paragraph on the original, or None when unknown.

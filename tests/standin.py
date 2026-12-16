@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SYLLABLES = ("của là và những được trong một cho không với người này đã các có để khi nên rất "
              "mình họ bởi nhưng thì mà cũng như về sau ông bà cô cậu nhà trời đất nước lúc đây "
              "ấy nào hơn đến ra lại vào trên dưới nữa còn chỉ sẽ phải đều bao giờ nói thấy").split()
-TOKEN = re.compile(r"\{\s*v\s*\d+\s*\}|<\s*style\s+id\s*=\s*'\s*\d+\s*'\s*>|<\s*/\s*style\s*>|[^\W\d_]+|\d[\d.,]*|\s+|.", re.S)
+TOKEN = re.compile(r"\{\s*(?:v|cut)\s*\d+\s*\}|<\s*style\s+id\s*=\s*'\s*\d+\s*'\s*>|<\s*/\s*style\s*>|[^\W\d_]+|\d[\d.,]*|\s+|.", re.S)
 KEEP_CAPITALISED = re.compile(r"^[A-Z][a-z]+$")
 
 
@@ -30,12 +30,17 @@ def _cjk_to_syllables(run: str) -> str:
                     for i in range(0, len(run), 2)) + " "
 
 
-def pseudo_vi(text: str, keep: set[str] = frozenset()) -> str:
+def pseudo_vi(text: str, keep: set[str] = frozenset(), formulas: tuple[str, ...] = ()) -> str:
+    """Formulas the prompt asks to copy are copied, as a model told to do so would."""
     text = CJK.sub(lambda m: _cjk_to_syllables(m.group(0)), text)
     out = []
-    for m in TOKEN.finditer(text):
+    token = re.compile("|".join([re.escape(f) for f in sorted(formulas, key=len, reverse=True)] + [TOKEN.pattern]), re.S) \
+        if formulas else TOKEN
+    for m in token.finditer(text):
         t = m.group(0)
-        if t.isalpha() and t.isascii():
+        if t in formulas:
+            out.append(t)
+        elif t.isalpha() and t.isascii():
             if t in keep:
                 out.append(t)
             else:
@@ -56,6 +61,7 @@ class StandIn:
         self.models_fail = 0  # how many next /models reads answer HTTP 503
         self.keep_words: set[str] = set()
         self.drop_digits_until_retry = False
+        self.rewrite_formulas = 0  # how many next answers translate the words inside formulas instead of copying them
         self.never_fix = False
         self._lock = threading.Lock()
         standin = self
@@ -98,7 +104,12 @@ class StandIn:
                 user = body["messages"][-1]["content"]
                 m = re.search(r"<translate>\n(.*?)\n</translate>", user, re.S)
                 if m:
-                    answer = pseudo_vi(m.group(1), standin.keep_words)
+                    asked = re.search(r"<formulas>\n.*?: (.*?)\n</formulas>", user, re.S)
+                    formulas = tuple(asked.group(1).split(", ")) if asked else ()
+                    with standin._lock:
+                        rewrite = standin.rewrite_formulas > 0 and bool(formulas)
+                        standin.rewrite_formulas -= rewrite
+                    answer = pseudo_vi(m.group(1), standin.keep_words, () if rewrite else formulas)
                     retry = "previous answer had problems" in user
                     if standin.drop_digits_until_retry and (not retry or standin.never_fix):
                         answer = re.sub(r"\d+", "", answer)
