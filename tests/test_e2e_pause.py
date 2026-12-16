@@ -194,3 +194,28 @@ def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, s
             server.wait()
         if pid and group_members(pid):
             os.killpg(pid, signal.SIGKILL)
+
+
+def test_a_server_started_under_nohup_keeps_running_when_the_terminal_closes(tmp_path, standin):
+    """The main branch ignores SIGHUP when it was started that way (review finding sighup-overrides-nohup)."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {**os.environ, "BOOKTRANS_HOME": str(tmp_path / "home")}
+    server = subprocess.Popen([sys.executable, "-m", "booktrans.cli", "serve", "--no-browser", "--port", str(port)],
+                              env=env, stdout=subprocess.DEVNULL,
+                              preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    try:
+        until(lambda: httpx.get(f"http://127.0.0.1:{port}/").status_code == 200 if _listening(port) else False,
+              "the server answers", seconds=30)
+        server.send_signal(signal.SIGHUP)
+        time.sleep(1)
+        assert server.poll() is None
+    finally:
+        server.kill()
+        server.wait()
+
+
+def _listening(port: int) -> bool:
+    with socket.socket() as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0

@@ -78,8 +78,7 @@ class RunControl:
             if not self._paused or self._stopped or self._closing:
                 return
             was_settled = self._settled
-            self._paused_for += time.monotonic() - self._paused_at
-            self._paused = self._settled = False
+            self._unpause()
             if was_settled:
                 self.on_resumed()
             self._signal(signal.SIGCONT)
@@ -95,8 +94,13 @@ class RunControl:
             self._closing = True
             self._end()
 
-    def _end(self) -> None:
+    def _unpause(self) -> None:
+        if self._paused:
+            self._paused_for += time.monotonic() - self._paused_at  # a stop ends a pause too: it is not work time
         self._paused = self._settled = False
+
+    def _end(self) -> None:
+        self._unpause()
         self._signal(signal.SIGKILL)
         self._cond.notify_all()
 

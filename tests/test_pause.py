@@ -500,3 +500,14 @@ def test_a_stop_pressed_while_paragraphs_are_in_flight_says_stopping(web, book, 
     held.open()
     until(lambda: web.ok("GET", f"jobs/{sending}")["state"] == "cancelled", "the run ends")
     assert web.ok("GET", f"jobs/{sending}")["stopping"] is False
+
+
+def test_a_stop_after_a_pause_does_not_count_the_pause_as_work():
+    """Review finding clock-after-stop: pausing, then pressing stop, must keep the pause out of the job's seconds."""
+    from booktrans.web.jobs import Job
+
+    job = Job("translate", None)
+    job.control.pause()
+    time.sleep(0.3)
+    job.control.stop()
+    assert job.worked() < 0.1

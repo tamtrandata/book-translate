@@ -682,8 +682,10 @@ def serve(port: int = 8765, open_browser: bool = True) -> int:
     server = LocalServer(App(), port)
     atexit.register(server.app.close)
     # SIGTERM and SIGHUP (the Terminal window closed) take the same way out as Ctrl-C, through the `finally` below.
+    # A server started under nohup ignores SIGHUP on purpose and keeps doing so.
     for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, signal.default_int_handler)
+        if sig != signal.SIGHUP or signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, signal.default_int_handler)
     print(f"booktrans đang chạy tại {server.url} (chỉ máy này truy cập được). Nhấn Ctrl-C để tắt.")
     if open_browser:
         import webbrowser
