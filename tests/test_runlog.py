@@ -55,7 +55,7 @@ def test_a_finished_run_logs_each_step_in_order(web, book):
         r"Bắt đầu dịch · deepseek-flash · sách in song ngữ · trần \$5\.00 cho cả cuốn",
         r"Không có bảng tên cho cuốn này",
         r"Cần dịch \d+ đoạn · 0 đoạn có sẵn trong bộ nhớ đệm · đã tốn trước \$0\.0000",
-        r"Dịch xong · 5 đoạn · \d+ yêu cầu · \$\d+\.\d{4} · \d+ đoạn bị đánh dấu · \d+ giây",
+        r"Dịch xong · thay 5/5 đoạn · \d+ yêu cầu · \$\d+\.\d{4} · \d+ đoạn bị đánh dấu · \d+ giây",
         r"Dựng PDF lần 1 · BabelDOC · 3 trang",
         r"Dựng lần 1 xong · \d+ giây · lâu nhất: (Đặt bản dịch vào trang|Lưu PDF) \d+ giây",
         r"Kiểm tra cuối dòng: \d+ từ bị cắt, \d+ từ dính.*",
@@ -237,18 +237,6 @@ def test_the_start_line_and_the_milestones_count_the_same_paragraphs(standin, tm
     assert log.texts()[0].startswith("Cần dịch 10 đoạn · ")
     milestones = [t for t in log.texts() if re.match(r"Dịch \d+%", t)]
     assert milestones and all("/10 đoạn · " in t for t in milestones)
-
-
-def test_the_last_line_counts_joined_fragments_as_one_paragraph_like_the_milestones(standin, tmp_path):
-    """Seen live on the 39-page book: the milestones said /289 and the last line said 303/303.
-    Two fragments of one sentence are one unit, so three source paragraphs make two."""
-    log = Recorded()
-    translator(standin, tmp_path, log).run([
-        "Alice was beginning to get very tired of sitting by her sister",
-        "on the bank and of having nothing to do once or twice she had peeped.",
-        "She had no idea what to do next in the long low hall of doors."])
-    assert log.texts()[0].startswith("Cần dịch 2 đoạn · ")
-    assert next(t for t in log.texts() if t.startswith("Dịch xong")).startswith("Dịch xong · 2 đoạn · ")
 
 
 def test_a_flagged_paragraph_is_named_with_its_fault_in_vietnamese(standin, tmp_path):

@@ -229,7 +229,7 @@ class BookTranslator:
         if state["last_error"] and not state["answered"] and not result.cache_hits:
             raise ProviderError(f"the provider answered nothing: {state['last_error']}")
         if not (result.cancelled or result.stopped_by_ceiling):
-            self.log.line(f"Dịch xong · {len(units)} đoạn · {result.requests} yêu cầu"
+            self.log.line(f"Dịch xong · thay {result.replaced}/{result.total} đoạn · {result.requests} yêu cầu"
                           f" · ${result.cost_usd:.4f} · {len(result.flags)} đoạn bị đánh dấu"
                           f" · {duration(time.monotonic() - started)}", "ok")
         return result
