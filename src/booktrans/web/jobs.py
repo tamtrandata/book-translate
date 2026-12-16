@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable
 
@@ -131,8 +132,37 @@ class Job(RunLog):
         return out
 
 
-class Jobs:
+class BookWrites:
     def __init__(self):
+        self._lock = threading.Lock()
+        self._locks: dict[str, threading.RLock] = {}
+        self._active: set[str] = set()
+
+    @contextmanager
+    def guard(self, book_id: str):
+        with self._lock:
+            lock = self._locks.setdefault(book_id, threading.RLock())
+        with lock:
+            yield
+
+    def reserve(self, book_id: str) -> None:
+        with self.guard(book_id):
+            if book_id in self._active:
+                raise Busy("Sách đang có việc chạy; hãy đợi việc đó kết thúc.")
+            self._active.add(book_id)
+
+    def release(self, book_id: str) -> None:
+        with self.guard(book_id):
+            self._active.remove(book_id)
+
+    def busy(self, book_id: str) -> bool:
+        with self.guard(book_id):
+            return book_id in self._active
+
+
+class Jobs:
+    def __init__(self, writes: BookWrites | None = None):
+        self.writes = writes or BookWrites()
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._running: Job | None = None
@@ -142,25 +172,42 @@ class Jobs:
               resume: bool = False, refuse: Callable[[], None] = lambda: None) -> Job:
         """Run `work` in the background. `log_file` receives the job's log lines; it is emptied first unless
         the job resumes a paused run. `refuse` raises Busy for a reason this class cannot see."""
-        with self._lock:
-            running = self.running()
-            if running is not None and running.control.state == "running":
-                raise Busy("Đang có một việc khác chạy; hãy chờ nó xong hoặc dừng nó.")
-            refuse()
-            if running is not None:
-                raise Busy("Đang có một việc tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
-            if log_file and not resume:
-                log_file.parent.mkdir(parents=True, exist_ok=True)
-                log_file.write_text("")
-            job = Job(kind, book_id, log_file)
-            if resume:
-                job.continue_log()
-            self._jobs[job.id] = job
-            self._running = job
-        thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
-        self._threads.append(thread)
-        thread.start()
-        return job
+        with self.writes.guard(book_id) if book_id else nullcontext():
+            with self._lock:
+                running = self.running()
+                if running is not None and running.control.state == "running":
+                    raise Busy("Đang có một việc khác chạy; hãy chờ nó xong hoặc dừng nó.")
+                refuse()
+                if running is not None:
+                    raise Busy("Đang có một việc tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
+                if book_id:
+                    self.writes.reserve(book_id)
+                try:
+                    if log_file and not resume:
+                        log_file.parent.mkdir(parents=True, exist_ok=True)
+                        log_file.write_text("")
+                    job = Job(kind, book_id, log_file)
+                    if resume:
+                        job.continue_log()
+                    self._jobs[job.id] = job
+                    self._running = job
+                except BaseException:
+                    if book_id:
+                        self.writes.release(book_id)
+                    raise
+            thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
+            self._threads.append(thread)
+            try:
+                thread.start()
+            except BaseException:
+                with self._lock:
+                    self._jobs.pop(job.id, None)
+                    if self._running is job:
+                        self._running = None
+                if book_id:
+                    self.writes.release(book_id)
+                raise
+            return job
 
     def _run(self, job: Job, work: Callable[[Job], None]) -> None:
         try:
@@ -194,8 +241,12 @@ class Jobs:
                 else:
                     job.line(job.message, "warn")
             finally:
-                job._worked = job.worked()
-                job.finished = time.time()
+                try:
+                    job._worked = job.worked()
+                    job.finished = time.time()
+                finally:
+                    if job.book_id:
+                        self.writes.release(job.book_id)
 
     def get(self, job_id: str) -> Job:
         return self._jobs[job_id]
@@ -203,6 +254,15 @@ class Jobs:
     def running(self) -> Job | None:
         """The job that holds the machine: working, pausing or paused."""
         return self._running if self._running is not None and self._running.state == "running" else None
+
+    def writing(self, book_id: str) -> bool:
+        return self.writes.busy(book_id)
+
+    def forget(self, book_id: str) -> None:
+        with self._lock:
+            self._jobs = {key: job for key, job in self._jobs.items() if job.book_id != book_id}
+            if self._running and self._running.book_id == book_id:
+                self._running = None
 
     def latest(self, book_id: str, kinds: tuple[str, ...] | None = None) -> Job | None:
         mine = [j for j in self._jobs.values() if j.book_id == book_id and (kinds is None or j.kind in kinds)]

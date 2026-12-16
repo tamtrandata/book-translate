@@ -63,6 +63,11 @@ and a BabelDOC build is frozen where it is (it keeps its memory, about 1.5 GB). 
 glossary the run started with. A paused run is saved as `work/run-state.json` and is still paused after the server
 restarts (a build then starts over, at no translation cost); until it is continued or stopped no other job can run.
 "Dừng hẳn" ends the run: paragraphs already translated stay in the cache and the previous PDFs stay as they were.
+On macOS, "Xoá" moves the selected book's whole library folder to Trash after confirmation. Exported PDFs inside
+that folder go with it; files saved elsewhere do not. A running or paused book must finish or be stopped first.
+Opening the same PDF again creates a fresh book; restore the old folder from Trash first to keep its work and costs.
+The app does not empty Trash, and it reports an error rather than permanently deleting when Trash is unavailable.
+On other operating systems this action is not yet supported.
 The page and its Vietnamese labels are static files in `src/booktrans/web`; the server uses only the standard library.
 
 Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (DeepSeek charges half outside 8-11h and 13-17h Vietnam time on weekdays and all weekend; `--offpeak` waits until the full-price window ends), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the

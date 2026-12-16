@@ -18,6 +18,7 @@ import pymupdf
 from .. import book as bk
 from ..languages import SUPPORTED_PAIRS, parse_pair
 from ..paths import home
+from .trash import move_to_trash
 
 MAX_PDF_BYTES = 400 * 1024 * 1024
 MIN_TEXT_CHARS_PER_PAGE = 30  # a page of a book holds far more; scans hold none
@@ -99,6 +100,14 @@ def check_text_layer(path: Path) -> int:
         return n
 
 
+def book_id_for(source: Path, pair: str) -> str:
+    digest = hashlib.sha256()
+    with source.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return f"{digest.hexdigest()[:12]}-{pair}"
+
+
 class Library:
     def __init__(self, root: Path | None = None):
         self.root = root or home() / "library"
@@ -113,16 +122,18 @@ class Library:
         if pair not in SUPPORTED_PAIRS:
             raise BookRefused(f"cặp ngôn ngữ {pair!r} chưa hỗ trợ: {', '.join(SUPPORTED_PAIRS)}")
         pages = check_text_layer(source)
-        digest = hashlib.sha256()
-        with source.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(chunk)
-        book_id = f"{digest.hexdigest()[:12]}-{pair}"
+        book_id = book_id_for(source, pair)
         target = self._path(book_id)
-        if (target / "meta.json").exists():
+        if target.is_symlink():
+            raise BookRefused("Không thể mở sách vì thư mục sách là liên kết.")
+        if target.exists():
+            try:
+                existing = self.get(book_id)
+            except KeyError:
+                raise BookRefused("Thư mục sách đã tồn tại nhưng không đầy đủ; không ghi đè.") from None
             source.unlink()
-            return self.get(book_id)
-        target.mkdir(parents=True, exist_ok=True)
+            return existing
+        target.mkdir(parents=True)
         file = _slug(name) + ".pdf"
         shutil.move(source, target / file)
         entry = Entry(book_id, target, {"name": Path(name).stem, "file": file, "pair": pair, "pages": pages,
@@ -132,7 +143,7 @@ class Library:
 
     def get(self, book_id: str) -> Entry:
         path = self._path(book_id)
-        if not (path / "meta.json").exists():
+        if path.is_symlink() or not path.is_dir() or not (path / "meta.json").is_file():
             raise KeyError(book_id)
         return Entry(book_id, path, json.loads((path / "meta.json").read_text()))
 
@@ -140,8 +151,10 @@ class Library:
         if not self.root.exists():
             return []
         found = [self.get(p.name) for p in sorted(self.root.iterdir())
-                 if p.is_dir() and (p / "meta.json").exists() and re.fullmatch(r"[0-9a-f]{12}-[a-z]{2}-[a-z]{2}", p.name)]
+                 if not p.is_symlink() and p.is_dir() and (p / "meta.json").exists()
+                 and re.fullmatch(r"[0-9a-f]{12}-[a-z]{2}-[a-z]{2}", p.name)]
         return sorted(found, key=lambda e: e.dir.stat().st_mtime, reverse=True)
 
     def remove(self, book_id: str) -> None:
-        shutil.rmtree(self._path(book_id))
+        entry = self.get(book_id)
+        move_to_trash(entry.dir)

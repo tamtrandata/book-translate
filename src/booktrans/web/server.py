@@ -38,7 +38,7 @@ from ..quote import OverCeiling
 from ..secrets import PROVIDERS_WITH_KEYS, delete_key, get_key, redact, set_key
 from . import connection, runstate
 from .jobs import Busy, Job, Jobs, read_log_file
-from .library import BookRefused, Library, Settings, MAX_PDF_BYTES
+from .library import BookRefused, Library, Settings, MAX_PDF_BYTES, book_id_for
 
 STATIC = Path(__file__).parent / "static"
 PAGES_PATTERN = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
@@ -182,6 +182,17 @@ class App:
 
     # -- reads ---------------------------------------------------------------------------------
 
+    def books_json(self) -> list[dict]:
+        books = []
+        for entry in self.library.list():
+            with self.jobs.writes.guard(entry.id):
+                try:
+                    entry = self.library.get(entry.id)
+                except KeyError:
+                    continue
+                books.append(self.book_json(entry))
+        return books
+
     def state(self) -> dict:
         running = self.jobs.running()
         paused = None if running else self.paused_entry()
@@ -190,7 +201,7 @@ class App:
             "models": {"deepseek": [f"deepseek:{m}" for m in DEEPSEEK_MODELS],
                        "claude": [f"claude:{m}" for m in CLAUDE_MODELS]},
             "keys": {p: bool(get_key(p)) for p in PROVIDERS_WITH_KEYS},
-            "books": [self.book_json(e) for e in self.library.list()],
+            "books": self.books_json(),
             "busy": running.to_json() if running else self.job_json(paused) if paused else None,
         }
 
@@ -567,30 +578,41 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
         path = Path(tmp.name)
         try:
-            entry = app.library.add(name, path, pair)
+            book_id = book_id_for(path, pair)
+            with app.jobs.writes.guard(book_id):
+                entry = app.library.add(name, path, pair)
+                job = app.start_prepare(entry)
+                self._json(200, {**app.book_json(entry), "job": job.to_json()})
         finally:
             path.unlink(missing_ok=True)
-        job = app.start_prepare(entry)
-        self._json(200, {**app.book_json(entry), "job": job.to_json()})
 
     def _books(self, method: str, parts: list[str], query: dict) -> None:
         app = self.server.app
         if not parts:
             if method == "GET":
-                return self._json(200, [app.book_json(e) for e in app.library.list()])
+                return self._json(200, app.books_json())
             if method == "POST":
                 return self._upload(query)
+        with app.jobs.writes.guard(parts[0]):
+            return self._book(method, parts, query)
+
+    def _book(self, method: str, parts: list[str], query: dict) -> None:
+        app = self.server.app
         entry = app.entry(parts[0])
         rest = parts[1:]
         key = (method, rest[0] if rest else "", len(rest))
         if key == ("GET", "", 0):
             return self._json(200, app.book_json(entry))
         if key == ("DELETE", "", 0):
-            if app.jobs.running() and app.jobs.running().book_id == entry.id:
+            if app.jobs.writing(entry.id):
                 raise Refused(409, "Sách đang có việc chạy; dừng việc đó trước.")
-            if runstate.load(entry.book.work) is not None:
-                app.refuse_if_paused()
-            app.library.remove(entry.id)
+            if (entry.book.work / runstate.FILE).exists():
+                raise Refused(409, "Sách đang tạm dừng; bấm Dừng hẳn và đợi kết thúc trước.")
+            try:
+                app.library.remove(entry.id)
+            except OSError as exc:
+                raise Refused(500, f"Không chuyển được sách vào Thùng rác: {exc}") from exc
+            app.jobs.forget(entry.id)
             return self._json(200, {"ok": True})
         if key == ("PUT", "settings", 1):
             return self._json(200, app.save_settings(entry, self._body()))
