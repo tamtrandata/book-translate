@@ -16,6 +16,7 @@ from booktrans.cache import Cache
 from booktrans.engine import babeldoc_engine
 from booktrans.engine.babeldoc_worker import progress_writer
 from booktrans.languages import parse_pair
+from booktrans.paragraphs import Piece
 from booktrans.providers import DeepSeekProvider
 from booktrans.runlog import RunLog
 from booktrans.translate import BookTranslator
@@ -246,6 +247,26 @@ def test_a_flagged_paragraph_is_named_with_its_fault_in_vietnamese(standin, tmp_
     assert ("warn", "⚠ Đánh dấu: mất số 100, 3, 4 — “The Rabbit pulled out a watch at 4 o'clock and Alice fell do…”") in log.lines
 
 
+def test_a_bracket_to_check_by_hand_is_named_in_the_log(standin, tmp_path):
+    """The formula work flags this after all paragraphs are done; that flag must reach the log like the others."""
+    log = Recorded()
+    text = "The bowls hold fifty vanilla cookies, so p B {v1}/2 is what we assume."
+    result = translator(standin, tmp_path, log).run([text], pieces=[Piece(
+        shown="The bowls hold fifty vanilla cookies, so p(B{v1})/2 is what we assume.", formulas=("p(B{v1})",), inexact=True)])
+    assert len(result.flags) == 1
+    assert [t for t in log.texts() if t.startswith("⚠ Đánh dấu")] == [
+        "⚠ Đánh dấu: kiểm tra công thức p(B{v1}) — “The bowls hold fifty vanilla cookies, so p B /2 is what we a…”"]
+
+
+def test_a_formula_the_model_rewrote_is_named_in_the_log(standin, tmp_path):
+    standin.rewrite_formulas = 99
+    log = Recorded()
+    text = "The usual notation for conditional probability is p A B , the probability of A given that B is true."
+    translator(standin, tmp_path, log).run([text], pieces=[Piece(shown=text.replace("p A B", "p(A|B)"), formulas=("p(A|B)",))])
+    assert [t.split(" — ")[0] for t in log.texts() if t.startswith("⚠ Đánh dấu")] == [
+        "⚠ Đánh dấu: công thức bị mất hoặc đổi: p(A|B)"]
+
+
 def test_flagged_paragraphs_after_the_twentieth_are_counted_in_one_line(standin, tmp_path):
     standin.drop_digits_until_retry = standin.never_fix = True
     log = Recorded()
@@ -330,6 +351,25 @@ def test_a_build_without_cut_words_is_logged_as_kept(tmp_path):
         "Dựng PDF lần 1 · BabelDOC · 1 trang",
         "Kiểm tra cuối dòng: 0 từ bị cắt, 0 từ dính · giữ bản dựng lần 1",
     ]
+
+
+def test_a_logged_build_still_takes_the_formula_strokes_off_the_page(tmp_path):
+    """Intent: the log and the formula work share one render call; neither argument may drop the other."""
+    src = pdf_with_lines(tmp_path / "b.pdf", "EN")
+    b = bk.Book(src, tmp_path / "work", parse_pair("en-vi"))
+    b.work.mkdir()
+    b.paragraphs_file.write_text(json.dumps({"paragraphs": ["p A B"], "pieces": [{
+        "located": True, "shown": "p(A|B)", "formulas": ["p(A|B)"], "standalone": None,
+        "strokes": [[0, 10.0, 20.0, 11.0, 30.0]], "inexact": False, "interrupted": False}]}))
+    calls = []
+
+    class Recording:
+        def render(self, pdf, translations, out_pdf, work, pages=None, erase=None, progress=None):
+            calls.append((erase, progress is not None))
+            pdf_with_lines(out_pdf, "mot hai ba")
+
+    bk.render_with_gaps(b, Recording(), {"p A B": "mot hai ba"}, tmp_path / "out.pdf", None, Recorded())
+    assert calls == [({0: [(10.0, 20.0, 11.0, 30.0)]}, True)]
 
 
 def test_the_worker_prints_at_most_one_update_a_second_for_a_stage():
