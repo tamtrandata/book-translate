@@ -10,11 +10,50 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
+import time
 from pathlib import Path
+from typing import Callable
+
+PROGRESS_INTERVAL = 1.0  # seconds between two progress_update lines of one stage
 
 
-def run(job: dict) -> dict:
+def progress_writer(out, clock: Callable[[], float] = time.monotonic) -> Callable[[dict], None]:
+    """Returns a function that writes BabelDOC's progress events to `out` as one JSON object per line."""
+    last: dict[str, float] = {}
+
+    def emit(event: dict) -> None:
+        kind = event.get("type")
+        if kind not in ("progress_start", "progress_update", "progress_end"):
+            return
+        stage = event.get("stage")
+        now = clock()
+        if kind == "progress_update" and stage in last and now - last[stage] < PROGRESS_INTERVAL:
+            return
+        last[stage] = now
+        row = {k: event.get(k) for k in ("type", "stage", "stage_current", "stage_total")}
+        try:
+            out.write(json.dumps(row) + "\n")
+            out.flush()
+        except OSError:
+            pass  # nobody is reading any more; the build itself does not depend on it
+
+    return emit
+
+
+def take_stdout():
+    """A private stream to the parent's pipe, with fd 1 pointed at stderr.
+
+    Whatever a library prints, and whatever a process BabelDOC spawns inherits, then lands in the stderr
+    file: it cannot mix with the progress lines or hold the pipe open after this process ends.
+    """
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8")  # os.dup gives a non-inheritable descriptor
+    os.dup2(2, 1)
+    return out
+
+
+def run(job: dict, emit: Callable[[dict], None]) -> dict:
     import babeldoc.format.pdf.high_level as high_level
     from babeldoc.docvision.doclayout import DocLayoutModel
     from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
@@ -86,6 +125,7 @@ def run(job: dict) -> dict:
 
     async def go():
         async for event in high_level.async_translate(config):
+            emit(event)
             if event["type"] == "error":
                 raise RuntimeError(str(event["error"]))
             if event["type"] == "finish":
@@ -99,7 +139,7 @@ def run(job: dict) -> dict:
 def main() -> None:
     logging.getLogger().setLevel(logging.WARNING)
     job = json.loads(Path(sys.argv[1]).read_text())
-    out = run(job)
+    out = run(job, progress_writer(take_stdout()))
     Path(job["result"]).write_text(json.dumps(out, ensure_ascii=False))
 
 

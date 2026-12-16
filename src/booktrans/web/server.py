@@ -32,13 +32,14 @@ from ..providers.openrouter import fetch_models
 from ..quote import OverCeiling
 from ..secrets import PROVIDERS_WITH_KEYS, delete_key, get_key, redact, set_key
 from . import connection
-from .jobs import Busy, Job, Jobs
+from .jobs import Busy, Job, Jobs, read_log_file
 from .library import BookRefused, Library, Settings, MAX_PDF_BYTES
 
 STATIC = Path(__file__).parent / "static"
 PAGES_PATTERN = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MODEL_LIST_SECONDS = 600
+MODE_NAMES = {"full": "toàn bộ cuốn", "print": "sách in song ngữ", "side-by-side": "hai trang ngang song ngữ"}
 
 
 class Refused(Exception):
@@ -160,8 +161,10 @@ class App:
         def work(job: Job) -> None:
             job.stage = "Đọc sách"
             book, engine = entry.book, self.engine(entry)
-            bk.ensure_prepared(book, engine, None)
+            bk.ensure_prepared(book, engine, None, job)
+            job.step("Đọc sách · tìm vị trí từng đoạn trên trang")
             review.locations(book, engine)
+            job.step(None)
 
         return self.jobs.start("prepare", entry.id, work)
 
@@ -176,9 +179,12 @@ class App:
         def work(job: Job) -> None:
             book, engine = entry.book, self.engine(entry)
             job.stage = "Dịch"
+            ceiling = "không đặt trần" if s["max_usd"] is None else f"trần ${s['max_usd']:.2f} cho cả cuốn"
+            job.line(f"Bắt đầu dịch · {s['model'].partition(':')[2]} · {MODE_NAMES[formats[0] if formats else 'full']}"
+                     f" · {ceiling}", "head")
             try:
                 result = bk.translate(book, provider, genre=s["genre"], workers=4, max_usd=s["max_usd"],
-                                      progress=job.progress, cancelled=job.cancel.is_set)
+                                      progress=job.progress, cancelled=job.cancel.is_set, log=job)
             except bk.GlossaryNotApproved:
                 raise RuntimeError("Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
             job.result = {"replaced": result.replaced, "total": result.total, "requests": result.requests,
@@ -194,10 +200,19 @@ class App:
                                f"(không phải mức tốn thêm) rồi dịch tiếp; phần đã dịch lấy từ bộ nhớ đệm.")
                 return
             job.stage = "Dựng PDF"
-            outputs = bk.render_outputs(book, engine, entry.out, formats)
+            outputs = bk.render_outputs(book, engine, entry.out, formats, log=job)
             job.result["files"] = sorted(p.name for p in outputs.values())
 
-        return self.jobs.start("translate", entry.id, work)
+        return self.jobs.start("translate", entry.id, work, log_file=entry.book.work / "run-log.txt")
+
+    def run_log(self, entry) -> dict:
+        """The log section 4 shows: of this server's latest reading or translation, else what the last
+        translation run saved in the book's folder."""
+        job = self.jobs.latest(entry.id, ("translate", "prepare"))
+        if job:
+            return job.log_json()
+        return {"job": None, "started": 0, "seq": 0, "live": None,
+                "lines": read_log_file(entry.book.work / "run-log.txt")}
 
     def start_glossary_extract(self, entry, replace: bool) -> Job:
         book = entry.book
@@ -399,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and parts[0] == "connection" and len(parts) == 2 and parts[1] in connection.TESTS:
             return self._json(200, connection.TESTS[parts[1]]())
         if method == "GET" and parts[0] == "jobs" and len(parts) == 2:
-            return self._json(200, app.jobs.get(parts[1]).to_json())
+            return self._json(200, app.jobs.get(parts[1]).to_json(log=True))
         if method == "POST" and parts[0] == "jobs" and len(parts) == 3 and parts[2] == "cancel":
             app.jobs.get(parts[1]).cancel.set()
             return self._json(200, {"ok": True})
@@ -458,6 +473,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, app.quote(entry))
         if key == ("POST", "translate", 1):
             return self._json(200, app.start_translate(entry).to_json())
+        if key == ("GET", "log", 1):
+            return self._json(200, app.run_log(entry))
         if key == ("GET", "glossary", 1):
             g = Glossary.load(entry.book.glossary_file) if entry.book.glossary_file.exists() else None
             return self._json(200, None if g is None else {"approved": g.approved, "kinds": list(KINDS),

@@ -17,6 +17,7 @@ from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudg
 from .providers import make_provider
 from .providers.base import Provider
 from .quote import Quote
+from .runlog import SILENT, RunLog, engine_run, size, READING_STAGES
 from .translate import BookTranslator, Result
 from .trial import TrialColumn, run_trial, write_report
 from .verify import find_overlaps, font_shrinks, leftover_source_lines, missing_translations, strokes_over_text
@@ -60,8 +61,12 @@ class Book:
         return Cache(self.work / "cache.sqlite")
 
 
-def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[str]:
-    paragraphs = engine.extract(book.pdf, book.work, pages)
+def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: RunLog = SILENT) -> list[str]:
+    if log is not SILENT:
+        log.line(f"Đọc sách · BabelDOC · {page_count(book.pdf)} trang", "head")
+    with engine_run(log, "Đọc sách", READING_STAGES) as run:
+        paragraphs = engine.extract(book.pdf, book.work, pages, **run.kwargs)
+    log.line(f"Đọc xong · {len(paragraphs)} đoạn · {run.summary}")
     pieces = engine.read_pieces(book.pdf, paragraphs)
     book.work.mkdir(parents=True, exist_ok=True)
     (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
@@ -69,6 +74,13 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None) -> list[
         {"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs, "pieces": [asdict(p) for p in pieces]},
         ensure_ascii=False))
     return paragraphs
+
+
+def page_count(pdf: Path) -> int:
+    import pymupdf
+
+    with pymupdf.open(pdf) as doc:
+        return len(doc)
 
 
 def fingerprint(pdf: Path) -> str:
@@ -82,14 +94,15 @@ def is_prepared(book: Book) -> bool:
     return book.paragraphs_file.exists() and "pieces" in json.loads(book.paragraphs_file.read_text())
 
 
-def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None) -> list[str]:
+def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: RunLog = SILENT) -> list[str]:
     """Reuse the stored paragraphs only when they came from this PDF's content and the same pages."""
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
         # A file written before pieces were read has none, and its paragraphs know nothing of drawn formulas.
         if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored:
+            log.line(f"Sách đã đọc từ trước · {len(stored['paragraphs'])} đoạn")
             return stored["paragraphs"]
-    return prepare(book, engine, pages)
+    return prepare(book, engine, pages, log)
 
 
 def load_paragraphs(book: Book) -> list[str]:
@@ -159,10 +172,12 @@ def quote(book: Book, provider: Provider, genre: str | None) -> Quote:
 
 
 def translate(book: Book, provider: Provider, *, genre: str | None, workers: int,
-              max_usd: float | None, progress=None, cancelled=lambda: False) -> Result:
+              max_usd: float | None, progress=None, cancelled=lambda: False, log: RunLog = SILENT) -> Result:
     cache = book.cache
-    bt = BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book),
-                        workers=workers, max_usd=max_usd, cancelled=cancelled)
+    glossary = approved_glossary(book)
+    log.line(f"Dùng bảng tên đã duyệt · {len(glossary.entries)} mục" if glossary else "Không có bảng tên cho cuốn này")
+    bt = BookTranslator(provider, cache, book.pair, genre=genre, glossary=glossary,
+                        workers=workers, max_usd=max_usd, cancelled=cancelled, log=log)
     try:
         result = bt.run(load_paragraphs(book), progress, load_pieces(book))
     finally:
@@ -202,13 +217,30 @@ def current_translations(book: Book) -> dict[str, str]:
 
 
 def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, str], mono: Path,
-                      pages: str | None) -> tuple[list[BrokenWord], list[Gap], int]:
+                      pages: str | None, log: RunLog = SILENT) -> tuple[list[BrokenWord], list[Gap], int]:
     """Render `mono`, then re-render up to MAX_NUDGE_PASSES times with wider gaps before words cut at a line end."""
     erase = strokes_to_erase(book, translations)
     extra = {"erase": erase} if erase else {}
-    engine.render(book.pdf, translations, mono, book.work, pages, **extra)
+    builds = 0
+
+    def build(texts: dict[str, str], out: Path) -> None:
+        nonlocal builds
+        builds += 1
+        count = "" if log is SILENT else f" · {page_count(book.pdf)} trang" if pages is None else f" · trang {pages}"
+        log.line(f"Dựng PDF lần {builds} · BabelDOC{count}", "head")
+        with engine_run(log, f"Dựng PDF lần {builds}") as run:
+            engine.render(book.pdf, texts, out, book.work, pages, **extra, **run.kwargs)
+        log.line(f"Dựng lần {builds} xong · {run.summary}")
+        log.step("Dựng PDF · kiểm tra cuối dòng")
+
+    def found(cut: list, stuck: list) -> str:
+        return f"Kiểm tra cuối dòng: {len(cut)} từ bị cắt, {len(stuck)} từ dính"
+
+    build(translations, mono)
     broken, glued = find_line_defects(mono, translations)
     nudge_passes, gapped = 0, []  # gapped: cuts that have a wider gap in the render on disk
+    if not broken or MAX_NUDGE_PASSES == 0:
+        log.line(f"{found(broken, glued)} · giữ bản dựng lần 1")
     while broken and nudge_passes < MAX_NUDGE_PASSES:
         # A gap that cured its cut stays; one that did not is taken out, so a cut that is still listed
         # prints with its ordinary space; every cut not yet tried gets a gap.
@@ -217,36 +249,54 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
         wanted = [c for c in gapped if c.key not in still_cut] + [c for c in broken if c.key not in tried]
         current, placed = nudge(translations, wanted)
         if not placed:
+            log.line(f"{found(broken, glued)} · không còn chỗ nới, giữ bản dựng lần {builds}")
             break
+        if builds == 1:
+            log.line(f"{found(broken, glued)} → dựng lại, nới khoảng trước {len(placed)} từ")
         trial = mono.with_name(mono.name + ".try")
-        engine.render(book.pdf, current, trial, book.work, pages, **extra)
+        build(current, trial)
         trial_broken, trial_glued = find_line_defects(trial, translations)
         # BabelDOC may print two words as one after a nudge; a render is kept only if it has fewer defects,
         # or as many with fewer gaps, and no more glued words.
         before, after = len(broken) + len(glued), len(trial_broken) + len(trial_glued)
         if len(trial_glued) > len(glued) or after > before or (after == before and len(placed) >= len(gapped)):
             trial.unlink()
+            log.line(f"{found(trial_broken, trial_glued)} · không tốt hơn, bỏ bản dựng lần {builds}")
             break
         trial.replace(mono)
         broken, glued, gapped, nudge_passes = trial_broken, trial_glued, placed, nudge_passes + 1
+        log.line(f"{found(broken, glued)} · giữ bản dựng lần {builds}")
     return broken, glued, nudge_passes
 
 
 def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: list[str],
-                   pages: str | None = None) -> dict[str, Path]:
+                   pages: str | None = None, log: RunLog = SILENT) -> dict[str, Path]:
     translations = current_translations(book)
     out_dir.mkdir(parents=True, exist_ok=True)
     mono = book.mono_path(out_dir)
-    broken, glued, nudge_passes = render_with_gaps(book, engine, translations, mono, pages)
+    broken, glued, nudge_passes = render_with_gaps(book, engine, translations, mono, pages, log)
     outputs = {"full": mono}
     original = book.pdf if pages is None else _slice(book, pages)
-    write_layout_report(book, original, mono, translations, broken, glued, nudge_passes)
+    log.step("Dựng PDF · đo bố cục")
+    report = write_layout_report(book, original, mono, translations, broken, glued, nudge_passes)
+    log.line(f"Đo bố cục: {len(report['overlaps'])} chỗ chữ đè chữ · {len(report['cut_off'])} đoạn bị cắt · "
+             f"{len(report['shrunk_over_15_percent'])} đoạn nhỏ hơn 15% · {len(report['source_left'])} dòng còn tiếng gốc")
+
+    def exported(name: str, label: str) -> None:
+        log.line(f"Xuất {label} · {outputs[name].name} · {size(outputs[name].stat().st_size)}")
+
+    exported("full", "bản dịch đầy đủ")
     if "print" in formats:
+        log.step("Dựng PDF · xuất sách in song ngữ")
         outputs["print"] = book.export_path(out_dir, "print")
         export_print(original, mono, outputs["print"])
+        exported("print", "sách in song ngữ")
     if "side-by-side" in formats:
+        log.step("Dựng PDF · xuất hai trang ngang")
         outputs["side-by-side"] = book.export_path(out_dir, "side-by-side")
         export_side_by_side(original, mono, outputs["side-by-side"])
+        exported("side-by-side", "hai trang ngang")
+    log.step(None)
     return outputs
 
 

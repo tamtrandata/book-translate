@@ -49,13 +49,23 @@ def _blocks(pdf):
                     yield number, tuple(b[:4]), " ".join(b[4].split())
 
 
+def _emit(progress, stages):
+    """Sends `stages` (name, total) to `progress` in the shape babeldoc_worker prints: start, one update, end."""
+    for stage, total in stages if progress else ():
+        for kind, current in (("progress_start", 0), ("progress_update", total // 2), ("progress_end", total)):
+            progress({"type": kind, "stage": stage, "stage_current": current, "stage_total": total})
+
+
 class FakeEngine(LayoutEngine):
     renders: list = []
+    read_stages: list = []  # progress events extract sends, as (stage, total)
+    render_stages: list = []  # the same for render
 
     def __init__(self, pair):
         self.pair = pair
 
-    def extract(self, pdf, work, pages=None):
+    def extract(self, pdf, work, pages=None, progress=None):
+        _emit(progress, FakeEngine.read_stages)
         wanted = None if pages is None else {int(x) for part in pages.split(",") for x in
                                               range(int(part.split("-")[0]), int(part.split("-")[-1]) + 1)}
         return [t for n, _, t in _blocks(pdf) if wanted is None or n in wanted]
@@ -64,7 +74,8 @@ class FakeEngine(LayoutEngine):
         places = {t: (n, box) for n, box, t in _blocks(pdf)}
         return [places.get(p) for p in paragraphs]
 
-    def render(self, pdf, translations, out_pdf, work, pages=None):
+    def render(self, pdf, translations, out_pdf, work, pages=None, progress=None):
+        _emit(progress, FakeEngine.render_stages)
         FakeEngine.renders.append(pages)
         wanted = None if pages is None else {int(pages)}
         with pymupdf.open() as doc:

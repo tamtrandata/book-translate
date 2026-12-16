@@ -67,3 +67,28 @@ def test_one_edited_paragraph_rebuilds_only_its_page_with_the_real_engine(standi
     with pymupdf.open(out["print"]) as d:  # the bilingual file was rebuilt from the changed translation
         assert any("Thử sửa tay một đoạn" in " ".join(p.get_text().split()) for p in d)
     assert len(pymupdf.open(out["full"])[2].get_images()) == len(pymupdf.open(FIXTURE)[2].get_images())
+
+
+def test_babeldoc_reports_each_of_its_stages_while_it_reads_and_builds(tmp_path):
+    """Approved plan DISS-26: the run log counts BabelDOC's sub-steps live, so BabelDOC's own events must come
+    out of the worker process. The eleven names are the stages BabelDOC 0.8.2 runs with booktrans's settings."""
+    from pathlib import Path
+
+    stages = {
+        "Parse PDF and Create Intermediate Representation", "DetectScannedFile", "Parse Page Layout",
+        "Parse Paragraphs", "Parse Formulas and Styles", "Translate Paragraphs", "Typesetting", "Add Fonts",
+        "Generate drawing instructions", "Subset font", "Save PDF",
+    }
+    engine = BabelDocEngine(parse_pair("en-vi"))
+    pdf = Path(FIXTURE).resolve()
+    reading, building = [], []
+    paragraphs = engine.extract(pdf, tmp_path / "work", progress=reading.append)
+    assert len(paragraphs) >= 5
+    assert "Translate Paragraphs" in {e["stage"] for e in reading if e["type"] == "progress_end"}
+
+    out = tmp_path / "out.pdf"
+    engine.render(pdf, {p: p for p in paragraphs}, out, tmp_path / "work", progress=building.append)
+    assert {e["stage"] for e in building if e["type"] == "progress_start"} == stages
+    assert {e["stage"] for e in building if e["type"] == "progress_end"} == stages
+    with pymupdf.open(out) as d:
+        assert len(d) == 3

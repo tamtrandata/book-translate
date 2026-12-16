@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Callable
+
+Progress = Callable[[dict], None]  # receives the engine's progress events while a call runs
 
 from ..paragraphs import Piece
 
@@ -19,12 +22,14 @@ class LayoutEngine(ABC):
     version: str
 
     @abstractmethod
-    def extract(self, pdf: Path, work: Path, pages: str | None = None) -> list[str]:
+    def extract(self, pdf: Path, work: Path, pages: str | None = None,
+                progress: Progress | None = None) -> list[str]:
         """Paragraph texts in reading order, exactly as the engine will ask for their translation."""
 
     @abstractmethod
     def render(self, pdf: Path, translations: dict[str, str], out_pdf: Path, work: Path,
-               pages: str | None = None, erase: dict[int, list[tuple[float, float, float, float]]] | None = None) -> None:
+               pages: str | None = None, erase: dict[int, list[tuple[float, float, float, float]]] | None = None,
+               progress: Progress | None = None) -> None:
         """Rebuild the pages with each paragraph replaced by its translation (keyed by source text).
 
         `erase` lists drawn strokes (page from 0 -> boxes) to take off the pages first; the engine reads a copy.

@@ -54,6 +54,10 @@ table, and enters API keys (stored outside the project, never shown again) with 
 The review screen puts the original page beside the translated page, marks the paragraphs the checks flagged,
 lets you edit one paragraph and rebuilds only that page into the finished PDF and the bilingual file. Books live in
 `~/Library/Application Support/booktrans/library` (`BOOKTRANS_HOME` moves it). Only one job runs at a time.
+While a book is read or translated, section "4. Dịch" shows a scrolling log ("Nhật ký") of the steps: translation
+milestones and flagged paragraphs, each BabelDOC build with a live count of its current sub-step, the line-end checks
+and the exported files. The log of the last translation is saved as `work/run-log.txt` in the book's folder, so it is
+still shown after the server restarts; the next translation replaces it.
 The page and its Vietnamese labels are static files in `src/booktrans/web`; the server uses only the standard library.
 
 Models: `deepseek:deepseek-flash`, `deepseek:deepseek-v4-pro` (DeepSeek charges half outside 8-11h and 13-17h Vietnam time on weekdays and all weekend; `--offpeak` waits until the full-price window ends), `openrouter:<id>` (`booktrans models openrouter`), `claude:sonnet` / `claude:opus` through the

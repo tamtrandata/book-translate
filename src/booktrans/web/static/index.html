@@ -55,6 +55,19 @@ th{background:#f0eee9}
 .legend{display:inline-flex;gap:12px;flex-wrap:wrap;font-size:13px}
 .legend i{display:inline-block;width:18px;height:14px;border-radius:3px;border:1px solid;vertical-align:-2px;margin-right:5px}
 .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.runlog{margin-top:10px}
+.runlog[hidden]{display:none}
+.loghead{display:flex;gap:10px;align-items:center;min-height:26px;margin-bottom:4px;font-size:13px;color:var(--muted)}
+.loghead b{color:var(--ink);font-weight:600}
+.newest{margin-left:auto;font:inherit;padding:2px 10px;border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--accent);cursor:pointer}
+.newest[hidden]{display:none}
+.log{border:1px solid var(--line);border-radius:6px;background:#fbfaf8;font:13px/20px ui-monospace,SFMono-Regular,Menlo,monospace;padding:6px 10px;overflow-y:auto;max-height:calc(12 * 20px + 14px)}
+.ln{display:grid;grid-template-columns:64px 1fr;gap:8px}
+.ln[hidden]{display:none}
+.ln .t{color:#8a9099}
+.ln .x{overflow-wrap:anywhere}
+.ln.head .x{font-weight:600}
+.ln.warn .x{color:var(--warn)} .ln.error .x{color:var(--bad)} .ln.ok .x{color:var(--ok)} .ln.live .x{color:var(--accent)}
 @media (max-width:800px){.pages{grid-template-columns:1fr}}
 </style>
 </head>
@@ -109,6 +122,7 @@ function watch(jobId){
     try{
       const j = await api("GET","jobs/"+jobId);
       showJob(j);
+      if (j.kind==="translate" || j.kind==="prepare") paintLog(j.book, j.log);
       if (j.state!=="running"){ clearInterval(S.poll); S.poll=null; S.state = await api("GET","state"); draw(); showJob(j); }
     }catch(e){ clearInterval(S.poll); S.poll=null; }
   },1000);
@@ -117,14 +131,30 @@ function showJob(j){
   const box = document.getElementById("job-"+j.kind); if (!box) return;
   box.replaceChildren(jobView(j));
 }
+function duration(seconds){
+  const s = Math.floor(seconds);
+  return s>=60 ? `${Math.floor(s/60)} phút ${s%60} giây` : `${s} giây`;
+}
+// What the status line says and how full its bar is (null: no bar). Reading and translating follow the step
+// that is running; the other jobs count paragraphs.
+function jobStatus(j){
+  const pct = (done,total) => total ? Math.round(100*done/total) : 0;
+  const count = j.total ? ` — ${j.done}/${j.total} đoạn (${pct(j.done,j.total)}%)` : "";
+  if (j.kind!=="translate" && j.kind!=="prepare") return [`${j.stage}${count} · ${j.seconds}s`, pct(j.done,j.total)];
+  const time = duration(j.seconds);
+  if (j.state==="done") return [time, null];
+  if (j.state!=="running") return [`${j.stage} · ${time}`, null];
+  if (j.step) return [`${j.step.text} · ${time}`, j.step.total ? pct(j.step.done,j.step.total) : null];
+  if (j.stage==="Dịch") return [`Dịch${count} · ${time}`, pct(j.done,j.total)];
+  return [`${j.stage} · ${time}`, null];
+}
 function jobView(j){
-  const pct = j.total ? Math.round(100*j.done/j.total) : 0;
   const names = {running:"Đang chạy",done:"Xong",error:"Lỗi",stopped:"Đã dừng",cancelled:"Đã dừng"};
   const cls = j.state==="done"?"ok":(j.state==="running"?"":"bad");
-  const out = [el("div",{},el("span",{class:"badge "+(j.state==="done"?"ok":j.state==="running"?"":"bad")},names[j.state]||j.state)," ",j.stage,
-      j.total?` — ${j.done}/${j.total} đoạn (${pct}%)`:"", ` · ${j.seconds}s`)];
+  const [text, pct] = jobStatus(j);
+  const out = [el("div",{},el("span",{class:"badge "+(j.state==="done"?"ok":j.state==="running"?"":"bad")},names[j.state]||j.state)," ",text)];
   if (j.state==="running"){
-    out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
+    if (pct!==null) out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
     // Only the translating stage reads the stop flag; at other stages the button would promise a stop that does not come.
     if (j.kind==="translate" && j.stage==="Dịch") out.push(el("button",{class:"btn danger",onclick:()=>api("POST","jobs/"+j.id+"/cancel",{})},"Dừng"));
   }
@@ -134,6 +164,56 @@ function jobView(j){
     out.push(msg(`Đã thay ${r.replaced}/${r.total} đoạn · ${r.requests} yêu cầu, ${r.cache_hits} lấy từ bộ nhớ đệm · lần này ${usd(r.cost_usd)}, cả cuốn ${usd(r.book_cost_usd)} · ${r.flagged} đoạn bị đánh dấu.`,"ok"));
   }
   return el("div",{},out);
+}
+
+/* ---------- Nhật ký ---------- */
+// One box for the whole session, updated in place: a box rebuilt on each poll would lose the reader's scroll position.
+const LOG = (()=>{
+  const count = el("span");
+  const newest = el("button",{class:"newest",type:"button",hidden:true},"↓ Mới nhất");
+  const lines = el("div");
+  const liveTime = el("span",{class:"t"}), liveText = el("span",{class:"x"});
+  const live = el("div",{class:"ln live",hidden:true},liveTime,liveText);
+  const box = el("div",{class:"log"},lines,live);
+  const node = el("div",{class:"runlog",hidden:true},el("div",{class:"loghead"},el("b",{},"Nhật ký"),count,newest),box);
+  const L = {node, box, book:null, job:undefined, started:-1, seq:-1, follow:true, top:0};
+  const atBottom = () => box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+  const toBottom = () => { box.scrollTop = box.scrollHeight; };
+  box.addEventListener("scroll", ()=>{
+    if (!box.clientHeight) return;
+    L.follow = atBottom(); L.top = box.scrollTop; newest.hidden = L.follow;
+  });
+  newest.addEventListener("click", ()=>{ L.follow = true; newest.hidden = true; toBottom(); });
+  const row = l => el("div",{class:"ln "+l.level,"data-n":l.n},el("span",{class:"t"},l.time),el("span",{class:"x"},l.text));
+  L.clear = bookId => {
+    Object.assign(L,{book:bookId, job:undefined, started:-1, seq:-1, follow:true, top:0});
+    lines.replaceChildren(); live.hidden = true; newest.hidden = true; node.hidden = true;
+  };
+  L.paint = data => {
+    if (data.started < L.started || (data.job===L.job && data.seq < L.seq)) return;  // an older answer arrived late
+    if (data.job!==L.job){ lines.replaceChildren(); L.follow = true; newest.hidden = true; }
+    Object.assign(L,{job:data.job, started:data.started, seq:data.seq});
+    // Line 0 stands for the lines dropped from the top; its count changes, so it is drawn again each time.
+    const numbered = data.lines.filter(l=>l.n>0), first = numbered.length ? numbered[0].n : 0;
+    for (const e of [...lines.children]) if (e.dataset.n==="0" || Number(e.dataset.n)<first) e.remove();
+    const last = lines.lastElementChild ? Number(lines.lastElementChild.dataset.n) : 0;
+    for (const l of numbered) if (l.n>last) lines.append(row(l));
+    if (data.lines.length && data.lines[0].n===0) lines.prepend(row(data.lines[0]));
+    live.hidden = !data.live;
+    if (data.live){ liveTime.textContent = data.live.time; liveText.textContent = data.live.text; }
+    const n = lines.children.length + (data.live?1:0);
+    count.textContent = `${n} dòng`;
+    node.hidden = !n;
+    if (L.follow) toBottom();
+  };
+  // A detached element forgets its scroll position, so it is put back after the page is drawn again.
+  L.restore = () => { if (L.follow) toBottom(); else box.scrollTop = L.top; };
+  return L;
+})();
+function paintLog(bookId, data){
+  if (!data || bookId!==S.book) return;
+  if (LOG.book!==bookId) LOG.clear(bookId);
+  LOG.paint(data);
 }
 
 function draw(){
@@ -148,6 +228,10 @@ function draw(){
   const views = {books:vBooks,translate:vTranslate,trial:vTrial,glossary:vGlossary,review:vReview,export:vExport,keys:vKeys};
   main.append(views[S.tab]());
   const j = b && b.job; if (j) showJob(j);
+  if (b && S.tab==="translate"){
+    LOG.restore();
+    api("GET",`books/${b.id}/log`).then(data=>paintLog(b.id,data)).catch(()=>{});
+  }
 }
 
 /* ---------- Sách ---------- */
@@ -210,6 +294,7 @@ function modelPicker(initial, onchange){
 
 function vTranslate(){
   const b = cur(); const s = b.settings; const root = el("div");
+  if (LOG.book!==b.id) LOG.clear(b.id);
   const save = async patch=>{ Object.assign(s,patch); await api("PUT",`books/${b.id}/settings`,patch); };
   const mode = ["full","bilingual"].map(v=>el("label",{},el("input",{type:"radio",name:"mode",value:v,checked:s.mode===v,onchange:async()=>{await save({mode:v});draw();}}),
     v==="full"?"Dịch toàn bộ cuốn sách sang ngôn ngữ mới":"Song ngữ từng trang (gốc và bản dịch)"));
@@ -247,7 +332,7 @@ function vTranslate(){
     el("div",{class:"card"},el("h2",{},"4. Dịch"),
       b.prepared||!reading?null:msg("Đang đọc sách, vui lòng chờ..."),
       b.glossary&&!b.glossary.approved?msg("Bảng tên đang chờ duyệt: mở mục Bảng tên và bấm Duyệt trước khi dịch.","bad"):null,
-      el("div",{class:"row"},go),el("div",{id:"job-translate"}),el("div",{id:"job-prepare"})),
+      el("div",{class:"row"},go),el("div",{id:"job-translate"}),el("div",{id:"job-prepare"}),LOG.node),
     layoutReport(b));
   return root;
 }

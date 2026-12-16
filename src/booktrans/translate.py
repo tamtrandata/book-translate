@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
@@ -16,9 +18,30 @@ from .paragraphs import Piece, Unit, group, keep_as_is, split_translation
 from .placeholders import strip_placeholders
 from .providers.base import Provider, ProviderError, ProviderRefused, ProviderRejected
 from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
+from .runlog import SILENT, RunLog, duration
 
 MAX_CONSECUTIVE_FAILURES = 5
+MAX_FLAG_LINES = 20  # flagged paragraphs named one by one in the run log; the rest are counted in one line
+MAX_PROVIDER_ERROR_LINES = 5
 FATAL_KINDS = ("placeholders", "empty")  # a translation with these cannot be placed on the page
+
+
+def _issue_words(issue: Issue) -> str:
+    """An issue in the owner's language, for the run log."""
+    after_colon = issue.detail.partition(": ")[2]
+    if issue.kind == "numbers":
+        return f"mất số {after_colon}"
+    if issue.kind == "formulas":
+        named = issue.detail.partition(": check ")[2]
+        return f"kiểm tra công thức {named}" if named else f"công thức bị mất hoặc đổi: {after_colon}"
+    if issue.kind == "length":
+        ratio = re.search(r"\d+\.\d+", issue.detail)
+        return f"độ dài lạ ({ratio.group(0).replace('.', ',')})" if ratio else "độ dài lạ"
+    if issue.kind == "terms":
+        terms = re.fullmatch(r"(['\"])(.*)\1 should be (['\"])(.*)\3", issue.detail)
+        return f"thuật ngữ “{terms.group(2)}” phải dịch là “{terms.group(4)}”" if terms else "sai thuật ngữ"
+    return {"placeholders": "công thức hoặc định dạng bị đổi", "untranslated": "còn câu chưa dịch",
+            "empty": "bản dịch trống", "blanked": "xóa một chữ cái đứng riêng"}.get(issue.kind, issue.detail)
 
 
 @dataclass
@@ -69,9 +92,11 @@ class Request:
 class BookTranslator:
     def __init__(self, provider: Provider, cache: Cache, pair: Pair, *, genre: str | None = None,
                  glossary: Glossary | None = None, workers: int = 4, max_usd: float | None = None,
-                 cancelled: Callable[[], bool] = lambda: False):
+                 cancelled: Callable[[], bool] = lambda: False, log: RunLog = SILENT):
         self.provider, self.cache, self.pair = provider, cache, pair
         self.cancelled = cancelled
+        self.log = log
+        self._flag_lines = self._provider_errors = 0
         self.genre, self.glossary, self.workers, self.max_usd = genre, glossary, workers, max_usd
         self._lock = threading.Lock()
         self._free = False
@@ -124,7 +149,11 @@ class BookTranslator:
         if self.max_usd is not None and quote.usd > 0 and spent + quote.usd > self.max_usd:
             raise OverCeiling(quote, self.max_usd, spent)
         result = Result(total=len(paragraphs), spent_before_usd=spent)
-        state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": ""}
+        state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": "", "milestone": 0}
+        started = time.monotonic()
+        self._flag_lines = self._provider_errors = 0
+        self.log.line(f"Cần dịch {quote.requests + quote.cached} đoạn · {quote.cached} đoạn có sẵn trong bộ nhớ đệm"
+                      f" · đã tốn trước ${spent:.4f}")
 
         # BabelDOC asks for a translation by source text only, so every lone "A" gets one answer.
         # When any "A" is a drop cap the answer must be the blank, or it would be drawn over its paragraph.
@@ -137,7 +166,7 @@ class BookTranslator:
                     if source not in dropcap_letters:
                         result.translations[source] = source
                     else:
-                        result.flags.append(Flag(source, "", [Issue(
+                        self._flag(result, Flag(source, "", [Issue(
                             "blanked", "warn", "a lone letter that is a drop cap elsewhere in the book: "
                             "BabelDOC maps text to one answer, so this one is erased too")], False))
                     result.total -= 1  # nothing to translate, so it does not count toward the ratio
@@ -164,6 +193,9 @@ class BookTranslator:
             except ProviderError as exc:
                 with self._lock:
                     state["last_error"] = str(exc)
+                    self._provider_errors += 1
+                    if self._provider_errors <= MAX_PROVIDER_ERROR_LINES:
+                        self.log.line(f"⚠ Lỗi nhà cung cấp: {exc}", "error")
                     # A refused paragraph says nothing about the next one once the provider has answered;
                     # before that it may be a wrong model name, so it counts like any other failure.
                     if not (isinstance(exc, ProviderRefused) and state["answered"]):
@@ -177,12 +209,32 @@ class BookTranslator:
                 state["done"] += 1
                 if progress:
                     progress(state["done"], len(units))
+                self._milestone(state, len(units), result, time.monotonic() - started)
 
         pool = ThreadPoolExecutor(max_workers=self.workers)
         try:
-            list(pool.map(work, range(len(units))))
+            try:
+                list(pool.map(work, range(len(units))))
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
+            self._flag_inexact_formulas(paragraphs, pieces, result)
         finally:
-            pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
+            # After the formula flags, which count toward the lines left unnamed.
+            if self._flag_lines > MAX_FLAG_LINES:
+                self.log.line(f"… và {self._flag_lines - MAX_FLAG_LINES} đoạn khác bị đánh dấu, xem mục Duyệt", "warn")
+            if self._provider_errors > MAX_PROVIDER_ERROR_LINES:
+                self.log.line(f"… và {self._provider_errors - MAX_PROVIDER_ERROR_LINES} lỗi nhà cung cấp khác", "error")
+        if state["fatal"] is not None:
+            raise state["fatal"]
+        if state["last_error"] and not state["answered"] and not result.cache_hits:
+            raise ProviderError(f"the provider answered nothing: {state['last_error']}")
+        if not (result.cancelled or result.stopped_by_ceiling):
+            self.log.line(f"Dịch xong · thay {result.replaced}/{result.total} đoạn · {result.requests} yêu cầu"
+                          f" · ${result.cost_usd:.4f} · {len(result.flags)} đoạn bị đánh dấu"
+                          f" · {duration(time.monotonic() - started)}", "ok")
+        return result
+
+    def _flag_inexact_formulas(self, paragraphs: list[str], pieces: list[Piece | None] | None, result: Result) -> None:
         for i, piece in enumerate(pieces or []):
             # A bracket that had to move past a placeholder: the model copied the formula as shown, which is
             # not exactly as printed, so no formulas check can see it.
@@ -193,14 +245,29 @@ class BookTranslator:
                 # One flag per source: the review screen keeps only the last one it reads.
                 flag = next((f for f in result.flags if f.source == source), None)
                 if flag is None:
-                    result.flags.append(Flag(source, result.translations[source], [warning], False))
+                    self._flag(result, Flag(source, result.translations[source], [warning], False))
                 elif warning not in flag.issues:
                     flag.issues.append(warning)
-        if state["fatal"] is not None:
-            raise state["fatal"]
-        if state["last_error"] and not state["answered"] and not result.cache_hits:
-            raise ProviderError(f"the provider answered nothing: {state['last_error']}")
-        return result
+
+    def _milestone(self, state: dict, units: int, result: Result, elapsed: float) -> None:
+        """One log line each time another tenth of the units is behind. Called with the lock held."""
+        tenth = state["done"] * 10 // units
+        if tenth <= state["milestone"] or tenth >= 10 or result.stopped_by_ceiling or state["fatal"] is not None:
+            return
+        state["milestone"] = tenth
+        left = elapsed * (units - state["done"]) / state["done"]
+        eta = f"còn ~{round(left / 60)} phút" if left >= 60 else "còn dưới 1 phút"
+        self.log.line(f"Dịch {tenth * 10}% · {state['done']}/{units} đoạn · ${result.cost_usd:.4f}"
+                      f" · {len(result.flags)} đoạn bị đánh dấu · {eta}")
+
+    def _flag(self, result: Result, flag: Flag) -> None:
+        """Record a paragraph the checks marked. Called with the lock held."""
+        result.flags.append(flag)
+        self._flag_lines += 1
+        if self._flag_lines <= MAX_FLAG_LINES:
+            excerpt = " ".join(strip_placeholders(flag.source).split())
+            excerpt = excerpt[:60].rstrip() + "…" if len(excerpt) > 60 else excerpt
+            self.log.line(f"⚠ Đánh dấu: {'; '.join(_issue_words(i) for i in flag.issues)} — “{excerpt}”", "warn")
 
     def _call(self, system: str, user: str, result: Result) -> tuple[str, int, int]:
         with self._lock:
@@ -278,5 +345,5 @@ class BookTranslator:
                 result.translations[source] = translated
                 result.replaced += 1
             if issues:
-                result.flags.append(Flag(source, translated, issues, keep_source))
+                self._flag(result, Flag(source, translated, issues, keep_source))
         return keep_source
