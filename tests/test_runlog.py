@@ -229,6 +229,16 @@ def test_a_milestone_is_logged_at_each_tenth_of_the_paragraphs(standin, tmp_path
     assert all(t.endswith(" · còn dưới 1 phút") for t in milestones)
 
 
+def test_the_start_line_and_the_milestones_count_the_same_paragraphs(standin, tmp_path):
+    """Approved preview of DISS-26 shows one total in both. Page numbers are kept as they are and never sent."""
+    log = Recorded()
+    sentences = [f"Alice opened door {n} and looked into the long low hall." for n in range(1, 9)]
+    translator(standin, tmp_path, log).run([*sentences, "12", "13"])
+    assert log.texts()[0].startswith("Cần dịch 10 đoạn · ")
+    milestones = [t for t in log.texts() if re.match(r"Dịch \d+%", t)]
+    assert milestones and all("/10 đoạn · " in t for t in milestones)
+
+
 def test_a_flagged_paragraph_is_named_with_its_fault_in_vietnamese(standin, tmp_path):
     standin.drop_digits_until_retry = standin.never_fix = True
     log = Recorded()
@@ -278,7 +288,7 @@ def line_checks(tmp_path, engine, text) -> list[str]:
 
     log = Recorded()
     bk.render_outputs(b, Reporting(), tmp_path / "out", [], log=log)
-    return [t for t in log.texts() if t.startswith(("Dựng PDF lần", "Kiểm tra cuối dòng"))]
+    return [t for t in log.texts() if t.startswith(("Dựng PDF lần", "Kiểm tra cuối dòng", "→ dựng lại"))]
 
 
 def test_a_rebuild_that_cures_the_cut_is_logged_as_kept(tmp_path):
@@ -296,6 +306,18 @@ def test_a_rebuild_that_is_no_better_is_logged_as_dropped(tmp_path):
         "Kiểm tra cuối dòng: 1 từ bị cắt, 0 từ dính → dựng lại, nới khoảng trước 1 từ",
         "Dựng PDF lần 2 · BabelDOC · 1 trang",
         "Kiểm tra cuối dòng: 1 từ bị cắt, 0 từ dính · không tốt hơn, bỏ bản dựng lần 2",
+    ]
+
+
+def test_each_rebuild_is_preceded_by_the_reason_for_it(tmp_path):
+    assert line_checks(tmp_path, CuttingEngine(), "mot hai ba thay bon nam sau sau sau quen cuoi") == [
+        "Dựng PDF lần 1 · BabelDOC · 1 trang",
+        "Kiểm tra cuối dòng: 2 từ bị cắt, 0 từ dính → dựng lại, nới khoảng trước 2 từ",
+        "Dựng PDF lần 2 · BabelDOC · 1 trang",
+        "Kiểm tra cuối dòng: 1 từ bị cắt, 0 từ dính · giữ bản dựng lần 2",
+        "→ dựng lại, nới khoảng trước 1 từ",
+        "Dựng PDF lần 3 · BabelDOC · 1 trang",
+        "Kiểm tra cuối dòng: 1 từ bị cắt, 0 từ dính · giữ bản dựng lần 3",
     ]
 
 

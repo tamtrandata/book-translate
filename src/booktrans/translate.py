@@ -152,7 +152,7 @@ class BookTranslator:
         state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": "", "milestone": 0}
         started = time.monotonic()
         self._flag_lines = self._provider_errors = 0
-        self.log.line(f"Cần dịch {quote.requests + quote.cached} đoạn · {quote.cached} đoạn có sẵn trong bộ nhớ đệm"
+        self.log.line(f"Cần dịch {len(units)} đoạn · {quote.cached} đoạn có sẵn trong bộ nhớ đệm"
                       f" · đã tốn trước ${spent:.4f}")
 
         # BabelDOC asks for a translation by source text only, so every lone "A" gets one answer.

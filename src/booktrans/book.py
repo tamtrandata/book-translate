@@ -251,8 +251,8 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
         if not placed:
             log.line(f"{found(broken, glued)} · không còn chỗ nới, giữ bản dựng lần {builds}")
             break
-        if builds == 1:
-            log.line(f"{found(broken, glued)} → dựng lại, nới khoảng trước {len(placed)} từ")
+        counts = f"{found(broken, glued)} " if builds == 1 else ""  # a later build's counts are in the line that kept it
+        log.line(f"{counts}→ dựng lại, nới khoảng trước {len(placed)} từ")
         trial = mono.with_name(mono.name + ".try")
         build(current, trial)
         trial_broken, trial_glued = find_line_defects(trial, translations)
