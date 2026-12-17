@@ -212,29 +212,31 @@ def _draw(page: pymupdf.Page, plan: _Plan, fontfile: str) -> None:
                      rotate=plan.label.angle, color=tuple(v / 255 for v in plan.ink))
 
 
-def _wipe_pad(px: _Pixels, label: Label, background, pad: float, at_start: bool) -> float:
-    """How far the wipe may reach beyond one end of the label: `pad`, or less where a mark of its own, such as a
-    legend's swatch, begins closer. Ink that runs on from the box's edge is the label's own and is wiped."""
-    x0, y0, x1, y1 = label.box
-    low = at_start == (label.angle in (0, 270))  # this end is the box's smaller coordinate
-    upright = label.angle in (90, 270)
-    edge = (y0 if low else y1) if upright else (x0 if low else x1)
-    sign = -1 if low else 1
+def _wipe_area(px: _Pixels, label: Label, background, pad: float) -> Box:
+    """The label's box grown by `pad` on each side, or by less where a mark of its own, such as a legend's swatch or a
+    rule under the words, begins closer. Ink that runs on from the box's edge is the label's own and is wiped."""
+    box = label.box
     step = 1 / ZOOM
-    allowed = pad
-    for f in (0.2, 0.35, 0.5, 0.65, 0.8):
-        seen_background = False
-        for k in range(int(pad * ZOOM) + 2):
-            at = edge + sign * (k + 0.5) * step
-            colour = px.at(x0 + f * (x1 - x0), at) if upright else px.at(at, y0 + f * (y1 - y0))
-            if colour is None:
-                break
-            if _distance(colour, background) <= MARK:
-                seen_background = True
-            elif seen_background:
-                allowed = min(allowed, k * step)
-                break
-    return allowed
+    area = []
+    for side, edge in enumerate(box):
+        sign = -1 if side < 2 else 1
+        lo, hi = (box[1], box[3]) if side % 2 == 0 else (box[0], box[2])
+        allowed = pad
+        for f in (0.2, 0.35, 0.5, 0.65, 0.8):
+            seen_background = False
+            for k in range(int(pad * ZOOM) + 2):
+                at = edge + sign * (k + 0.5) * step
+                along = lo + f * (hi - lo)
+                colour = px.at(at, along) if side % 2 == 0 else px.at(along, at)
+                if colour is None:
+                    break
+                if _distance(colour, background) <= MARK:
+                    seen_background = True
+                elif seen_background:
+                    allowed = min(allowed, k * step)
+                    break
+        area.append(edge + sign * allowed)
+    return tuple(area)
 
 
 def _fit_rows(plans: list[_Plan], widths: dict[int, float]) -> tuple[list[_Plan], list[_Plan]]:
@@ -298,11 +300,7 @@ def _paint_figure(page: pymupdf.Page, figure: Figure, translations: dict[str, st
             plans = [p for p in plans if p is not clash]
     # Every label is wiped before any text goes down, or a later wipe would take off an earlier label's text.
     for plan in placed:
-        pad = _pad(plan.cross)
-        start, end = (_wipe_pad(px, plan.label, plan.background, pad, at) for at in (True, False))
-        x0, y0, x1, y1 = plan.label.box
-        area = {0: (x0 - start, y0 - pad, x1 + end, y1 + pad), 180: (x0 - end, y0 - pad, x1 + start, y1 + pad),
-                90: (x0 - pad, y0 - end, x1 + pad, y1 + start), 270: (x0 - pad, y0 - start, x1 + pad, y1 + end)}[plan.label.angle]
+        area = _wipe_area(px, plan.label, plan.background, _pad(plan.cross))
         page.draw_rect(pymupdf.Rect(area), color=None, fill=tuple(v / 255 for v in plan.background), overlay=True)
     for plan in placed:
         _draw(page, plan, fontfile)

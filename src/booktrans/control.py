@@ -7,7 +7,7 @@ import signal
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Callable, Iterator, TypeVar
 
 T = TypeVar("T")
@@ -122,16 +122,23 @@ class RunControl:
             self._end()
             return True
 
-    def publish(self, commit: Callable[[], None]) -> None:
+    def publish(self, commit: Callable[[], None], reading: Callable[[], AbstractContextManager] = nullcontext) -> None:
         """Put the run's result in place with `commit`, unless a stop came first; a pause is waited out first.
 
         One step under the lock the presses take, so a stop either keeps the old result or is refused. `commit`
-        must be short, such as renaming finished files.
+        must be short, such as renaming finished files. `reading` is held around it, so that whoever reads the
+        result under that lock sees all of the old one or all of the new.
         """
-        with self._cond:
+        while True:
             self.checkpoint()
-            self._published = True
-            commit()
+            # `reading` before the presses' lock, the order of a request that holds it and asks for this run's
+            # state; and never held through a pause, or that request would wait for the pause to end.
+            with reading(), self._cond:
+                if self._paused:
+                    continue
+                self.checkpoint()
+                self._published = True
+                return commit()
 
     def close(self) -> None:
         with self._cond:

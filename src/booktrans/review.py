@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
+from typing import Callable
 
 import pymupdf
 
@@ -232,7 +234,8 @@ def save_edit(book: bk.Book, source: str, text: str) -> list[dict]:
 
 
 def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
-                 control: RunControl | None = None) -> dict[str, Path]:
+                 control: RunControl | None = None,
+                 reading: Callable[[], AbstractContextManager] = nullcontext) -> dict[str, Path]:
     """Build page `page` again from the current translations, put it into the full translation in place,
     and rebuild the bilingual files that already exist from the changed PDF."""
     mono = book.mono_path(out_dir)
@@ -251,7 +254,7 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     # Published outside the PyMuPDF lock: the wait for that lock can be long, and a stop during it must win.
     try:
         if control:
-            control.publish(lambda: spliced.replace(mono))
+            control.publish(lambda: spliced.replace(mono), reading)
         else:
             spliced.replace(mono)
     finally:

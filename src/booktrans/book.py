@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from contextlib import AbstractContextManager, nullcontext
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -184,12 +185,27 @@ def approved_glossary(book: Book) -> Glossary | None:
     return g
 
 
-def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT,
-                 control: RunControl | None = None) -> list[figs.Figure]:
-    """The book's pictures with the words OCR finds in them; read once per PDF and page choice, then taken from ocr.json."""
+@dataclass(frozen=True)
+class FigureLookup:
+    pdf: str
+    pages: list[int]
+    found: list[figs.Figure] | None  # None: OCR has not read these pages of this PDF
+
+
+def look_up_figures(book: Book, pages: str | None = None) -> FigureLookup:
     numbers = page_numbers(pages, page_count(book.pdf))
     pdf = fingerprint(book.pdf)
-    found = figs.load(book.work, pdf, book.pair.src, numbers)
+    return FigureLookup(pdf, numbers, figs.load(book.work, pdf, book.pair.src, numbers))
+
+
+def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT, control: RunControl | None = None,
+                 lookup: FigureLookup | None = None) -> list[figs.Figure]:
+    """The book's pictures with the words OCR finds in them; read once per PDF and page choice, then taken from ocr.json.
+
+    `lookup` is the caller's own look at ocr.json for these pages, when it has already taken one.
+    """
+    lookup = lookup or look_up_figures(book, pages)
+    pdf, numbers, found = lookup.pdf, lookup.pages, lookup.found
     if found is None:
         def progress(done: int, total: int) -> None:
             log.step(f"Đọc chữ trong hình · trang {done}/{total}", done, total)
@@ -203,11 +219,6 @@ def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT,
         figs.save(book.work, pdf, book.pair.src, numbers, found)
     log.line(f"Đọc chữ trong hình · {len(found)} hình · {sum(len(f.labels) for f in found)} nhãn")
     return found
-
-
-def stored_figures(book: Book) -> list[figs.Figure] | None:
-    """What `read_figures` would return for the whole book without running OCR, or None."""
-    return figs.load(book.work, fingerprint(book.pdf), book.pair.src, page_numbers(None, page_count(book.pdf)))
 
 
 def quote(book: Book, provider: Provider, genre: str | None, figures: list[figs.Figure] | None = None) -> Quote:
@@ -371,8 +382,9 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
 
 
 def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: list[str],
-                   pages: str | None = None, log: RunLog = SILENT,
-                   control: RunControl | None = None) -> dict[str, Path]:
+                   pages: str | None = None, log: RunLog = SILENT, control: RunControl | None = None,
+                   reading: Callable[[], AbstractContextManager] = nullcontext) -> dict[str, Path]:
+    """`reading` is the lock that readers of the book's outputs hold; the finished files are put in place under it."""
     check = control.checkpoint if control else lambda: None
     if control:
         engine.control = control
@@ -424,7 +436,7 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
             if figure_text is None:
                 book.figure_text_file.unlink(missing_ok=True)
 
-        control.publish(put_in_place) if control else put_in_place()
+        control.publish(put_in_place, reading) if control else put_in_place()
     finally:
         for made in [*staged.values(), built.with_name(built.name + ".try")]:
             made.unlink(missing_ok=True)

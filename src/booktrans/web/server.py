@@ -209,28 +209,36 @@ class App:
             raise Refused(409, f"Cuốn này đang bật dịch chữ trong hình, nhưng máy này chưa làm được. {reason} "
                                "Bỏ tích ô đó ở mục «1. Kiểu dịch» để dịch không có chữ trong hình.")
 
-    def quote(self, book_id: str) -> dict:
+    @staticmethod
+    def refuse_another_ocr_choice(settings: dict, body: dict) -> None:
+        """A page sends the OCR choice it shows; a quote or a run for the other choice would not be the one asked for."""
+        if "ocr" in body and bool(body["ocr"]) != bool(settings.get("ocr")):
+            raise Refused(412, "Tùy chọn dịch chữ trong hình vừa đổi nên chưa làm gì. Xem lại ô OCR rồi bấm lại.")
+
+    def quote(self, book_id: str, body: dict | None = None) -> dict:
         """One reading of the settings prices the book. Pictures not read yet are read holding the book the way a
         job does: that keeps a translation from reading them at the same time, and the book's lock, which the book
         list waits for, is not held for as long as OCR takes."""
         writes = self.jobs.writes
-        figures, unread = None, False
+        lookup, figures, unread = None, None, False
         with writes.guard(book_id):
             entry = self.entry(book_id)
             book, s = entry.book, dict(entry.meta["settings"])
+            self.refuse_another_ocr_choice(s, body or {})
             if not bk.is_prepared(book):
                 raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
             provider = self.provider(s["model"])
             if s.get("ocr"):
                 self.refuse_without_ocr(entry, s)
-                figures = bk.stored_figures(book)
+                lookup = bk.look_up_figures(book)
+                figures = lookup.found
                 unread = figures is None
                 if unread:
                     self.refuse_if_paused(entry)
                     writes.reserve(book_id)
         if unread:
             try:
-                figures = bk.read_figures(book)
+                figures = bk.read_figures(book, lookup=lookup)
             finally:
                 writes.release(book_id)
         with writes.guard(book_id):
@@ -330,7 +338,8 @@ class App:
                                        f"(không phải mức tốn thêm) rồi dịch tiếp; phần đã dịch lấy từ bộ nhớ đệm.")
                         return
                     job.stage = "Dựng PDF"
-                outputs = bk.render_outputs(book, engine, entry.out, formats, log=job, control=control)
+                outputs = bk.render_outputs(book, engine, entry.out, formats, log=job, control=control,
+                                            reading=lambda: self.jobs.writes.guard(entry.id))
                 job.result["files"] = sorted(p.name for p in outputs.values())
             finally:
                 if not control.closing:
@@ -414,7 +423,8 @@ class App:
 
         def work(job: Job) -> None:
             job.stage = f"Dựng lại trang {page}"
-            outputs = review.rebuild_page(entry.book, self.engine(entry, job), entry.out, page, job.control)
+            outputs = review.rebuild_page(entry.book, self.engine(entry, job), entry.out, page, job.control,
+                                          lambda: self.jobs.writes.guard(entry.id))
             job.result = {"page": page, "files": sorted(p.name for p in outputs.values())}
 
         return self.jobs.start("rebuild", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
@@ -638,7 +648,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(404, "Không có cuốn sách này.")
         body = self._body() if method in ("POST", "PUT") else {}
         if method == "POST" and parts[1:] == ["quote"]:
-            return self._json(200, app.quote(parts[0]))
+            return self._json(200, app.quote(parts[0], body))
         with app.jobs.writes.guard(parts[0]):
             response = self._book(method, parts, query, body)
         return self._send(*response)
@@ -666,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
         if key == ("POST", "prepare", 1):
             return self._json_response(200, app.start_prepare(entry).to_json())
         if key == ("POST", "translate", 1):
+            app.refuse_another_ocr_choice(entry.meta["settings"], body)
             return self._json_response(200, app.start_translate(entry).to_json())
         if key == ("POST", "resume", 1):
             return self._json_response(200, app.resume_saved(entry).to_json())

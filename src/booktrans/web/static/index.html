@@ -87,7 +87,7 @@ th{background:#f0eee9}
 const TOKEN = document.querySelector('meta[name="booktrans-token"]').content;
 const TABS = [["books","Sách"],["translate","Dịch"],["trial","Dịch thử"],["glossary","Bảng tên"],["review","Duyệt"],["export","Xuất"],["keys","Khóa API"]];
 const PAIR_NAMES = {"en-vi":"Anh → Việt","zh-vi":"Trung → Việt","ja-vi":"Nhật → Việt"};
-const S = {saving:{}, state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), rebuilds:{}, review:{page:1,data:null,sel:null}};
+const S = {saving:{}, unsaved:{}, state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), rebuilds:{}, review:{page:1,data:null,sel:null}};
 
 function el(tag, attrs, ...kids){
   const e = document.createElement(tag);
@@ -104,7 +104,7 @@ async function api(method, path, body, raw){
   if (raw){ payload = raw; } else if (body!==undefined){ headers["Content-Type"]="application/json"; payload=JSON.stringify(body); }
   const r = await fetch("/api/"+path,{method,headers,body:payload});
   const data = await r.json().catch(()=>({error:"Máy chủ trả lời không đọc được."}));
-  if (!r.ok) throw new Error(data.error||("Lỗi "+r.status));
+  if (!r.ok) throw Object.assign(new Error(data.error||("Lỗi "+r.status)), {status:r.status});
   return data;
 }
 const usd = x => "$"+Number(x).toFixed(x<1?4:2);
@@ -115,6 +115,8 @@ function cur(){ return S.book ? bookById(S.book) : null; }
 function applyState(state, seq){
   if (seq!==S.seq) return false;
   S.state = state;
+  // An answer may be older than a choice still being saved; drawn as is, it would show that choice undone.
+  for (const b of state.books) Object.assign(b.settings, S.unsaved[b.id]);
   if (S.book && !bookById(S.book)){ S.book = null; S.tab = "books"; S.review = {page:1,data:null,sel:null}; LOG.clear(null); }
   return true;
 }
@@ -457,7 +459,8 @@ function vTranslate(){
     Object.assign(s,patch); ++choice; quoteBox.replaceChildren();
     const sent = (S.saving[b.id]||Promise.resolve()).catch(()=>{}).then(()=>api("PUT",`books/${b.id}/settings`,patch));
     S.saving[b.id] = sent;
-    sent.catch(()=>{}).then(()=>{ if (S.saving[b.id]===sent) delete S.saving[b.id]; });
+    S.unsaved[b.id] = {...S.unsaved[b.id], ...patch};
+    sent.catch(()=>{}).then(()=>{ if (S.saving[b.id]===sent){ delete S.saving[b.id]; delete S.unsaved[b.id]; } });
     return sent;
   };
   const mode = ["full","bilingual"].map(v=>el("label",{},el("input",{type:"radio",name:"mode",value:v,checked:s.mode===v,onchange:async()=>{await save({mode:v});if (S.book===b.id && S.tab==="translate") draw();}}),
@@ -465,30 +468,34 @@ function vTranslate(){
   const layout = s.mode==="bilingual"?el("div",{style:"display:flex;flex-direction:column;gap:6px;margin:6px 0 0 28px"},["print","side-by-side"].map(v=>el("label",{},el("input",{type:"radio",name:"layout",value:v,checked:s.layout===v,onchange:()=>save({layout:v})}),
     v==="print"?"Sách in: mỗi trang gốc theo sau là trang dịch của nó":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
   const ocrOff = S.state.ocr_unavailable;
-  const ocr = el("div",{class:"ocr"},
-    el("label",{},el("input",{type:"checkbox",checked:!!s.ocr,disabled:!!ocrOff && !s.ocr,onchange:async e=>{
+  const ocrBox = el("input",{type:"checkbox",checked:!!s.ocr,disabled:!!ocrOff && !s.ocr,onchange:async e=>{
       const box = e.target;
       try{ await save({ocr:box.checked}); }catch(err){ s.ocr = box.checked = !box.checked; alert(err.message); }
-    }}),"Dịch cả chữ trong hình (OCR)"),
+    }});
+  // The server refused because the saved choice is not the one this box showed: draw the saved one.
+  const otherChoice = e=>{ if (e.status!==412) return false; alert(e.message); refresh(); return true; };
+  const ocr = el("div",{class:"ocr"},
+    el("label",{},ocrBox,"Dịch cả chữ trong hình (OCR)"),
     el("p",{class:"muted"},ocrOff || "Đọc chữ trong biểu đồ, sơ đồ, ảnh chụp màn hình bằng Apple Vision ngay trên máy này, rồi in bản dịch đè lên hình. Chữ đọc được sẽ tính vào báo giá."));
   const picker = modelPicker(s.model, v=>{ if (v!==s.model) save({model:v}); });
   const genre = el("select",{onchange:e=>save({genre:e.target.value||null})},el("option",{value:""},"(không chọn)"),S.state.genres.map(g=>el("option",{value:g,selected:s.genre===g},{children:"Truyện thiếu nhi",novel:"Tiểu thuyết","self-help":"Sách kỹ năng",textbook:"Giáo trình"}[g])));
   const ceiling = el("input",{type:"number",min:"0",step:"any",value:s.max_usd??"",style:"width:100px",onchange:e=>save({max_usd:e.target.value===""?null:Number(e.target.value)})});
   const quoteBtn = el("button",{class:"btn",onclick:async()=>{
     quoteBox.replaceChildren(msg(s.ocr ? "Đang đọc chữ trong hình và tính báo giá..." : "Đang tính báo giá..."));
-    const asked = choice;
+    const asked = choice, shown = {ocr:ocrBox.checked};
     try{
       await S.saving[b.id];
-      const q = await api("POST",`books/${b.id}/quote`,{});
+      const q = await api("POST",`books/${b.id}/quote`,shown);
       if (asked!==choice) return;
       const note = q.thinking>1?` Giá đã cộng phần model "suy nghĩ" (tối đa ${q.thinking}× số token thường); đây là mức trần ước tính, không phải số đo.`:"";
       quoteBox.replaceChildren(
         msg(`${q.model}: ${q.requests} yêu cầu cần gửi, ${q.cached} đã có trong bộ nhớ đệm · ~${q.prompt_tokens} token vào + ~${q.completion_tokens} token ra · báo giá ~${usd(q.usd)}.${note}`),
         msg(`Đã tốn cho cuốn này: ${usd(q.spent_usd)} · trần cả cuốn: ${q.ceiling_usd==null?"không đặt":usd(q.ceiling_usd)}.`+(q.over_ceiling?" Báo giá cộng số đã tốn vượt trần, nên bấm Dịch sẽ bị từ chối; hãy nâng trần.":""), q.over_ceiling?"bad":"ok"));
-    }catch(e){ if (asked===choice) quoteBox.replaceChildren(msg(e.message,"bad")); }
+    }catch(e){ if (asked===choice && !otherChoice(e)) quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Xem báo giá");
   const go = el("button",{class:"btn primary",disabled:!b.prepared || b.job?.state==="paused" || b.job?.state==="pausing",onclick:async()=>{
-    try{ await S.saving[b.id]; const j = await api("POST",`books/${b.id}/translate`,{}); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
+    const shown = {ocr:ocrBox.checked};
+    try{ await S.saving[b.id]; const j = await api("POST",`books/${b.id}/translate`,shown); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ if (!otherChoice(e)) quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
   const reading = !!(b.job && (active(b.job) || b.job.state==="paused"));
   const reread = !b.prepared && !reading ? el("div",{class:"card"},msg("Sách chưa đọc xong."),

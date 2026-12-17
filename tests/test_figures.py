@@ -460,13 +460,18 @@ def test_labels_that_want_the_same_free_space_still_share_one_size(tmp_path):
     assert len({round(size, 2) for size in sizes.values()}) == 1
 
 
-@pytest.mark.parametrize("angle,swatch,box,probe", [
-    (0, (80, 90, 99.3, 100), (100, 90, 160, 100), (97, 94)),
-    (0, (160.7, 90, 180, 100), (100, 90, 160, 100), (162, 94)),
-    (90, (90, 260.7, 100, 280), (90, 200, 100, 260), (94, 262)),
-    (270, (90, 180, 100, 199.3), (90, 200, 100, 260), (94, 197)),
-])
-def test_a_swatch_that_nearly_touches_its_label_is_not_wiped(tmp_path, angle, swatch, box, probe):
+# Each `edge` is a pixel of the mark that a wipe of the full padding would cover and a wipe up to the mark does not.
+@pytest.mark.parametrize("angle,swatch,box,probe,edge", [
+    (0, (80, 90, 99.3, 100), (100, 90, 160, 100), (97, 94), (98.9, 95)),
+    (0, (160.7, 90, 180, 100), (100, 90, 160, 100), (162, 94), (161.05, 95)),
+    (90, (90, 260.7, 100, 280), (90, 200, 100, 260), (94, 262), (95, 261.05)),
+    (270, (90, 180, 100, 199.3), (90, 200, 100, 260), (94, 197), (95, 198.9)),
+    (0, (100, 84, 160, 89.3), (100, 90, 160, 100), (130, 86), (130, 88.9)),
+    (0, (100, 100.7, 160, 106), (100, 90, 160, 100), (130, 103), (130, 101.05)),
+    (90, (84, 200, 89.3, 260), (90, 200, 100, 260), (86, 230), (88.9, 230)),
+    (270, (100.7, 200, 106, 260), (90, 200, 100, 260), (103, 230), (101.05, 230)),
+], ids=["before", "after", "upright-before", "upright-after", "above", "below", "upright-left", "upright-right"])
+def test_a_swatch_that_nearly_touches_its_label_is_not_wiped(tmp_path, angle, swatch, box, probe, edge):
     def draw(p):
         p.draw_rect(pymupdf.Rect(swatch), color=None, fill=(1, 0, 0))
         x0, y0, x1, y1 = box
@@ -477,8 +482,6 @@ def test_a_swatch_that_nearly_touches_its_label_is_not_wiped(tmp_path, angle, sw
     label = figs.Label("Members", box, angle)
     assert figure_paint.paint(path, [figs.Figure(1, (0, 0, 420, 595), [label])], {figs.label_key(1, label): "Hội"},
                               [1], figure_paint.font_file())[0] == 1
-    # A pixel of the swatch that a wipe of the full padding would cover and a wipe up to the swatch does not.
-    edge = {(0, 80): (98.9, 95), (0, 160): (161.05, 95), (90, 90): (95, 261.05), (270, 90): (95, 198.9)}[(angle, int(swatch[0]))]
     with pymupdf.open(path) as doc:
         for x, y in (probe, edge):
             pix = doc[0].get_pixmap(clip=pymupdf.Rect(x, y, x + 0.3, y + 0.3), matrix=pymupdf.Matrix(3, 3), alpha=False)
@@ -696,6 +699,75 @@ def test_a_quote_with_the_pictures_already_read_looks_them_up_once(web, book, oc
     monkeypatch.setattr(figs, "load", lambda *a: loads.append(1) or real(*a))
     web.ok("POST", f"books/{book}/quote")
     assert loads == [1]
+
+
+@pytest.mark.parametrize("action", ["quote", "translate"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved-on", "saved-off"])
+def test_a_quote_or_a_run_asked_for_with_the_other_ocr_choice_on_screen_does_nothing(web, book, standin, ocr_reader, action, saved):
+    web.ok("PUT", f"books/{book}/settings", {"ocr": saved})
+    r = web.call("POST", f"books/{book}/{action}", {"ocr": not saved})
+    web.server.app.jobs.wait_idle()
+    assert r.status_code == 412, r.text
+    assert not standin.chat_requests()
+    assert not (web.server.app.entry(book).book.work / "ocr.json").exists()
+
+
+def test_a_first_quote_with_ocr_hashes_the_book_and_looks_for_read_pictures_once(web, book, ocr_reader, monkeypatch):
+    web.ok("PUT", f"books/{book}/settings", {"ocr": True})
+    calls = []
+    for owner, name in ((bk, "fingerprint"), (figs, "load")):
+        real = getattr(owner, name)
+        monkeypatch.setattr(owner, name, lambda *a, real=real, name=name: calls.append(name) or real(*a))
+    assert web.ok("POST", f"books/{book}/quote")["requests"] == 2
+    assert calls == ["fingerprint", "load"]
+
+
+@pytest.mark.parametrize("kind,ocr_after", [("translate", True), ("translate", False), ("rebuild", True)],
+                         ids=["labels-replaced", "labels-removed", "page-rebuilt"])
+def test_a_new_pdf_is_put_in_place_while_no_request_can_read_the_book(web, book, ocr_reader, monkeypatch, kind, ocr_after):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    lock = web.server.app.jobs.writes
+    readable = []
+
+    def look():
+        with lock._locks[book.split("~", 1)[0]] as _:
+            pass
+
+    real = RunControl.publish
+
+    def publish(self, commit, *rest):
+        def observed():
+            reader = threading.Thread(target=look)
+            reader.start()
+            reader.join(0.3)
+            readable.append(not reader.is_alive())
+            commit()
+
+        real(self, observed, *rest)
+
+    monkeypatch.setattr(RunControl, "publish", publish)
+    if kind == "translate":
+        assert translate(web, book, ocr=ocr_after, mode="full")["state"] == "done"
+    else:
+        web.ok("POST", f"books/{book}/rebuild", {"page": 1})
+        web.server.app.jobs.wait_idle()
+    assert readable == [False]
+
+
+def test_a_run_paused_before_it_publishes_leaves_the_book_readable():
+    lock, committed = threading.Lock(), threading.Event()
+    control = RunControl()
+    assert control.pause()
+    run = threading.Thread(target=lambda: control.publish(committed.set, lambda: lock), daemon=True)
+    run.start()
+    run.join(0.3)
+    assert run.is_alive() and not committed.is_set()
+    free = lock.acquire(blocking=False)
+    if free:
+        lock.release()
+    control.resume()
+    run.join(5)
+    assert free and committed.is_set()
 
 
 # -- command line ------------------------------------------------------------------------------------
