@@ -260,8 +260,9 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
         for final, made in staged.items():
             made.replace(final)
 
-    # As in a whole render: everything is made beside the files it replaces, so readers never see the new page
-    # with the old report or bilingual files, and a stop or a failure leaves the previous set.
+    # As in a whole render: everything is made beside the files it replaces and renamed in under `reading`, so readers
+    # never see the new page with the old report or bilingual files. A stop or a failure before the renames leaves the
+    # previous set; the renames are one after another and a failure between two is not undone.
     built = staged[mono]
     outputs = {"full": mono}
     try:

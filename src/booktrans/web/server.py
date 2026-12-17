@@ -466,6 +466,10 @@ class App:
     def export(self, entry, layout: str) -> dict:
         from ..export import export_print, export_side_by_side
 
+        # A running job replaces the translation and the bilingual files that exist when it looks for them: a file
+        # made now from the old translation would be missed and stay old.
+        if self.jobs.writing(entry.id):
+            raise Refused(409, "Sách đang có việc chạy; đợi việc đó kết thúc rồi xuất.")
         book = entry.book
         mono = book.mono_path(entry.out)
         if not mono.exists():

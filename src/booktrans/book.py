@@ -400,8 +400,9 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     def exported(name: str, label: str) -> None:
         log.line(f"Xuất {label} · {outputs[name].name} · {size(staged[outputs[name]].stat().st_size)}")
 
-    # Everything is made beside the files it replaces and moved in at the end, so a run that is stopped or
-    # fails at any step leaves the previous PDFs and their layout report as one consistent set.
+    # Everything is made beside the files it replaces and moved in at the end, so a run that is stopped or fails
+    # before that leaves the previous PDFs and their layout report as they were. The renames are one after another
+    # and a failure between two is not undone.
     built = stage(mono)
     try:
         broken, glued, nudge_passes = render_with_gaps(book, engine, translations, built, pages, log, control)

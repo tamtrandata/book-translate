@@ -787,6 +787,31 @@ def test_a_new_pdf_its_report_and_its_bilingual_book_are_put_in_place_while_no_r
     assert replaced_before == [[False, False, False]] and replaced_after == [[True, True, True]]
 
 
+def test_a_format_not_made_yet_cannot_be_exported_from_the_old_pages_while_a_page_is_rebuilt(web, book, ocr_reader, monkeypatch):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    target = web.server.app.entry(book).dir / "out" / "visits.en-vi.side-by-side.pdf"
+    chosen, go_on = threading.Event(), threading.Event()
+    real = RunControl.publish
+
+    def publish(self, *args):
+        chosen.set()  # the rebuild has made every file it is going to replace
+        assert go_on.wait(30)
+        real(self, *args)
+
+    monkeypatch.setattr(RunControl, "publish", publish)
+    job = web.ok("POST", f"books/{book}/rebuild", {"page": 1})
+    try:
+        assert chosen.wait(60)
+        r = web.call("POST", f"books/{book}/export", {"layout": "side-by-side"})
+        assert r.status_code == 409, r.text
+        assert not target.exists()
+    finally:
+        go_on.set()
+        web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+    assert web.ok("POST", f"books/{book}/export", {"layout": "side-by-side"}) == {"file": target.name}
+
+
 def test_a_run_paused_before_it_publishes_leaves_the_book_readable():
     lock, committed = threading.Lock(), threading.Event()
     control = RunControl()

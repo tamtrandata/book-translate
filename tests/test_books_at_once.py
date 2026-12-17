@@ -677,15 +677,14 @@ def test_a_stop_while_a_rebuilt_page_waits_to_be_put_in_leaves_the_books_pdf_as_
 @pytest.mark.parametrize("press", ["cancel", "pause"])
 def test_a_stop_or_a_pause_after_the_rebuilt_page_is_in_is_refused(web, translated, monkeypatch, press):
     reached, gate = threading.Event(), threading.Event()
-    plain = review.find_line_defects
+    plain = RunControl.publish
 
-    def measuring_the_book(pdf, translations):
-        if pdf.name == "alice.vi.pdf":
-            reached.set()
-            assert gate.wait(30)
-        return plain(pdf, translations)
+    def publish_then_wait(self, *args):
+        plain(self, *args)
+        reached.set()
+        assert gate.wait(30)
 
-    monkeypatch.setattr(review, "find_line_defects", measuring_the_book)
+    monkeypatch.setattr(RunControl, "publish", publish_then_wait)
     try:
         job = rebuild(web, translated)
         assert reached.wait(10)
