@@ -271,6 +271,38 @@ def test_apple_vision_reads_the_words_of_a_real_picture_the_upright_axis_title_i
     assert labels == {"library visits by month": 0, "number of visitors": 90, "members": 0}
 
 
+CJK_CHARTS = {
+    "zh": ("china-s", "图书馆访问量", "会员人数", "访客人数"),
+    "ja": ("japan", "図書館の来館者", "会員の数", "ゲストの数"),
+}
+
+
+@pytest.mark.skipif(vision.unavailable_reason("en") is not None, reason="Apple Vision runs on macOS only")
+@pytest.mark.parametrize("src", list(CJK_CHARTS))
+def test_apple_vision_reads_chinese_and_japanese_legend_labels_without_their_swatch(tmp_path, src):
+    # Intent: translate the words inside a PDF's pictures, zh-vi and ja-vi included. Vision reads a legend's
+    # stroke as a dash joined to the label: the Chinese labels were dropped and the Japanese kept the dash.
+    font, title, first, second = CJK_CHARTS[src]
+    with pymupdf.open() as chart:
+        p = chart.new_page(width=360, height=240)
+        p.draw_rect(p.rect, color=None, fill=(1, 1, 1))
+        p.insert_text((100, 40), title, fontsize=22, fontname=font)
+        p.draw_line((58, 200), (330, 200))
+        p.draw_line((58, 200), (58, 60))
+        p.draw_line((82, 98), (112, 98), color=(0.85, 0.2, 0.15), width=4)
+        p.insert_text((124, 104), first, fontsize=17, fontname=font)
+        p.draw_line((82, 148), (112, 148), color=(0.1, 0.45, 0.75), width=4)
+        p.insert_text((124, 154), second, fontsize=17, fontname=font)
+        pix = p.get_pixmap(dpi=216, alpha=False)
+    with pymupdf.open() as doc:
+        doc.new_page(width=420, height=595).insert_image(PICTURE, pixmap=pix)
+        doc.save(tmp_path / "chart.pdf")
+    labels = {label.text: label.box for f in figs.read(tmp_path / "chart.pdf", src, [1]) for label in f.labels}
+    assert set(labels) == {title, first, second}
+    swatch_end = PICTURE.x0 + 112 * PICTURE.width / 360
+    assert labels[first][0] > swatch_end and labels[second][0] > swatch_end
+
+
 # -- translating -------------------------------------------------------------------------------------
 
 def figures_of(*texts_per_figure):

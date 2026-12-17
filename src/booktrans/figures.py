@@ -24,6 +24,8 @@ MIN_CONFIDENCE = 0.5
 MIN_LETTERS = 2
 MAX_TEXT_SHARE = 0.3  # a label more covered than this by the PDF's own words is that text, not the picture's
 MAX_WORD_GAP = 1.5  # in line heights; Vision joins labels that merely share a baseline, such as axis ticks
+SWATCH_MARKS = "-–—―－ー─━"  # what Vision reads a legend's stroke as; ー is a letter to str.isalpha
+MIN_SWATCH_GAP = 0.25  # in line heights; a hyphen or 一 that belongs to the words stands closer to them
 
 Box = tuple[float, float, float, float]
 Reader = Callable[[bytes, int, int, str], list[Line]]
@@ -112,6 +114,61 @@ def labels_from(lines: list[Line], box: Box) -> list[Label]:
     return found
 
 
+@one_at_a_time
+def _past_swatch(png: bytes, line: Line, width: int, height: int) -> tuple[bytes, int, int, int, int] | None:
+    """`line` cut out of the picture without the stroke it starts with: the PNG, its size, and where its top
+    left corner lies in the picture. None when no stroke stands clear of the words."""
+    x0 = max(0, int(min(w.box[0] for w in line.words) * width))
+    y0 = max(0, int(min(w.box[1] for w in line.words) * height))
+    x1 = min(width, int(max(w.box[2] for w in line.words) * width) + 1)
+    y1 = min(height, int(max(w.box[3] for w in line.words) * height) + 1)
+    picture = pymupdf.Pixmap(png)
+    if picture.alpha:
+        picture = pymupdf.Pixmap(picture, 0)
+    paper = picture.pixel(x0, y0)
+
+    def inked(x: int) -> bool:
+        return any(sum(abs(a - b) for a, b in zip(picture.pixel(x, y), paper)) > 120 for y in range(y0, y1))
+
+    columns = [inked(x) for x in range(x0, x1)]
+    try:
+        stroke = columns.index(True)
+        gap = columns.index(False, stroke)
+        words = columns.index(True, gap)
+    except ValueError:
+        return None
+    if words - gap < MIN_SWATCH_GAP * (y1 - y0):
+        return None
+    cut, pad = x0 + (gap + words) // 2, (y1 - y0) // 2
+    frame = pymupdf.IRect(cut - pad, y0 - pad, x1 + pad, y1 + pad)
+    alone = pymupdf.Pixmap(picture.colorspace, frame, False)
+    alone.set_rect(frame, paper)
+    alone.copy(picture, pymupdf.IRect(cut, y0, x1, y1))
+    alone.set_origin(0, 0)
+    return alone.tobytes("png"), frame.width, frame.height, frame.x0, frame.y0
+
+
+def _without_swatches(lines: list[Line], reader: Reader, png: bytes, width: int, height: int, src: str) -> list[Line]:
+    """`lines`, with each one that begins in a legend's stroke read again from its words alone. Vision joins
+    the stroke to the label as a dash, which spoils the text and its box and can halve its confidence."""
+    out = []
+    for line in lines:
+        first = line.words[0] if line.words else None
+        crop = None
+        if first is not None and first.angle == 0 and first.text[:1] in SWATCH_MARKS:
+            crop = _past_swatch(png, line, width, height)
+        again = []
+        if crop is not None:
+            cut, w, h, left, top = crop
+            again = [Line(read.confidence, tuple(
+                         Word(word.text, ((left + word.box[0] * w) / width, (top + word.box[1] * h) / height,
+                                          (left + word.box[2] * w) / width, (top + word.box[3] * h) / height), word.angle)
+                         for word in read.words))
+                     for read in reader(cut, w, h, src) if read.confidence >= MIN_CONFIDENCE]
+        out.extend(again or [line])
+    return out
+
+
 def _covered(box: Box, others: Iterable[Box]) -> float:
     """The share of `box` that `others` cover, counting each of them separately."""
     area = (box[2] - box[0]) * (box[3] - box[1])
@@ -162,7 +219,7 @@ def read(pdf: Path, src: str, pages: list[int], *, checkpoint: Callable[[], None
         taken: list[Box] = []  # pictures can overlap, and a label in both is one label
         for box, png, width, height in pictures:
             with vision.turn(checkpoint, holding):
-                lines = reader(png, width, height, src)
+                lines = _without_swatches(reader(png, width, height, src), reader, png, width, height, src)
             labels = []
             for label in labels_from(lines, box):
                 if _covered(label.box, words) > MAX_TEXT_SHARE or _covered(label.box, taken) > 0.5:
