@@ -502,7 +502,7 @@ def test_a_download_that_goes_wrong_leaves_the_file_another_process_already_fini
     seen_by_the_other_process = []
 
     def answer(request):
-        seen_by_the_other_process.append(cached.read_bytes())
+        seen_by_the_other_process.append(cached.read_bytes() if cached.exists() else None)
         return httpx.Response(200, content=whole[:100])
 
     monkeypatch.setattr(assets, "download_file", assets.download_file)
