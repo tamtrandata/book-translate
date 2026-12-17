@@ -53,7 +53,11 @@ shows progress with pause ("Tạm dừng") and stop ("Dừng hẳn") buttons, co
 table, and enters API keys (stored outside the project, never shown again) with a Test button per provider.
 The review screen puts the original page beside the translated page, marks the paragraphs the checks flagged,
 lets you edit one paragraph and rebuilds only that page into the finished PDF and the bilingual file. Books live in
-`~/Library/Application Support/booktrans/library` (`BOOKTRANS_HOME` moves it). Only one job runs at a time.
+`~/Library/Application Support/booktrans/library` (`BOOKTRANS_HOME` moves it). Several books can be read and translated at
+the same time, one job per book; the book list shows what each is doing. BabelDOC needs about 1.5 GB per book, so only a
+few books read or build their PDF at once: one with 8 GB of memory, two with 16 GB, three with 24 GB or more. The others
+wait their turn ("Chờ lượt dựng PDF"). DeepSeek and OpenRouter keep four requests in flight per book; all books on the
+Claude plan share four.
 While a book is read or translated, section "4. Dịch" shows a scrolling log ("Nhật ký") of the steps: translation
 milestones and flagged paragraphs, each BabelDOC build with a live count of its current sub-step, the line-end checks
 and the exported files. The log of the last translation is saved as `work/run-log.txt` in the book's folder, so it is
@@ -61,7 +65,8 @@ still shown after the server restarts; the next translation replaces it.
 "Tạm dừng" works at every step of a translation: no new paragraph is sent, the paragraphs already sent are waited for,
 and a BabelDOC build is frozen where it is (it keeps its memory, about 1.5 GB). "Tiếp tục" goes on with the settings and
 glossary the run started with. A paused run is saved as `work/run-state.json` and is still paused after the server
-restarts (a build then starts over, at no translation cost); until it is continued or stopped no other job can run.
+restarts (a build then starts over, at no translation cost). Until it is continued or stopped no other job can run on that
+book; other books are not affected. A build frozen by a pause keeps its turn.
 "Dừng hẳn" ends the run: paragraphs already translated stay in the cache and the previous PDFs stay as they were.
 On macOS, "Xoá" moves the selected book's whole library folder to Trash after confirmation. Exported PDFs inside
 that folder go with it; files saved elsewhere do not. A running or paused book must finish or be stopped first.
@@ -89,7 +94,7 @@ translation rights you hold. This tool cannot check that for you.
 
 Hand edits from the review screen are kept in `edits.json` of the work folder and win over the model's text in every later render.
 
-Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on real PDFs (about 1.5 GB RAM).
+Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on real PDFs (about 1.5 GB RAM per book; one test builds two books at once).
 
 ## The patched BabelDOC
 
