@@ -164,7 +164,7 @@ class Library:
             raise KeyError(book_id)
         meta_file = path / "meta.json"
         meta = json.loads(meta_file.read_text())
-        generation = meta.get("instance") or f"legacy-{(path / meta['file']).stat().st_ino:x}"
+        generation = meta.get("instance") or f"legacy-{path.stat().st_ino:x}"
         identity = f"{path.name}~{generation}"
         if "~" in book_id and book_id != identity:
             raise KeyError(book_id)

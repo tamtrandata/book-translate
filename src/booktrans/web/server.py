@@ -446,9 +446,6 @@ class Handler(BaseHTTPRequestHandler):
     # -- plumbing ------------------------------------------------------------------------------
 
     def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
-        if getattr(self, "_defer_response", False):
-            self._pending_response = (status, body, content_type, extra)
-            return
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -458,8 +455,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _json_response(status: int, payload):
+        return (status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8", None)
+
     def _json(self, status: int, payload) -> None:
-        self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        self._send(*self._json_response(status, payload))
 
     def _guard(self, mutating: bool) -> None:
         app = self.server.app
@@ -472,8 +473,6 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(403, "Thiếu mã phiên; tải lại trang.")
 
     def _body(self, limit: int = MAX_JSON_BYTES) -> dict:
-        if hasattr(self, "_parsed_body"):
-            return self._parsed_body
         length = int(self.headers.get("Content-Length") or 0)
         if length > limit:
             raise Refused(413, "Dữ liệu gửi lên quá lớn.")
@@ -603,23 +602,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._upload(query)
         if "~" not in parts[0]:
             raise Refused(404, "Không có cuốn sách này.")
-        if method in ("POST", "PUT"):
-            self._parsed_body = self._body()
-        self._defer_response = True
-        try:
-            with app.jobs.writes.guard(parts[0]):
-                self._book(method, parts, query)
-        finally:
-            self._defer_response = False
-        return self._send(*self._pending_response)
+        body = self._body() if method in ("POST", "PUT") else {}
+        with app.jobs.writes.guard(parts[0]):
+            response = self._book(method, parts, query, body)
+        return self._send(*response)
 
-    def _book(self, method: str, parts: list[str], query: dict) -> None:
+    def _book(self, method: str, parts: list[str], query: dict, body: dict):
         app = self.server.app
         entry = app.entry(parts[0])
         rest = parts[1:]
         key = (method, rest[0] if rest else "", len(rest))
         if key == ("GET", "", 0):
-            return self._json(200, app.book_json(entry))
+            return self._json_response(200, app.book_json(entry))
         if key == ("DELETE", "", 0):
             if app.jobs.writing(entry.id):
                 raise Refused(409, "Sách đang có việc chạy; dừng việc đó trước.")
@@ -630,61 +624,59 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise Refused(500, f"Không chuyển được sách vào Thùng rác: {exc}") from exc
             app.jobs.forget(entry.id)
-            return self._json(200, {"ok": True})
+            return self._json_response(200, {"ok": True})
         if key == ("PUT", "settings", 1):
-            return self._json(200, app.save_settings(entry, self._body()))
+            return self._json_response(200, app.save_settings(entry, body))
         if key == ("POST", "prepare", 1):
-            return self._json(200, app.start_prepare(entry).to_json())
+            return self._json_response(200, app.start_prepare(entry).to_json())
         if key == ("POST", "quote", 1):
-            return self._json(200, app.quote(entry))
+            return self._json_response(200, app.quote(entry))
         if key == ("POST", "translate", 1):
-            return self._json(200, app.start_translate(entry).to_json())
+            return self._json_response(200, app.start_translate(entry).to_json())
         if key == ("POST", "resume", 1):
-            return self._json(200, app.resume_saved(entry).to_json())
+            return self._json_response(200, app.resume_saved(entry).to_json())
         if key == ("POST", "stop", 1):
-            return self._json(200, app.stop_saved(entry).to_json())
+            return self._json_response(200, app.stop_saved(entry).to_json())
         if key == ("GET", "log", 1):
-            return self._json(200, app.run_log(entry))
+            return self._json_response(200, app.run_log(entry))
         if key == ("GET", "glossary", 1):
             g = Glossary.load(entry.book.glossary_file) if entry.book.glossary_file.exists() else None
-            return self._json(200, None if g is None else {"approved": g.approved, "kinds": list(KINDS),
+            return self._json_response(200, None if g is None else {"approved": g.approved, "kinds": list(KINDS),
                                                            "entries": [vars(e) for e in g.entries]})
         if key == ("PUT", "glossary", 1):
-            return self._json(200, app.save_glossary(entry, self._body()))
+            return self._json_response(200, app.save_glossary(entry, body))
         if key == ("POST", "glossary-extract", 1):
-            return self._json(200, app.start_glossary_extract(entry, bool(self._body().get("replace"))).to_json())
+            return self._json_response(200, app.start_glossary_extract(entry, bool(body.get("replace"))).to_json())
         if key == ("POST", "trial", 1):
-            body = self._body()
-            return self._json(200, app.start_trial(entry, list(body.get("models", [])), str(body.get("pages", ""))).to_json())
+            return self._json_response(200, app.start_trial(entry, list(body.get("models", [])), str(body.get("pages", ""))).to_json())
         if key == ("GET", "trial", 1):
             path = entry.book.work / "trial.json"
-            return self._json(200, json.loads(path.read_text()) if path.exists() else None)
+            return self._json_response(200, json.loads(path.read_text()) if path.exists() else None)
         if key == ("GET", "review", 2):
             return self._review(entry, rest[1])
         if key == ("GET", "flagged-pages", 1):
-            return self._json(200, review.flagged_pages(entry.book, app.engine(entry))
+            return self._json_response(200, review.flagged_pages(entry.book, app.engine(entry))
                               if bk.is_prepared(entry.book) else [])
         if key == ("PUT", "paragraph", 1):
-            body = self._body()
             issues = review.save_edit(entry.book, str(body.get("source", "")), str(body.get("translation", "")))
-            return self._json(200, {"issues": issues})
+            return self._json_response(200, {"issues": issues})
         if key == ("POST", "rebuild", 1):
-            return self._json(200, app.start_rebuild(entry, int(self._body().get("page", 0))).to_json())
+            return self._json_response(200, app.start_rebuild(entry, int(body.get("page", 0))).to_json())
         if key == ("POST", "export", 1):
-            return self._json(200, app.export(entry, str(self._body().get("layout", ""))))
+            return self._json_response(200, app.export(entry, str(body.get("layout", ""))))
         if method == "GET" and rest[:1] == ["page"] and len(rest) == 3:
             return self._page_image(entry, int(rest[1]), rest[2])
         if method == "GET" and rest[:1] == ["files"] and len(rest) == 2:
             return self._download(entry, rest[1])
         raise Refused(404, "Không tìm thấy.")
 
-    def _review(self, entry, page: str) -> None:
+    def _review(self, entry, page: str):
         app = self.server.app
         if not bk.is_prepared(entry.book):
             raise Refused(409, "Sách chưa đọc xong.")
-        self._json(200, review.page_view(entry.book, app.engine(entry), entry.out, int(page)))
+        return self._json_response(200, review.page_view(entry.book, app.engine(entry), entry.out, int(page)))
 
-    def _page_image(self, entry, page: int, which: str) -> None:
+    def _page_image(self, entry, page: int, which: str):
         if which == "orig.png":
             pdf = entry.pdf
         elif which == "trans.png":
@@ -693,14 +685,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused(404, "Chưa có bản dịch.")
         else:
             raise Refused(404, "Không tìm thấy.")
-        self._send(200, review.page_png(pdf, page), "image/png")
+        return (200, review.page_png(pdf, page), "image/png", None)
 
-    def _download(self, entry, name: str) -> None:
+    def _download(self, entry, name: str):
         listed = {p.name: p for p in entry.out.glob("*.pdf")} if entry.out.exists() else {}
         if name not in listed:
             raise Refused(404, "Không có tệp này.")
-        self._send(200, listed[name].read_bytes(), "application/pdf",
-                   {"Content-Disposition": f'attachment; filename="{name}"'})
+        return (200, listed[name].read_bytes(), "application/pdf",
+                {"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 class LocalServer(ThreadingHTTPServer):

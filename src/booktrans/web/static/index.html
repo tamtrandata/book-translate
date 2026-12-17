@@ -137,6 +137,7 @@ function watch(jobId){
   },1000);
 }
 function showJob(j){
+  if (j.book && j.book!==S.book) return;
   const box = document.getElementById("job-"+j.kind); if (!box) return;
   box.replaceChildren(jobView(j));
 }
@@ -283,6 +284,8 @@ function vBooks(){
     try{
       const f = file.files[0];
       const r = await api("POST",`books?name=${encodeURIComponent(f.name)}&pair=${pair.value}`,undefined,f);
+      ++S.seq;
+      S.state.books = [...S.state.books.filter(b=>b.id!==r.id), r];
       S.book = r.id; S.tab="translate"; await refresh();
     }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
     open.disabled=false;
@@ -301,6 +304,7 @@ function vBooks(){
           const state = {...S.state, books:S.state.books.filter(item=>item.id!==b.id)};
           applyState(state, ++S.seq);
           S.removing.delete(b.id); draw();
+          try{ await refresh(); }catch(e){ alert("Đã chuyển sách vào Thùng rác, nhưng không tải lại được danh sách: "+e.message); }
         }catch(e){ S.removing.delete(b.id); draw(); alert(e.message); }
       }},"Xoá"))));
   return el("div",{},
@@ -408,7 +412,7 @@ function vTrial(){
     el("div",{class:"row"},el("label",{},"Trang: ",pages),run),
     el("p",{class:"muted"},"Tiền dịch thử tính vào trần của cuốn sách."),el("div",{id:"job-trial"}),out),
     el("div",{id:"trial-result"}));
-  api("GET",`books/${b.id}/trial`).then(t=>{ if (t) document.getElementById("trial-result")?.append(trialTable(t)); });
+  api("GET",`books/${b.id}/trial`).then(t=>{ if (t && S.book===b.id && S.tab==="trial") document.getElementById("trial-result")?.append(trialTable(t)); });
   return root;
 }
 function trialTable(t){
@@ -443,7 +447,7 @@ function vGlossary(){
   }
   const collect = ()=>[...table.querySelectorAll("tr")].slice(1).map(tr=>tr.read());
   const persist = async approved=>{
-    try{ await api("PUT",`books/${b.id}/glossary`,{entries:collect(),approved}); out.replaceChildren(msg(approved?"Đã lưu và duyệt bảng.":"Đã lưu; bảng chờ duyệt.","ok")); await refresh(); S.tab="glossary"; draw(); }
+    try{ await api("PUT",`books/${b.id}/glossary`,{entries:collect(),approved}); out.replaceChildren(msg(approved?"Đã lưu và duyệt bảng.":"Đã lưu; bảng chờ duyệt.","ok")); await refresh(); if (S.book===b.id && S.tab==="glossary") draw(); }
     catch(e){ out.replaceChildren(msg(e.message,"bad")); }
   };
   api("GET",`books/${b.id}/glossary`).then(load);
@@ -468,7 +472,7 @@ function vReview(){
   const input = el("input",{type:"number",min:1,max:b.pages,value:R.page,style:"width:80px",onchange:e=>go(Number(e.target.value))});
   async function go(p){
     R.page = Math.min(b.pages,Math.max(1,p||1)); R.sel=null; input.value=R.page;
-    try{ R.data = await api("GET",`books/${b.id}/review/${R.page}`); }catch(e){ pagesBox.replaceChildren(msg(e.message,"bad")); return; }
+    try{ const data = await api("GET",`books/${b.id}/review/${R.page}`); if (S.book!==b.id || S.tab!=="review") return; R.data = data; }catch(e){ pagesBox.replaceChildren(msg(e.message,"bad")); return; }
     paint();
   }
   const LAYOUT = {overlap:"chữ đè lên chữ",cut_off:"chữ bị cắt cụt",shrunk:"chữ bị thu nhỏ",source_left:"còn dòng chưa dịch",cut_word:"từ bị cắt giữa dòng",glued:"từ dính nhau",wide_gap:"khoảng trắng rộng"};
@@ -507,7 +511,7 @@ function vReview(){
         const r = await api("PUT",`books/${b.id}/paragraph`,{source:p.source,translation:ta.value});
         const j = await api("POST",`books/${b.id}/rebuild`,{page:R.data.page});
         await waitJob(j.id);
-        S.notice = ["Đã dựng lại trang "+R.data.page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"];
+        if (S.book===b.id && S.tab==="review") S.notice = ["Đã dựng lại trang "+R.data.page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"];
         await refresh();
       }catch(e){ out.replaceChildren(msg(e.message,"bad")); save.disabled=false; }
     }},"Lưu và dựng lại trang này");
@@ -538,7 +542,7 @@ function waitJob(id){
 function vExport(){
   const b = cur(); const out = el("div");
   const mk = (layout,label)=>el("button",{class:"btn",disabled:!b.translated,onclick:async()=>{
-    try{ await api("POST",`books/${b.id}/export`,{layout}); await refresh(); S.tab="export"; draw(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},label);
+    try{ await api("POST",`books/${b.id}/export`,{layout}); await refresh(); if (S.book===b.id && S.tab==="export") draw(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},label);
   const names = {};
   const files = b.files.map(f=>el("tr",{},el("td",{},f),el("td",{},el("a",{href:`/api/books/${b.id}/files/${encodeURIComponent(f)}`,download:f},"Tải về"))));
   return el("div",{},el("div",{class:"card"},el("h2",{},"Tệp đã xuất"),

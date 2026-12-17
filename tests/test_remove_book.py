@@ -88,6 +88,23 @@ def test_existing_book_keeps_its_identity_when_settings_are_saved(web, book):
     assert web.ok("GET", f"books/{legacy}")["settings"]["max_usd"] == 4
 
 
+def test_existing_book_can_download_export_when_source_pdf_is_missing(web, book, pdf):
+    app = web.server.app
+    entry = app.library.get(book)
+    entry.meta.pop("instance")
+    entry.save()
+    entry.out.mkdir(exist_ok=True)
+    exported = entry.out / "translated.pdf"
+    shutil.copy(pdf, exported)
+    entry.pdf.unlink()
+    books = web.ok("GET", "state")["books"]
+    assert len(books) == 1
+    legacy = books[0]["id"]
+    response = web.call("GET", f"books/{legacy}/files/translated.pdf")
+    assert response.status_code == 200
+    assert response.content == pdf.read_bytes()
+
+
 def test_failed_open_can_be_retried_without_an_incomplete_book(web, pdf, monkeypatch):
     original = library.Entry.save
 
@@ -120,7 +137,7 @@ def test_library_scan_skips_a_book_moved_during_the_scan(web, book, pdf, tmp_pat
 
 
 def test_response_wait_does_not_hold_book_lock(web, book, tmp_path, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
+    entered, release, deleted = threading.Event(), threading.Event(), threading.Event()
     original = Handler._send
     responses = {}
 
@@ -140,15 +157,24 @@ def test_response_wait_does_not_hold_book_lock(web, book, tmp_path, monkeypatch)
 
     monkeypatch.setattr(Handler, "_send", hold_response)
     monkeypatch.setattr(library, "move_to_trash", lambda path: shutil.move(path, tmp_path / "trashed"))
+    def delete():
+        responses["delete"] = web.call("DELETE", f"books/{book}").status_code
+        deleted.set()
+
     reader = threading.Thread(target=lambda: responses.setdefault("get", web.call("GET", f"books/{book}").status_code))
     reader.start()
+    remover = threading.Thread(target=delete)
     try:
         assert entered.wait(5)
-        assert web.call("DELETE", f"books/{book}").status_code == 200
+        remover.start()
+        assert deleted.wait(5), "DELETE waited for the held network response"
+        assert responses["delete"] == 200
     finally:
         release.set()
         reader.join(10)
-    assert responses == {"get": 200}
+        if remover.ident is not None:
+            remover.join(10)
+    assert responses == {"get": 200, "delete": 200}
 
 
 def test_delete_refuses_a_linked_book_directory(web, pdf, tmp_path, monkeypatch):
