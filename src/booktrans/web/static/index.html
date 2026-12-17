@@ -132,8 +132,9 @@ function watch(jobId){
   const poll = {id:jobId, timer:null, inFlight:false};
   S.poll = poll;
   const stop = ()=>{ if (S.poll!==poll) return false; clearInterval(poll.timer); S.poll=null; return true; };
-  const sync = async()=>{
-    try{ await refresh({preserveBook:["glossary","review"].includes(S.tab)?S.book:null}); }
+  // The selected book's own finished job changed what its editor shows; kept on screen, a Save would overwrite the result.
+  const sync = async j=>{
+    try{ await refresh({preserveBook:j?.book!==S.book && ["glossary","review"].includes(S.tab)?S.book:null}); }
     catch(error){ alert("Không cập nhật được trạng thái: "+error.message); }
   };
   poll.timer = setInterval(async()=>{
@@ -144,7 +145,7 @@ function watch(jobId){
       if (S.poll!==poll) return;
       showJob(j);
       if (j.kind==="translate" || j.kind==="prepare") paintLog(j.book, j.log);
-      if (!active(j) && stop()){ await sync(); if (!S.poll || S.poll.id===jobId) showJob(j); }
+      if (!active(j) && stop()){ await sync(j); if (!S.poll || S.poll.id===jobId) showJob(j); }
     }catch(e){ if (stop()) await sync(); }
     finally{ poll.inFlight = false; }
   },1000);
