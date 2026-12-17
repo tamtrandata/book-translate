@@ -123,11 +123,23 @@ async function refresh({preserveBook=null, only=null, quiet=false}={}){
   if (!applyState(state, seq)) return;
   if (only && (quiet || S.book!==only.book || S.tab!==only.tab || S.tab==="books")){
     if (S.tab==="books") paintList();
-    const j = cur()?.job; if (j) showJob(j);
+    const j = cur()?.job; if (j){ showJob(j); rebuildSeen(j); }
     return follow();
   }
   const b = cur();
   if (!(preserveBook && S.book===preserveBook && S.tab===tab && tab!=="books")) draw();
+}
+// S.rebuilds holds the page rebuilds this page has seen unfinished. Whichever answer first shows one over (a poll, a
+// button's, the start's) closes it here, once: an answer that finds it over also stops the poll.
+function rebuildSeen(j){
+  if (j.kind!=="rebuild") return;
+  if (active(j) || j.state==="paused"){ S.rebuilds[j.id] ??= {}; return; }
+  const asked = S.rebuilds[j.id]; if (!asked) return;
+  delete S.rebuilds[j.id]; asked.ended?.();
+  // Only a finished page changes what Duyệt shows; after a stop or a failure what is typed there stays.
+  if (j.state!=="done" || S.book!==j.book || S.tab!=="review") return;
+  if (asked.notice) S.notice = asked.notice;
+  draw(); showJob(j);
 }
 function paintList(){
   // Cells are updated in place: a redraw would drop the chosen upload file and a click landing on a rebuilt button.
@@ -171,15 +183,8 @@ function watch(jobId){
   // The selected book's own finished job changed what its editor shows; kept on screen, a Save would overwrite the result.
   const sync = async j=>{
     const only = {book:j?.book ?? S.book, tab:S.tab};
-    let quiet = false;
-    if (j?.kind==="rebuild"){
-      const asked = S.rebuilds[j.id];
-      if (j.state==="done" && asked && S.book===j.book && S.tab==="review") S.notice = asked.notice;
-      // Only a finished page changes what Duyệt shows; after a pause, a stop or a failure what is typed there stays.
-      quiet = j.state!=="done";
-      if (j.state!=="paused"){ asked?.ended(); delete S.rebuilds[j.id]; }
-    } else quiet = j?.state==="paused" && j.kind!=="translate";
-    try{ await refresh({only, quiet}); }
+    const quiet = j?.kind==="rebuild" || (j?.state==="paused" && j.kind!=="translate");
+    try{ await refresh({only, quiet}); if (j) rebuildSeen(j); }
     catch(error){ alert("Không cập nhật được trạng thái: "+error.message); }
   };
   poll.timer = setInterval(async()=>{
@@ -188,6 +193,7 @@ function watch(jobId){
     try{
       const j = await api("GET","jobs/"+jobId);
       if (S.poll!==poll) return;
+      if (j.kind==="rebuild") S.rebuilds[j.id] ??= {};
       showJob(j);
       if (j.kind==="translate" || j.kind==="prepare") paintLog(j.book, j.log);
       if (!active(j) && stop()){ await sync(j); if (!S.poll || S.poll.id===jobId) showJob(j); }
@@ -605,16 +611,11 @@ function vReview(){
         const r = await api("PUT",`books/${b.id}/paragraph`,{source:p.source,translation:ta.value});
         const page = R.data.page;
         const j = await api("POST",`books/${b.id}/rebuild`,{page});
-        const asked = S.rebuilds[j.id] = {
+        S.rebuilds[j.id] = {
           notice: ["Đã dựng lại trang "+page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"],
           ended: ()=>{ save.disabled=false; out.replaceChildren(); },
         };
         await refresh({only:{book:b.id, tab:"review"}, quiet:true});
-        const now = bookById(b.id)?.job;
-        if (now?.id===j.id && !active(now) && now.state!=="paused"){  // over before the first poll
-          delete S.rebuilds[j.id]; asked.ended();
-          if (now.state==="done" && S.book===b.id && S.tab==="review"){ S.notice = asked.notice; draw(); }
-        }
       }catch(e){ out.replaceChildren(msg(e.message,"bad")); save.disabled=false; }
     }},"Lưu và dựng lại trang này");
     return el("div",{class:"para "+level+(R.sel===p.id?" sel":""),id:"para-"+p.id,onclick:()=>{ if (R.sel!==p.id) select(p.id); }},

@@ -27,6 +27,8 @@ def _running(pid: int) -> bool:
 
 def _remove_abandoned(cache: Path) -> None:
     """A worker is stopped with SIGKILL, so the download it was in the middle of is cleared by a later worker."""
+    if os.name != "posix":
+        return  # on Windows os.kill(pid, 0) sends a console control event: it is not a probe
     for folder in cache.glob(f"*/{STAGING}*"):
         owner = folder.name.removeprefix(STAGING).partition("-")[0]
         if owner.isdecimal() and not _running(int(owner)):

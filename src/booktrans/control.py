@@ -91,13 +91,16 @@ class RunControl:
         with self._cond:
             return None if self.holding() else start()
 
-    def pause(self) -> None:
+    def pause(self) -> bool:
+        """False, changing nothing, once the run has put its result in place: no checkpoint is left to pause at."""
         with self._cond:
-            if self.holding():
-                return
-            self._mark(paused=True)
-            self._signal(signal.SIGSTOP)
-            self._settle()
+            if self._published:
+                return False
+            if not self.holding():
+                self._mark(paused=True)
+                self._signal(signal.SIGSTOP)
+                self._settle()
+            return True
 
     def resume(self) -> None:
         with self._cond:

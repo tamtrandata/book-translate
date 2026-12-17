@@ -556,7 +556,8 @@ class Handler(BaseHTTPRequestHandler):
             elif job.kind not in PAUSABLE or job.finished:
                 raise Refused(409, "Việc này không tạm dừng hay tiếp tục được.")
             elif parts[2] == "pause":
-                job.control.pause()
+                if not job.control.pause():
+                    raise Refused(409, "Việc này đã ghi xong kết quả nên không tạm dừng được nữa.")
             else:
                 job.control.resume()
             return self._json(200, {"ok": True})

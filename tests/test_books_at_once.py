@@ -7,6 +7,7 @@ import signal
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pymupdf
@@ -673,7 +674,8 @@ def test_a_stop_while_a_rebuilt_page_waits_to_be_put_in_leaves_the_books_pdf_as_
     assert list(mono.parent.glob("*.new")) == []
 
 
-def test_a_stop_after_the_rebuilt_page_is_in_is_refused(web, translated, monkeypatch):
+@pytest.mark.parametrize("press", ["cancel", "pause"])
+def test_a_stop_or_a_pause_after_the_rebuilt_page_is_in_is_refused(web, translated, monkeypatch, press):
     reached, gate = threading.Event(), threading.Event()
     plain = review.find_line_defects
 
@@ -687,8 +689,9 @@ def test_a_stop_after_the_rebuilt_page_is_in_is_refused(web, translated, monkeyp
     try:
         job = rebuild(web, translated)
         assert reached.wait(10)
-        answer = web.call("POST", f"jobs/{job}/cancel")
+        answer = web.call("POST", f"jobs/{job}/{press}")
         assert answer.status_code == 409, answer.text
+        assert state_of(web, job) == "running"
     finally:
         gate.set()
     until(lambda: state_of(web, job) == "done", "the rebuild finishes")
@@ -743,6 +746,20 @@ def test_a_download_folder_left_by_a_killed_worker_is_cleared_and_a_running_work
 
     assert not left.exists()
     assert (live / "half.onnx").read_bytes() == b"half a download"
+
+
+def test_no_process_is_signalled_to_find_abandoned_downloads_on_windows(tmp_path, monkeypatch):
+    """Review finding windows-asset-sweep-uses-console-signal: there, signal 0 is CTRL_C_EVENT."""
+    signalled = []
+    windows = SimpleNamespace(name="nt", kill=lambda pid, sig: signalled.append(pid))
+    folder = tmp_path / "models" / f"{booktrans_assets.STAGING}4812-k3j2"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(booktrans_assets, "os", windows)
+
+    booktrans_assets._remove_abandoned(tmp_path)
+
+    assert signalled == []
+    assert folder.exists()
 
 
 # -- the Claude plan ------------------------------------------------------------------------------------
