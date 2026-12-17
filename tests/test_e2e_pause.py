@@ -171,7 +171,7 @@ def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, s
         until(up, "the server answers", seconds=30)
         client = Booktrans(url)
         client.open_book()
-        work = tmp_path / "home" / "library" / client.book / "work"
+        work = tmp_path / "home" / "library" / client.book.split("~")[0] / "work"  # a book id is its folder name, ~, its generation
         if stage == "building":
             pid = client.freeze_the_build(client.start(), work)
             assert process_state(pid).startswith("T")

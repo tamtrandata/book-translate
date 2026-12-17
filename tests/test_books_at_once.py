@@ -6,12 +6,22 @@ import os
 import threading
 import time
 
+import httpx
 import pymupdf
 import pytest
 
-from booktrans.control import RunControl
+from booktrans.cache import Cache
+from booktrans.control import RunControl, Stopped
+from booktrans.engine import assets as booktrans_assets
+from booktrans.engine import babeldoc_engine
+from booktrans.languages import parse_pair
+from booktrans.pdflock import one_at_a_time
+from booktrans.providers.base import ProviderInterrupted
+from booktrans.providers import claude_cli
+from booktrans.translate import BookTranslator
 from booktrans.turns import Turns
-from booktrans.web.slots import slots_for
+from booktrans.web.jobs import Busy, Job, Jobs
+from booktrans.web.slots import SlottedEngine, slots_for
 from test_pause import held, restart, state_of, until  # noqa: F401  (fixtures)
 from test_web import book, pdf, web  # noqa: F401  (fixtures)
 from webfixtures import FakeEngine, make_pdf
@@ -140,9 +150,13 @@ def three(web, tmp_path, monkeypatch):
     entered: list[str] = []
     plain = FakeEngine.render
 
-    def render(self, pdf, translations, out_pdf, work, *args, **kwargs):
+    @one_at_a_time
+    def first_page(pdf):
         with pymupdf.open(pdf) as doc:
-            text = " ".join(doc[0].get_text().split())
+            return " ".join(doc[0].get_text().split())
+
+    def render(self, pdf, translations, out_pdf, work, *args, **kwargs):
+        text = first_page(pdf)
         name = next(n for n in ids if f"called {n}," in text)
         entered.append(name)
         assert gates[name].wait(30)
@@ -274,7 +288,302 @@ def test_a_pause_inside_the_wait_for_a_slot_is_left_out_of_the_clock_once():
     assert 0.1 <= control.clock() - start_at < 0.25
 
 
+# -- pause and stop around the wait, in every kind of job that waits ------------------------------------
+
+@pytest.fixture
+def one_slot(web):
+    """One slot, taken by the test until it calls the returned function."""
+    web.server.app.slots = slots = Turns(1)
+    taken = slots.held("sách khác")
+    taken.__enter__()
+    released = []
+
+    def release():
+        if not released:
+            released.append(1)
+            taken.__exit__(None, None, None)
+
+    yield release
+    for running in web.server.app.jobs.running():
+        running.control.stop()
+    release()
+
+
+@pytest.fixture
+def translated(web, alice):
+    start(web, alice)
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"books/{alice}")["files"] == ["alice.vi.pdf"]
+    return alice
+
+
+TRIAL = {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1-2"}
+
+
+def reread(web, book_id):
+    return web.ok("POST", f"books/{book_id}/prepare")["id"]
+
+
+def try_out(web, book_id):
+    return web.ok("POST", f"books/{book_id}/trial", TRIAL)["id"]
+
+
+def rebuild(web, book_id):
+    return web.ok("POST", f"books/{book_id}/rebuild", {"page": 2})["id"]
+
+
+@pytest.mark.parametrize("begin,method", [(reread, "extract"), (try_out, "extract"), (rebuild, "render")],
+                         ids=["reading", "trial", "rebuild"])
+def test_a_job_waiting_for_a_slot_can_be_paused_and_resumed(web, translated, monkeypatch, request, begin, method):
+    if begin is reread:  # a book that is already read asks for no slot
+        next(web.server.app.library.root.glob("*/work/paragraphs.json")).unlink()
+    entered: list[int] = []
+    plain = getattr(FakeEngine, method)
+
+    def counted(self, *args, **kwargs):
+        entered.append(1)
+        return plain(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeEngine, method, counted)
+    release = request.getfixturevalue("one_slot")
+    job = begin(web, translated)
+    until(lambda: web.ok("GET", f"jobs/{job}")["queued"] == ["sách khác"], "the job waits for the slot")
+
+    web.ok("POST", f"jobs/{job}/pause")
+    until(lambda: state_of(web, job) == "paused", "the waiting job is paused")
+    release()
+    time.sleep(0.5)  # the fact under test is that a free slot does not start a paused job
+    assert entered == []
+    assert web.ok("GET", f"books/{translated}")["job"]["state"] == "paused"
+
+    web.ok("POST", f"jobs/{job}/resume")
+    until(lambda: state_of(web, job) == "done", "the job runs after Resume")
+    assert entered
+
+
+def test_a_trial_stopped_while_its_pages_are_read_sends_nothing_to_a_model(web, alice, standin, monkeypatch):
+    reached, gate = threading.Event(), threading.Event()
+    plain = FakeEngine.extract
+
+    def extract(self, *args, **kwargs):
+        reached.set()
+        assert gate.wait(30)
+        return plain(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeEngine, "extract", extract)
+    sent = len(standin.requests)
+    try:
+        job = try_out(web, alice)
+        assert reached.wait(10)
+        web.ok("POST", f"jobs/{job}/cancel")
+    finally:
+        gate.set()
+    until(lambda: state_of(web, job) == "cancelled", "the trial ends as stopped")
+    assert [r for r in standin.requests[sent:] if r["path"].endswith("/chat/completions")] == []
+
+
+def test_a_rebuild_stopped_during_its_build_leaves_the_books_pdf_as_it_was(web, translated, monkeypatch):
+    app = web.server.app
+    mono = app.entry(translated).out / "alice.vi.pdf"
+    before = mono.read_bytes()
+    reached, gate = threading.Event(), threading.Event()
+    plain = FakeEngine.render
+
+    def render(self, *args, **kwargs):
+        plain(self, *args, **kwargs)
+        reached.set()
+        assert gate.wait(30)
+
+    monkeypatch.setattr(FakeEngine, "render", render)
+    try:
+        job = rebuild(web, translated)
+        assert reached.wait(10)
+        web.ok("POST", f"jobs/{job}/cancel")
+    finally:
+        gate.set()
+    until(lambda: state_of(web, job) == "cancelled", "the rebuild ends as stopped")
+    assert mono.read_bytes() == before
+
+
+class PausedOnArrival(Turns):
+    """Slots whose first taker is paused in the moment it gets its slot, before it has started anything."""
+
+    def __init__(self, control):
+        super().__init__(1)
+        self.control, self.arrived = control, threading.Event()
+
+    def held(self, name="", **how):
+        inner = super().held(name, **how)
+        if self.arrived.is_set() or name != "one":
+            return inner
+        outer = self
+
+        class Arrival:
+            def __enter__(self):
+                inner.__enter__()
+                outer.control.pause()
+                outer.arrived.set()
+
+            def __exit__(self, *exc):
+                return inner.__exit__(*exc)
+
+        return Arrival()
+
+
+@pytest.mark.parametrize("end", ["resume", "stop"])
+def test_a_pause_that_lands_with_the_slot_gives_the_slot_back_before_any_process_starts(tmp_path, monkeypatch, end):
+    started = tmp_path / "started"
+    stub = tmp_path / "python"
+    stub.write_text(f"#!/bin/sh\ntouch '{started}'\n")
+    stub.chmod(0o755)
+    monkeypatch.setattr(babeldoc_engine.sys, "executable", str(stub))
+    job = Job("prepare", "one")
+    slots = PausedOnArrival(job.control)
+    inner = babeldoc_engine.BabelDocEngine(parse_pair("en-vi"))
+    SlottedEngine(inner, slots, "one", job)
+    outcome: list = []
+
+    def run():
+        try:
+            outcome.append(inner._run_worker(tmp_path / "job.json", tmp_path / "stderr.log", None))
+        except Stopped:
+            outcome.append("stopped")
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert slots.arrived.wait(10)
+        other_got_it = threading.Event()
+
+        def other():
+            with slots.held("two"):
+                other_got_it.set()
+
+        second = threading.Thread(target=other, daemon=True)
+        second.start()
+        assert other_got_it.wait(5), "the paused job kept the slot"
+        assert not started.exists() and outcome == []
+        second.join(5)
+        if end == "resume":
+            job.control.resume()
+        else:
+            job.control.stop()
+    finally:
+        if thread.is_alive() and not (job.control.state == "running"):
+            thread.join(0.5)
+        thread.join(10)
+        if thread.is_alive():
+            job.control.stop()
+    assert outcome == ([0] if end == "resume" else ["stopped"])
+    assert started.exists() == (end == "resume")
+
+
+def test_a_job_refused_because_the_server_is_closing_leaves_the_last_runs_log(tmp_path):
+    log = tmp_path / "run-log.txt"
+    log.write_text("09:15:02\tok\tXong · 4 phút 12 giây\n")
+    jobs = Jobs()
+    jobs.close()
+    with pytest.raises(Busy):
+        jobs.start("translate", "alice~en-vi", lambda job: None, log_file=log)
+    assert log.read_text() == "09:15:02\tok\tXong · 4 phút 12 giây\n"
+
+
+# -- the cache BabelDOC processes share -----------------------------------------------------------------
+
+def test_a_download_that_goes_wrong_leaves_the_file_another_process_already_finished(tmp_path, monkeypatch):
+    import asyncio
+    import hashlib
+
+    from babeldoc.assets import assets
+
+    whole = b"the whole layout model" * 1000
+    cached = tmp_path / "model.onnx"
+    cached.write_bytes(whole)
+    seen_by_the_other_process = []
+
+    def answer(request):
+        seen_by_the_other_process.append(cached.read_bytes())
+        return httpx.Response(200, content=whole[:100])
+
+    monkeypatch.setattr(assets, "download_file", assets.download_file)
+    monkeypatch.setattr(assets.download_file.retry, "sleep", lambda seconds: asyncio.sleep(0))
+    plain_verify = assets.verify_file
+
+    def verify(path, sha3_256):
+        seen_by_the_other_process.append(cached.read_bytes() if cached.exists() else None)
+        return plain_verify(path, sha3_256)
+
+    monkeypatch.setattr(assets, "verify_file", verify)
+    booktrans_assets.install()
+
+    async def fetch(transport):
+        async with httpx.AsyncClient(transport=transport) as client:
+            await assets.download_file(client, "https://assets.invalid/model.onnx", cached, hashlib.sha3_256(whole).hexdigest())
+
+    with pytest.raises(Exception, match="corrupted|RetryError"):
+        asyncio.run(fetch(httpx.MockTransport(answer)))
+    assert seen_by_the_other_process and set(seen_by_the_other_process) == {whole}
+    assert cached.read_bytes() == whole
+
+    asyncio.run(fetch(httpx.MockTransport(lambda request: httpx.Response(200, content=whole))))
+    assert cached.read_bytes() == whole
+    assert list(tmp_path.iterdir()) == [cached]
+
+
 # -- the Claude plan ------------------------------------------------------------------------------------
+
+def test_a_call_that_gives_up_waiting_leaves_the_other_waiting_calls_in_line():
+    turns = Turns(1)
+    first_in, gave_up = threading.Event(), threading.Event()
+    served = threading.Event()
+
+    def paused():
+        if gave_up.is_set():
+            raise ProviderInterrupted("paused")
+
+    def one_book():
+        with turns.held():
+            served.set()
+
+    def other_book():
+        with pytest.raises(ProviderInterrupted), turns.held(check=paused):
+            pass
+
+    with turns.held():
+        ahead = threading.Thread(target=one_book, daemon=True)
+        ahead.start()
+        until(lambda: len(turns._waiting) == 1, "a call waits")
+        behind = threading.Thread(target=other_book)
+        behind.start()
+        until(lambda: len(turns._waiting) == 2, "a second call waits behind it")
+        gave_up.set()
+        behind.join(5)
+        assert not behind.is_alive() and not served.is_set()
+    assert served.wait(5), "the call ahead of the one that gave up was never served"
+
+
+@pytest.mark.parametrize("press", ["pause", "stop"])
+def test_no_claude_program_starts_once_pause_or_stop_has_returned(tmp_path, monkeypatch, press):
+    started = tmp_path / "started"
+    stub = tmp_path / "claude"
+    stub.write_text(f"#!/bin/sh\ntouch '{started}'\necho '{{\"result\": \"xong\"}}'\n")
+    stub.chmod(0o755)
+    provider = claude_cli.ClaudePlanProvider("sonnet", executable=str(stub))
+    provider.turns = Turns(4)
+    control = RunControl()
+    cache = Cache(tmp_path / "cache.sqlite")
+    BookTranslator(provider, cache, parse_pair("en-vi"), control=control)
+    cache.close()
+    plain = claude_cli.tempfile.TemporaryDirectory
+
+    def pressed_while_preparing(*args, **kwargs):
+        getattr(control, press)()  # after the call got its turn, before it starts the program
+        return plain(*args, **kwargs)
+
+    monkeypatch.setattr(claude_cli.tempfile, "TemporaryDirectory", pressed_while_preparing)
+    with pytest.raises(ProviderInterrupted):
+        provider.complete("system", "user")
+    assert not started.exists()
 
 def test_claude_calls_of_all_books_share_four_places(web, tmp_path, monkeypatch):
     running, release = tmp_path / "running", tmp_path / "release"

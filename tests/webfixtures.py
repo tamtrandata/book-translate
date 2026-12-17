@@ -10,6 +10,7 @@ import pymupdf
 
 from alice_text import P1, P2
 from booktrans.engine.base import LayoutEngine
+from booktrans.pdflock import one_at_a_time
 
 PAGE_TEXTS = [
     ["CHAPTER I. Down the Rabbit-Hole", P1],
@@ -18,6 +19,8 @@ PAGE_TEXTS = [
 ]
 
 
+# Books run in parallel threads and PyMuPDF is not thread-safe, so every use of it here takes the app's lock.
+@one_at_a_time
 def make_pdf(path, pages=PAGE_TEXTS):
     with pymupdf.open() as doc:
         for blocks in pages:
@@ -30,6 +33,7 @@ def make_pdf(path, pages=PAGE_TEXTS):
     return path
 
 
+@one_at_a_time
 def make_scan_pdf(path):
     """A page that is only a picture: no text layer."""
     with pymupdf.open() as doc:
@@ -41,12 +45,26 @@ def make_scan_pdf(path):
     return path
 
 
+@one_at_a_time
 def _blocks(pdf):
     with pymupdf.open(pdf) as doc:
-        for number, page in enumerate(doc, 1):
-            for b in page.get_text("blocks"):
-                if b[6] == 0:
-                    yield number, tuple(b[:4]), " ".join(b[4].split())
+        return [(number, tuple(b[:4]), " ".join(b[4].split()))
+                for number, page in enumerate(doc, 1) for b in page.get_text("blocks") if b[6] == 0]
+
+
+@one_at_a_time
+def _draw(pdf, translations, out_pdf, wanted):
+    with pymupdf.open() as doc:
+        with pymupdf.open(pdf) as src:
+            for number, page in enumerate(src, 1):
+                if wanted is not None and number not in wanted:
+                    continue
+                new = doc.new_page(width=page.rect.width, height=page.rect.height)
+                for n, box, text in _blocks(pdf):
+                    if n == number:
+                        new.insert_textbox(pymupdf.Rect(*box) + (0, 0, 0, 40), translations.get(text, text), fontsize=8)
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(out_pdf)
 
 
 def _emit(progress, stages):
@@ -77,15 +95,4 @@ class FakeEngine(LayoutEngine):
     def render(self, pdf, translations, out_pdf, work, pages=None, progress=None):
         _emit(progress, FakeEngine.render_stages)
         FakeEngine.renders.append(pages)
-        wanted = None if pages is None else {int(pages)}
-        with pymupdf.open() as doc:
-            with pymupdf.open(pdf) as src:
-                for number, page in enumerate(src, 1):
-                    if wanted is not None and number not in wanted:
-                        continue
-                    new = doc.new_page(width=page.rect.width, height=page.rect.height)
-                    for n, box, text in _blocks(pdf):
-                        if n == number:
-                            new.insert_textbox(pymupdf.Rect(*box) + (0, 0, 0, 40), translations.get(text, text), fontsize=8)
-            out_pdf.parent.mkdir(parents=True, exist_ok=True)
-            doc.save(out_pdf)
+        _draw(pdf, translations, out_pdf, None if pages is None else {int(pages)})

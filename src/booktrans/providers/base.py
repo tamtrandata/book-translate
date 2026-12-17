@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
 
 
 class ProviderError(RuntimeError):
@@ -58,6 +61,11 @@ class Provider(ABC):
     def holding(self) -> bool:
         """True when the owner asked the run to pause or stop. The translator points this at its run's control."""
         return False
+
+    def launch(self, start: Callable[[], T]) -> T | None:
+        """Calls `start`, or returns None without calling it when the run is on hold. The translator points this
+        at its run's control, for a provider that starts a program per request."""
+        return start()
 
     @abstractmethod
     def complete(self, system: str, user: str) -> Completion: ...

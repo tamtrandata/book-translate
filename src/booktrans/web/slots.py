@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
@@ -27,11 +27,12 @@ def physical_memory() -> int:
 
 
 class SlottedEngine(LayoutEngine):
-    """`inner` with a slot held for the length of each call that starts BabelDOC."""
+    """`inner`, taking a slot of `slots` for as long as each of its BabelDOC processes lives."""
 
     def __init__(self, inner: LayoutEngine, slots: Turns, book_name: str, job: Job):
         self.inner, self.slots, self.book_name, self.job = inner, slots, book_name, job
         self.control = job.control
+        inner.slot = self._slot
 
     @property
     def control(self):
@@ -53,22 +54,24 @@ class SlottedEngine(LayoutEngine):
 
         held = self.slots.held(self.book_name, check=check, ready=lambda: control.state == "running",
                                queued=self.job.wait_for_slot)
-        control.checkpoint()
         with control.queued():
             held.__enter__()
         try:
-            control.checkpoint()
+            check()  # a stop that arrived with the slot; a pause is for the engine, which gives the slot back
             yield
         finally:
             held.__exit__(None, None, None)
 
     def extract(self, *args, **kwargs) -> list[str]:
-        with self._slot():
+        with self._around():
             return self.inner.extract(*args, **kwargs)
 
     def render(self, *args, **kwargs) -> None:
-        with self._slot():
+        with self._around():
             self.inner.render(*args, **kwargs)
+
+    def _around(self):
+        return nullcontext() if self.inner.takes_slot else self._slot()
 
     def read_pieces(self, pdf: Path, paragraphs: list[str]):
         return self.inner.read_pieces(pdf, paragraphs)

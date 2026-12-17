@@ -84,17 +84,26 @@ class ClaudePlanProvider(Provider):
         env = {k: v for k, v in os.environ.items() if not _bills_elsewhere(k)}
         with tempfile.TemporaryDirectory() as cwd:
             try:
-                proc = subprocess.run(
-                    command, input=user, capture_output=True, text=True, timeout=self._timeout, cwd=cwd, env=env
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ProviderError(f"claude gave no answer within {self._timeout:.0f} s") from exc
+                proc = self.launch(lambda: subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd, env=env
+                ))
             except OSError as exc:
                 raise ProviderError(f"claude could not be started: {exc}") from exc
+            if proc is None:
+                raise ProviderInterrupted("the run was paused or stopped before this request was sent")
+            with proc:
+                try:
+                    stdout, stderr = proc.communicate(user, timeout=self._timeout)
+                except subprocess.TimeoutExpired as exc:
+                    proc.kill()
+                    raise ProviderError(f"claude gave no answer within {self._timeout:.0f} s") from exc
+                except BaseException:
+                    proc.kill()
+                    raise
         if proc.returncode != 0:
-            raise ProviderError(f"claude exited with {proc.returncode}: {proc.stderr.strip()[:300]}")
+            raise ProviderError(f"claude exited with {proc.returncode}: {stderr.strip()[:300]}")
         try:
-            data = json.loads(proc.stdout)
+            data = json.loads(stdout)
             text = data["result"]
         except (ValueError, KeyError, TypeError) as exc:
             raise ProviderError(f"claude printed an unreadable answer ({exc!r})") from exc

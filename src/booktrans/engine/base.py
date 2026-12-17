@@ -9,6 +9,7 @@ without touching translation, checks, cache or export.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Callable
 
@@ -21,6 +22,10 @@ from ..paragraphs import Piece
 class LayoutEngine(ABC):
     name: str
     version: str
+    # Set by a server whose books share BabelDOC slots: a context manager factory. An engine with takes_slot holds it
+    # while each worker process lives; for any other engine the server holds it around the whole call.
+    takes_slot = False
+    slot: Callable[[], AbstractContextManager] = nullcontext
     control: RunControl | None = None  # set for a run the owner can pause or stop
 
     @abstractmethod

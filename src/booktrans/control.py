@@ -8,7 +8,9 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
-from typing import Callable, Iterator
+from typing import Callable, Iterator, TypeVar
+
+T = TypeVar("T")
 
 
 class Stopped(Exception):
@@ -78,6 +80,15 @@ class RunControl:
     def holding(self) -> bool:
         """True once a pause or a stop was asked for: nothing new may be sent, and a failed send is not retried."""
         return self._paused or self._stopped or self._closing
+
+    def launch(self, start: Callable[[], T]) -> T | None:
+        """What `start` returns, or None without calling it once a pause or a stop was asked for.
+
+        Under the lock the presses take, so none can return between the check and the start. `start` must
+        only start the work, not wait for it.
+        """
+        with self._cond:
+            return None if self.holding() else start()
 
     def pause(self) -> None:
         with self._cond:
@@ -180,7 +191,10 @@ class RunControl:
 
     @contextmanager
     def queued(self) -> Iterator[None]:
-        """Like `waiting`, for the owning thread while it waits its turn for a shared resource: not work time."""
+        """Like `waiting`, for the owning thread while it waits its turn for a shared resource: not work time.
+
+        Unlike `waiting` it comes back while the run is paused, so that the caller can give the turn back.
+        """
         with self._cond:
             self._mark(queued=True)
             self._leave()
@@ -189,7 +203,6 @@ class RunControl:
         finally:
             with self._cond:
                 self._mark(queued=False)
-                self._wait_while_paused()
                 self._working += 1
 
     @contextmanager

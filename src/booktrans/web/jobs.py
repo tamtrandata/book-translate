@@ -196,16 +196,17 @@ class Jobs:
             self.writes.reserve(book_id)
             job = None
             try:
-                if log_file and not resume:
-                    log_file.parent.mkdir(parents=True, exist_ok=True)
-                    log_file.write_text("")
-                job = Job(kind, book_id, log_file)
-                if resume:
-                    job.continue_log()
-                thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
                 with self._lock:
+                    # Before the log file is emptied: a refused job leaves the previous run's log as it was.
                     if self._closing:
                         raise Busy("Máy chủ đang tắt.")
+                    if log_file and not resume:
+                        log_file.parent.mkdir(parents=True, exist_ok=True)
+                        log_file.write_text("")
+                    job = Job(kind, book_id, log_file)
+                    if resume:
+                        job.continue_log()
+                    thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
                     self._jobs[job.id] = job
                     self._threads.append(thread)
                 thread.start()

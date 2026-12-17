@@ -66,7 +66,8 @@ still shown after the server restarts; the next translation replaces it.
 and a BabelDOC build is frozen where it is (it keeps its memory, about 1.5 GB). "Tiếp tục" goes on with the settings and
 glossary the run started with. A paused run is saved as `work/run-state.json` and is still paused after the server
 restarts (a build then starts over, at no translation cost). Until it is continued or stopped no other job can run on that
-book; other books are not affected. A build frozen by a pause keeps its turn.
+book; other books are not affected. A build frozen by a pause keeps its turn. Reading a book, a trial and a one-page rebuild have the same two
+buttons; unlike a translation, one of them paused when the server exits is not kept and has to be started again.
 "Dừng hẳn" ends the run: paragraphs already translated stay in the cache and the previous PDFs stay as they were.
 On macOS, "Xoá" moves the selected book's whole library folder to Trash after confirmation. Exported PDFs inside
 that folder go with it; files saved elsewhere do not. A running or paused book must finish or be stopped first.

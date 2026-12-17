@@ -98,6 +98,7 @@ class BookTranslator:
         self.control = control or RunControl()
         if control is not None:
             provider.holding = control.holding
+            provider.launch = control.launch
         self.log = log
         self._flag_lines = self._provider_errors = 0
         self.genre, self.glossary, self.workers, self.max_usd = genre, glossary, workers, max_usd

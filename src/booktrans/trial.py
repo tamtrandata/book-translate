@@ -6,8 +6,10 @@ import html
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .cache import Cache
+from .control import RunControl
 from .languages import Pair
 from .providers.base import Provider, ProviderError
 from .translate import BookTranslator
@@ -25,7 +27,8 @@ class TrialColumn:
 
 
 def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work: Path, *,
-              genre: str | None = None, pieces=None) -> list[TrialColumn]:
+              genre: str | None = None, pieces=None, control: RunControl | None = None,
+              charge: Callable[[float], None] = lambda usd: None) -> list[TrialColumn]:
     if not MIN_MODELS <= len(providers) <= MAX_MODELS:
         raise ValueError(f"a trial compares {MIN_MODELS} to {MAX_MODELS} models, got {len(providers)}")
     columns = []
@@ -33,13 +36,18 @@ def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work
         cache = Cache(work / f"trial-{p.name}-{p.model.replace('/', '_')}.sqlite")
         before = cache.spent()
         try:
-            r = BookTranslator(p, cache, pair, genre=genre).run(paragraphs, pieces=pieces)
+            if control:
+                control.checkpoint()
+            r = BookTranslator(p, cache, pair, genre=genre, control=control).run(paragraphs, pieces=pieces)
+            if control:
+                control.checkpoint()  # a stopped run comes back with its paragraphs missing: that is no column
             columns.append(TrialColumn(p.identity(), [r.translations.get(t, "") for t in paragraphs],
                                        cache.spent() - before, len(r.flags)))
         except ProviderError as exc:  # one failing model must not hide the others
             # What it answered before failing was billed all the same, and the cache holds that amount.
             columns.append(TrialColumn(p.identity(), [""] * len(paragraphs), cache.spent() - before, 0, str(exc)))
         finally:
+            charge(cache.spent() - before)
             cache.close()
     return columns
 

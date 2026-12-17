@@ -28,6 +28,7 @@ class EngineError(RuntimeError):
 
 class BabelDocEngine(LayoutEngine):
     name = "babeldoc"
+    takes_slot = True
 
     def __init__(self, pair: Pair):
         self.pair = pair
@@ -68,12 +69,25 @@ class BabelDocEngine(LayoutEngine):
                     proc.kill()
                     raise
             return proc.returncode
-        control.checkpoint()
         pid_file = job_file.parent / PID_FILE
+        code = None
+        while code is None:
+            control.checkpoint()  # a pause is waited out here, without a slot
+            with self.slot(), errors.open("wb") as err:
+                code = self._run_controlled(command, err, pid_file, progress)
+        control.checkpoint()  # a killed worker is the owner's stop, not a BabelDOC failure
+        return code
+
+    def _run_controlled(self, command: list[str], err, pid_file: Path, progress: Progress | None) -> int | None:
+        """The worker's exit code; None when a pause or stop came first and no worker was started."""
+        control = self.control
         # Its own process group, so one signal reaches it and whatever BabelDOC starts.
-        with errors.open("wb") as err, subprocess.Popen(
+        proc = control.launch(lambda: subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, process_group=0,
-        ) as proc:
+        ))
+        if proc is None:
+            return None
+        with proc:
             try:
                 with control.process(proc):
                     pid_file.write_text(str(proc.pid))
@@ -82,7 +96,6 @@ class BabelDocEngine(LayoutEngine):
             finally:
                 if proc.poll() is not None:
                     pid_file.unlink(missing_ok=True)
-        control.checkpoint()  # a killed worker is the owner's stop, not a BabelDOC failure
         return proc.returncode
 
     @staticmethod

@@ -47,6 +47,7 @@ PAGES_PATTERN = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MODEL_LIST_SECONDS = 600
 CLAUDE_REQUESTS_AT_ONCE = 4  # one plan's allowance serves every book
+PAUSABLE = ("prepare", "trial", "rebuild", "translate")  # the kinds that wait for a slot
 MODE_NAMES = {"full": "toàn bộ cuốn", "print": "sách in song ngữ", "side-by-side": "hai trang ngang song ngữ"}
 
 
@@ -228,6 +229,7 @@ class App:
             job.stage = "Đọc sách"
             book, engine = entry.book, self.engine(entry, job)
             bk.ensure_prepared(book, engine, None, job, job.control.clock)
+            job.control.checkpoint()
             job.step("Đọc sách · tìm vị trí từng đoạn trên trang")
             review.locations(book, engine)
             job.step(None)
@@ -356,13 +358,13 @@ class App:
             raise Refused(400, "Dịch thử so sánh từ 2 đến 4 model.")
         if not PAGES_PATTERN.fullmatch(pages):
             raise Refused(400, "Số trang phải có dạng 5-7 hoặc 1,3,5.")
-        for spec in models:
-            self.provider(spec)
+        providers = {spec: self.provider(spec) for spec in models}
         s = entry.meta["settings"]
 
         def work(job: Job) -> None:
             job.stage = "Dịch thử"
-            cols = bk.trial(entry.book, self.engine(entry, job), models, pages, s["genre"], self.provider)
+            cols = bk.trial(entry.book, self.engine(entry, job), models, pages, s["genre"], providers.__getitem__,
+                            job.control)
             job.result = {"models": [{"model": c.model, "cost_usd": c.cost_usd, "flagged": c.flagged, "error": c.error}
                                      for c in cols]}
 
@@ -377,7 +379,7 @@ class App:
 
         def work(job: Job) -> None:
             job.stage = f"Dựng lại trang {page}"
-            outputs = review.rebuild_page(entry.book, self.engine(entry, job), entry.out, page)
+            outputs = review.rebuild_page(entry.book, self.engine(entry, job), entry.out, page, job.control)
             job.result = {"page": page, "files": sorted(p.name for p in outputs.values())}
 
         return self.jobs.start("rebuild", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
@@ -545,7 +547,7 @@ class Handler(BaseHTTPRequestHandler):
             job = app.jobs.get(parts[1])
             if parts[2] == "cancel":
                 job.control.stop()
-            elif job.kind != "translate" or job.finished:
+            elif job.kind not in PAUSABLE or job.finished:
                 raise Refused(409, "Việc này không tạm dừng hay tiếp tục được.")
             elif parts[2] == "pause":
                 job.control.pause()

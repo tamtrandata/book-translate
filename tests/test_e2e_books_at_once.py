@@ -1,6 +1,11 @@
 """Intent: two different books are read and built at the same time and each comes out as it does alone (captain's words:
 "cho phép dịch cùng 1 lúc nhiều sách khác nhau"; approved plan DISS-54). Real BabelDOC on Alice A5 pages 4-6 and Think
 Bayes pages 20-21, real server, stand-in provider. Needs BabelDOC's model files and ~3 GB memory; run with: pytest -m e2e"""
+import os
+import signal
+import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -12,10 +17,15 @@ import pytest
 from booktrans.turns import Turns
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
+from standin import pseudo_vi
+from test_e2e_pause import Booktrans, group_members, process_state, until
 
 pytestmark = pytest.mark.e2e
 FIXTURES = {"alice": Path("tests/fixtures/alice-a5-p4-6.pdf").resolve(),
             "bayes": Path("tests/fixtures/think-bayes-formulas-p20-21.pdf").resolve()}
+# A few words printed only in that book, as the stand-in provider translates them: they are in a PDF only if that
+# book's own text was translated and built into it.
+ONLY_IN = {"alice": "of having nothing to do", "bayes": "there are two bowls of cookies"}
 
 
 @pytest.fixture
@@ -79,7 +89,77 @@ def test_two_books_go_through_babeldoc_side_by_side_into_their_own_pdfs(served):
         assert translate(app, http, [book]) == 1
         alone[book] = pages_of(app, book)
     assert [len(alone[book]) for book in books] == [3, 2]
-    assert alone[books[0]] != alone[books[1]][:len(alone[books[0]])]
 
     assert translate(app, http, books) == 2
-    assert {book: pages_of(app, book) for book in books} == alone
+    together = {book: pages_of(app, book) for book in books}
+    for own, book in zip(FIXTURES, books):
+        text = " ".join(" ".join(together[book]).split()).lower()
+        for name, words in ONLY_IN.items():
+            assert (pseudo_vi(words).lower() in text) == (name == own), f"{name}'s words, looked for in {own}"
+    assert together == alone
+
+
+def test_a_server_that_exits_with_two_builds_frozen_leaves_neither_behind(tmp_path, standin):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {**os.environ, "BOOKTRANS_HOME": str(tmp_path / "home"), "BOOKTRANS_DEEPSEEK_URL": standin.url,
+           "DEEPSEEK_API_KEY": "stand-in-key"}
+    # Two slots whatever memory this computer has; everything else is the command a person runs.
+    serve = ("import sys; from booktrans.web import slots, server; server.physical_memory = lambda: 16 * 1024**3; "
+             "from booktrans.cli import main; sys.exit(main())")
+    server = subprocess.Popen([sys.executable, "-c", serve, "serve", "--no-browser", "--port", str(port)],
+                              env=env, stdout=subprocess.DEVNULL)
+    pids: list[int] = []
+    try:
+        url = f"http://127.0.0.1:{port}"
+
+        def up():
+            try:
+                return httpx.get(url + "/").status_code == 200
+            except httpx.ConnectError:
+                return False
+
+        until(up, "the server answers", seconds=30)
+        clients = {name: Booktrans(url) for name in FIXTURES}
+        for name, client in clients.items():
+            client.book = client.call("POST", f"books?name={name}.pdf&pair=en-vi", content=FIXTURES[name].read_bytes())["id"]
+        for client in clients.values():
+            until(lambda: client.job()["state"] == "done", "the book is read")
+            client.call("PUT", f"books/{client.book}/settings", json={"mode": "full", "max_usd": 5})
+
+        jobs = {name: client.start() for name, client in clients.items()}
+        works = {name: tmp_path / "home" / "library" / client.book.split("~")[0] / "work" for name, client in clients.items()}
+
+        unfrozen = set(jobs)
+
+        def both_frozen():
+            # Each build is paused as soon as it has a process: a short one could otherwise end before the other starts.
+            for name in sorted(unfrozen):
+                j = clients[name].call("GET", f"jobs/{jobs[name]}")
+                assert j["state"] == "running", (name, j)
+                try:
+                    pid = int((works[name] / "babeldoc.pid").read_text())
+                except (FileNotFoundError, ValueError):
+                    continue
+                clients[name].call("POST", f"jobs/{jobs[name]}/pause")
+                pids.append(pid)
+                unfrozen.discard(name)
+            return not unfrozen
+
+        until(both_frozen, "both books have a BabelDOC process")
+        for name, client in clients.items():
+            until(lambda: client.call("GET", f"jobs/{jobs[name]}")["state"] == "paused", f"{name} settles", seconds=15)
+        assert [process_state(pid)[:1] for pid in pids] == ["T", "T"]
+
+        server.send_signal(signal.SIGTERM)
+        assert server.wait(timeout=15) == 0
+        until(lambda: not any(group_members(pid) for pid in pids), "both frozen BabelDOCs are gone", seconds=5)
+        assert [(work / "run-state.json").exists() for work in works.values()] == [True, True]
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+        for pid in pids:
+            if group_members(pid):
+                os.killpg(pid, signal.SIGKILL)

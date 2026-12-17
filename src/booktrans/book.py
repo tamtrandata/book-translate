@@ -203,15 +203,16 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
 
 
 def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre: str | None,
-          provider_for: Callable[[str], Provider] = make_provider) -> list[TrialColumn]:
+          provider_for: Callable[[str], Provider] = make_provider,
+          control: RunControl | None = None) -> list[TrialColumn]:
     """Translate `pages` with each model, side by side; the money spent counts toward the book's ceiling."""
     paragraphs = engine.extract(book.pdf, book.work, pages)
-    columns = run_trial(paragraphs, [provider_for(s) for s in specs], book.pair, book.work, genre=genre,
-                        pieces=engine.read_pieces(book.pdf, paragraphs))
     ledger = book.cache
     try:
-        for c in columns:
-            ledger.add_spend(c.cost_usd)
+        # Charged model by model: a trial that is stopped has still paid for the answers it got.
+        columns = run_trial(paragraphs, [provider_for(s) for s in specs], book.pair, book.work, genre=genre,
+                            pieces=engine.read_pieces(book.pdf, paragraphs), control=control,
+                            charge=ledger.add_spend)
     finally:
         ledger.close()
     write_report(paragraphs, columns, book.work / "trial.html")

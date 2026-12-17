@@ -59,8 +59,9 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
     from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
     from babeldoc.translator.translator import BaseTranslator
 
-    from booktrans.engine import fonts
+    from booktrans.engine import assets, fonts
 
+    assets.install()
     fonts.install(job["lang_out"])
     collected: list[str] = []
     mapping: dict[str, str] = job.get("translations", {})

@@ -15,6 +15,7 @@ import pymupdf
 
 from . import book as bk
 from .checks import check
+from .control import RunControl
 from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary
@@ -190,7 +191,8 @@ def save_edit(book: bk.Book, source: str, text: str) -> list[dict]:
     return [asdict(i) for i in issues]
 
 
-def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> dict[str, Path]:
+def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
+                 control: RunControl | None = None) -> dict[str, Path]:
     """Build page `page` again from the current translations, put it into the full translation in place,
     and rebuild the bilingual files that already exist from the changed PDF."""
     mono = book.mono_path(out_dir)
@@ -198,7 +200,9 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) 
         raise ValueError("the book has not been translated and exported yet")
     translations = bk.current_translations(book)
     one = book.work / "page-rebuild.pdf"
-    broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page))
+    broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page), control=control)
+    if control:
+        control.checkpoint()  # a pause or stop during the last build comes before the book's PDF is replaced
     _splice(mono, one, page)
     one.unlink(missing_ok=True)
     broken, glued = find_line_defects(mono, translations)  # the whole book's lines, not only this page's
