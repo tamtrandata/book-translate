@@ -14,6 +14,7 @@ from pathlib import Path
 import pymupdf
 
 from . import book as bk
+from . import figures as figs
 from .checks import check
 from .control import RunControl
 from .engine.base import LayoutEngine
@@ -23,7 +24,7 @@ from .linebreaks import find_line_defects
 from .paragraphs import keep_as_is
 from .pdflock import one_at_a_time
 from .placeholders import strip_placeholders
-from .translate import FATAL_KINDS
+from .translate import FATAL_KINDS, check_label
 
 
 class EditRefused(ValueError):
@@ -63,7 +64,10 @@ def _marks(book: bk.Book) -> dict[str, dict]:
         glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
         formulas = _formulas_of(book)
         for source, text in json.loads(book.edits_file.read_text()).items():
-            issues = check(source, text, book.pair, glossary, formulas.get(source, ()))
+            if figs.is_label_key(source):
+                issues = check_label(figs.key_text(source), text, book.pair, glossary)
+            else:
+                issues = check(source, text, book.pair, glossary, formulas.get(source, ()))
             marks.pop(source, None)
             if issues:
                 marks[source] = {"source": source, "kept_source": False, "issues": [asdict(i) for i in issues]}
@@ -103,6 +107,26 @@ def _layout_marks(book: bk.Book, pages_of: dict[str, set[int]], translations: di
         for source, text in translations.items():
             if tail in text:
                 out += [{"page": pg, "kind": "cut_off", "detail": "…" + tail} for pg in sorted(pages_of.get(source, ()))]
+    return out
+
+
+def _labels_on(book: bk.Book, page: int, marks: dict[str, dict], edits: dict[str, str]) -> list[dict]:
+    """The figure labels of `page`, as the review screen lists them; none unless the translation has figure text."""
+    labels = bk.current_labels(book)
+    if not labels:
+        return []
+    report_file = book.work / "layout-report.json"
+    report = json.loads(report_file.read_text()) if report_file.exists() else {}
+    left = {(x["page"], x["text"], x["translation"]) for x in report.get("figure_text", [])}
+    out = []
+    for key, translation in labels.items():
+        if figs.key_page(key) != page:
+            continue
+        flag = marks.get(key)
+        text = figs.key_text(key)
+        out.append({"key": key, "source": text, "translation": translation, "edited": key in edits,
+                    "kept_source": bool(flag and flag["kept_source"]), "issues": flag["issues"] if flag else [],
+                    "does_not_fit": (page, text, " ".join(translation.split())) in left})
     return out
 
 
@@ -150,7 +174,8 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> 
         if translated_page is not None:
             translated_page.close()
     layout = [{"kind": m["kind"], "detail": m["detail"]} for m in _layout_marks(book, pages_of, translations) if m["page"] == page]
-    return {"page": page, "pages": total, "size": size, "paragraphs": out, "layout": layout, "translated": mono.exists()}
+    return {"page": page, "pages": total, "size": size, "paragraphs": out, "labels": _labels_on(book, page, marks, edits),
+            "layout": layout, "translated": mono.exists()}
 
 
 def flagged_pages(book: bk.Book, engine: LayoutEngine) -> list[dict]:
@@ -166,6 +191,10 @@ def flagged_pages(book: bk.Book, engine: LayoutEngine) -> list[dict]:
         flag = marks.get(text)
         if flag and (flag["issues"] or flag["kept_source"]):
             note(page, "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn")
+    labels = bk.current_labels(book) or {}
+    for key, flag in marks.items():
+        if key in labels and (flag["issues"] or flag["kept_source"]):
+            note(figs.key_page(key), "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn")
     translations = bk.current_translations(book) if (book.work / "translations.json").exists() else {}
     for m in _layout_marks(book, pages_of, translations):
         note(m["page"], "warn")
@@ -178,10 +207,15 @@ def save_edit(book: bk.Book, source: str, text: str) -> list[dict]:
     Placeholders must survive and the text must not be empty, or the page could not be built. Every
     other finding is kept as a mark on the paragraph: the owner has the last word on wording.
     """
-    if source not in set(bk.load_paragraphs(book)):
-        raise EditRefused("this paragraph is not in the book")
     glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
-    issues = check(source, text, book.pair, glossary, _formulas_of(book).get(source, ()))
+    if figs.is_label_key(source):
+        if source not in (bk.current_labels(book) or {}):
+            raise EditRefused("this figure label is not in the book")
+        issues = check_label(figs.key_text(source), text, book.pair, glossary)
+    else:
+        if source not in set(bk.load_paragraphs(book)):
+            raise EditRefused("this paragraph is not in the book")
+        issues = check(source, text, book.pair, glossary, _formulas_of(book).get(source, ()))
     fatal = [i for i in issues if i.severity == "error" and i.kind in FATAL_KINDS]
     if fatal:
         raise EditRefused("; ".join(i.detail for i in fatal))
@@ -201,6 +235,12 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     translations = bk.current_translations(book)
     one = book.work / "page-rebuild.pdf"
     broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page), control=control)
+    figure_text = bk.paint_figures(book, one, str(page))
+    if figure_text is not None:
+        # The report describes the whole book: the other pages keep what their own build found.
+        report_file = book.work / "layout-report.json"
+        before = json.loads(report_file.read_text()).get("figure_text", []) if report_file.exists() else []
+        figure_text = sorted([x for x in before if x["page"] != page] + figure_text, key=lambda x: x["page"])
     spliced = _splice(mono, one, page)
     # Published outside the PyMuPDF lock: the wait for that lock can be long, and a stop during it must win.
     try:
@@ -212,7 +252,7 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
         spliced.unlink(missing_ok=True)
     one.unlink(missing_ok=True)
     broken, glued = find_line_defects(mono, translations)  # the whole book's lines, not only this page's
-    bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes)
+    bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes, figure_text=figure_text)
     outputs = {"full": mono}
     for name, export in (("print", export_print), ("side-by-side", export_side_by_side)):
         target = book.export_path(out_dir, name)

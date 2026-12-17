@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import book as bk
-from .. import review
+from .. import review, vision
 from ..cache import Cache
 from ..control import Closing, Stopped
 from ..engine.babeldoc_engine import PID_FILE, BabelDocEngine
@@ -197,9 +197,34 @@ class App:
             "models": {"deepseek": [f"deepseek:{m}" for m in DEEPSEEK_MODELS],
                        "claude": [f"claude:{m}" for m in CLAUDE_MODELS]},
             "keys": {p: bool(get_key(p)) for p in PROVIDERS_WITH_KEYS},
+            "ocr_unavailable": vision.unavailable_reason(),
             "books": books,
             "busy": [b["job"] for b in books if b["job"] and b["job"]["state"] in ("running", "pausing", "paused")],
         }
+
+    @staticmethod
+    def refuse_without_ocr(entry, settings: dict) -> None:
+        reason = vision.unavailable_reason(entry.book.pair.src) if settings.get("ocr") else None
+        if reason:
+            raise Refused(409, f"Cuốn này đang bật dịch chữ trong hình, nhưng máy này chưa làm được. {reason} "
+                               "Bỏ tích ô đó ở mục «1. Kiểu dịch» để dịch không có chữ trong hình.")
+
+    def read_figures_for_quote(self, book_id: str) -> None:
+        """A quote with OCR on needs the figures' words. Reading them takes a while, so it holds the book the way
+        a job does and not the book's lock, which the book list waits for."""
+        with self.jobs.writes.guard(book_id):
+            entry = self.entry(book_id)
+            if not entry.meta["settings"].get("ocr") or not bk.is_prepared(entry.book):
+                return
+            self.refuse_without_ocr(entry, entry.meta["settings"])
+            if bk.figures_read(entry.book):
+                return
+            self.refuse_if_paused(entry)
+            self.jobs.writes.reserve(book_id)
+        try:
+            bk.read_figures(entry.book)
+        finally:
+            self.jobs.writes.release(book_id)
 
     def quote(self, entry) -> dict:
         book = entry.book
@@ -208,7 +233,7 @@ class App:
         s = entry.meta["settings"]
         provider = self.provider(s["model"])
         try:
-            q = bk.quote(book, provider, s["genre"])
+            q = bk.quote(book, provider, s["genre"], bk.read_figures(book) if s.get("ocr") else None)
         except bk.GlossaryNotApproved:
             raise Refused(409, "Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
         ledger = book.cache
@@ -244,6 +269,7 @@ class App:
                   ["side-by-side"] if s["mode"] == "bilingual" else []
         if not bk.is_prepared(entry.book):
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
+        self.refuse_without_ocr(entry, s)
 
         def work(job: Job) -> None:
             book, engine, control = entry.book, self.engine(entry, job), job.control
@@ -285,8 +311,9 @@ class App:
                 # A run paused while building has its translations on disk: going back through the translator
                 # would send the paragraphs the provider had failed, and resuming a build costs nothing.
                 if job.stage == "Dịch":
+                    figures = bk.read_figures(book, log=job, control=control) if s.get("ocr") else None
                     result = bk.translate(book, provider, genre=s["genre"], workers=4, max_usd=s["max_usd"],
-                                          progress=job.progress, control=control, log=job,
+                                          progress=job.progress, control=control, log=job, figures=figures,
                                           glossary=lambda: runstate.glossary_from_json(snapshot["glossary"]))
                     job.result = {"replaced": result.replaced, "total": result.total, "requests": result.requests,
                                   "cache_hits": result.cache_hits, "cost_usd": result.cost_usd,
@@ -399,6 +426,9 @@ class App:
             if clean["genre"] is not None and clean["genre"] not in GENRES:
                 raise ValueError(f"thể loại phải là một trong: {', '.join(sorted(GENRES))}")
             make_provider(clean["model"])
+            reason = vision.unavailable_reason() if data.get("ocr") is True else None
+            if reason:
+                raise ValueError(reason)
         except (ValueError, TypeError) as exc:
             raise Refused(400, str(exc)) from None
         entry.meta["settings"] = clean
@@ -604,6 +634,8 @@ class Handler(BaseHTTPRequestHandler):
         if "~" not in parts[0]:
             raise Refused(404, "Không có cuốn sách này.")
         body = self._body() if method in ("POST", "PUT") else {}
+        if method == "POST" and parts[1:] == ["quote"]:
+            app.read_figures_for_quote(parts[0])
         with app.jobs.writes.guard(parts[0]):
             response = self._book(method, parts, query, body)
         return self._send(*response)

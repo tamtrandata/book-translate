@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from . import book as bk
+from . import vision
 from .engine.babeldoc_engine import BabelDocEngine
 from .languages import DEFAULT_PAIR, GENRES, Pair, parse_pair
 from .providers import make_provider
@@ -73,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     _common(q)
     _model(q)
     q.add_argument("--pages", help="only these pages, e.g. 5-7")
+    q.add_argument("--ocr", action="store_true", help="also price the words inside pictures (macOS)")
 
     t = sub.add_parser("translate", help="translate and export")
     _common(t)
@@ -83,6 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--out", default="out")
     t.add_argument("--offpeak", action="store_true", help="DeepSeek only: wait for the half-price window")
     t.add_argument("--pages", help="only these pages, e.g. 5-7")
+    t.add_argument("--ocr", action="store_true", help="also read and translate the words inside pictures, with Apple Vision (macOS)")
 
     tr = sub.add_parser("trial", help="compare 2-4 models on a few pages")
     _common(tr)
@@ -124,6 +127,11 @@ def _dispatch(args) -> int:
         return 0
 
     book = _book(args)
+    ocr = getattr(args, "ocr", False)
+    if ocr:
+        reason = vision.unavailable_reason(book.pair.src)
+        if reason:
+            raise ValueError(reason)
     engine = BabelDocEngine(book.pair)
     if args.cmd == "prepare":
         n = len(bk.prepare(book, engine, args.pages))
@@ -142,7 +150,8 @@ def _dispatch(args) -> int:
             print("Glossary approved.")
     elif args.cmd == "quote":
         bk.ensure_prepared(book, engine, args.pages)
-        print(bk.quote(book, make_provider(args.model), args.genre).line())
+        figures = bk.read_figures(book, args.pages) if ocr else None
+        print(bk.quote(book, make_provider(args.model), args.genre, figures).line())
     elif args.cmd == "translate":
         provider = make_provider(args.model)
         if args.offpeak:
@@ -153,10 +162,13 @@ def _dispatch(args) -> int:
                 print(f"Waiting {wait / 3600:.1f} h for the DeepSeek half-price window...")
                 time.sleep(wait)
         bk.ensure_prepared(book, engine, args.pages)
-        quote = bk.quote(book, provider, args.genre)
+        figures = bk.read_figures(book, args.pages) if ocr else None
+        if figures is not None:
+            print(f"ocr: {len(figures)} figures, {sum(len(f.labels) for f in figures)} labels")
+        quote = bk.quote(book, provider, args.genre, figures)
         print(quote.line())
         result = bk.translate(book, provider, genre=args.genre, workers=args.workers, max_usd=args.max_usd,
-                              progress=lambda d, n: print(f"\r{d}/{n}", end="", file=sys.stderr))
+                              progress=lambda d, n: print(f"\r{d}/{n}", end="", file=sys.stderr), figures=figures)
         print(f"\nreplaced {result.replaced}/{result.total} ({result.replaced_ratio:.1%}), "
               f"{result.requests} requests, {result.cache_hits} cache hits, ${result.cost_usd:.4f}, "
               f"{len(result.flags)} flagged"
@@ -177,7 +189,8 @@ def _dispatch(args) -> int:
         print(f"layout: {len(lr['overlaps'])} overlaps, {len(lr['cut_off'])} cut off, "
               f"{len(lr['shrunk_over_15_percent'])} shrunk >15%, {len(lr['source_left'])} source lines left, "
               f"{len(lr['broken_words'])} cut words, {len(lr['glued_words'])} glued words, {len(lr['wide_gaps'])} wide gaps "
-              f"-> {book.work / 'layout-report.json'}")
+              + (f", {len(lr['figure_text'])} figure labels left in the source language" if "figure_text" in lr else "")
+              + f" -> {book.work / 'layout-report.json'}")
         for k, v in out.items():
             print(f"{k}: {v}")
     elif args.cmd == "trial":

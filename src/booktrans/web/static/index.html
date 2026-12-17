@@ -39,6 +39,10 @@ td,th{border:1px solid var(--line);padding:6px 8px;vertical-align:top;text-align
 th{background:#f0eee9}
 .msg{margin:8px 0;padding:8px 12px;border-radius:6px;background:#eef2fb}
 .msg.bad{background:#fde0e0;color:var(--bad)} .msg.ok{background:#dcf5e3;color:var(--ok)}
+.ocr{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.ocr p{margin:4px 0 0 25px}
+.labels td:first-child{width:40%;overflow-wrap:anywhere}
+.labels input[type=text]{width:100%}
 .pages{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .pagebox{position:relative;border:1px solid var(--line);background:#fff;line-height:0}
 .pagebox img{width:100%;height:auto}
@@ -452,12 +456,20 @@ function vTranslate(){
     v==="full"?"Dịch toàn bộ cuốn sách sang ngôn ngữ mới":"Song ngữ từng trang (gốc và bản dịch)"));
   const layout = s.mode==="bilingual"?el("div",{style:"display:flex;flex-direction:column;gap:6px;margin:6px 0 0 28px"},["print","side-by-side"].map(v=>el("label",{},el("input",{type:"radio",name:"layout",value:v,checked:s.layout===v,onchange:()=>save({layout:v})}),
     v==="print"?"Sách in: mỗi trang gốc theo sau là trang dịch của nó":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
+  const ocrOff = S.state.ocr_unavailable;
+  const ocr = el("div",{class:"ocr"},
+    el("label",{},el("input",{type:"checkbox",checked:!!s.ocr,disabled:!!ocrOff && !s.ocr,onchange:async e=>{
+      const box = e.target;
+      try{ await save({ocr:box.checked}); }catch(err){ s.ocr = box.checked = !box.checked; alert(err.message); }
+      quoteBox.replaceChildren();
+    }}),"Dịch cả chữ trong hình (OCR)"),
+    el("p",{class:"muted"},ocrOff || "Đọc chữ trong biểu đồ, sơ đồ, ảnh chụp màn hình bằng Apple Vision ngay trên máy này, rồi in bản dịch đè lên hình. Chữ đọc được sẽ tính vào báo giá."));
   const picker = modelPicker(s.model, v=>{ if (v!==s.model) save({model:v}); });
   const genre = el("select",{onchange:e=>save({genre:e.target.value||null})},el("option",{value:""},"(không chọn)"),S.state.genres.map(g=>el("option",{value:g,selected:s.genre===g},{children:"Truyện thiếu nhi",novel:"Tiểu thuyết","self-help":"Sách kỹ năng",textbook:"Giáo trình"}[g])));
   const ceiling = el("input",{type:"number",min:"0",step:"any",value:s.max_usd??"",style:"width:100px",onchange:e=>save({max_usd:e.target.value===""?null:Number(e.target.value)})});
   const quoteBox = el("div");
   const quoteBtn = el("button",{class:"btn",onclick:async()=>{
-    quoteBox.replaceChildren(msg("Đang tính báo giá..."));
+    quoteBox.replaceChildren(msg(s.ocr ? "Đang đọc chữ trong hình và tính báo giá..." : "Đang tính báo giá..."));
     try{
       const q = await api("POST",`books/${b.id}/quote`,{});
       const note = q.thinking>1?` Giá đã cộng phần model "suy nghĩ" (tối đa ${q.thinking}× số token thường); đây là mức trần ước tính, không phải số đo.`:"";
@@ -474,7 +486,7 @@ function vTranslate(){
     el("button",{class:"btn",onclick:async()=>{ try{ await api("POST",`books/${b.id}/prepare`,{}); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
   if (reread) root.append(reread);  // a native append would print a null as the text "null"
   root.append(
-    el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout),
+    el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout,ocr),
     el("div",{class:"card"},el("h2",{},"2. Model"),picker.node,
       el("div",{class:"row"},el("label",{},"Thể loại: ",genre)),
       el("p",{class:"muted"},"Khóa API nhập ở mục Khóa API. Gói Claude dùng chương trình `claude` đã đăng nhập, không tốn tiền thêm.")),
@@ -492,7 +504,7 @@ function layoutReport(b){
   const r = b.layout; if (!r) return el("span");
   const n = k => (r[k]||[]).length;
   return el("div",{class:"card"},el("h2",{},"Kiểm tra bố cục sau khi dựng"),
-    el("p",{},`${n("overlaps")} chỗ chữ đè chữ · ${n("cut_off")} đoạn bị cắt · ${n("shrunk_over_15_percent")} đoạn bị thu nhỏ hơn 15% · ${n("source_left")} dòng còn tiếng gốc · ${n("broken_words")} từ bị cắt cuối dòng · ${n("glued_words")} từ dính · ${n("wide_gaps")} khoảng trống rộng.`),
+    el("p",{},`${n("overlaps")} chỗ chữ đè chữ · ${n("cut_off")} đoạn bị cắt · ${n("shrunk_over_15_percent")} đoạn bị thu nhỏ hơn 15% · ${n("source_left")} dòng còn tiếng gốc · ${n("broken_words")} từ bị cắt cuối dòng · ${n("glued_words")} từ dính · ${n("wide_gaps")} khoảng trống rộng.`+(n("figure_text")?` ${n("figure_text")} nhãn trong hình giữ chữ gốc vì không vừa chỗ.`:"")),
     el("p",{class:"muted"},"Danh sách đầy đủ nằm trong layout-report.json của thư mục sách. Dùng mục Duyệt để xem từng trang."));
 }
 
@@ -568,7 +580,7 @@ function vGlossary(){
 function vReview(){
   const b = cur(); const root = el("div"); const R = S.review;
   if (!b.prepared) return msg("Sách chưa đọc xong.");
-  const chips = el("div",{class:"chips"}); const legend = el("span"); const pagesBox = el("div"); const paras = el("div"); const out = el("div");
+  const chips = el("div",{class:"chips"}); const legend = el("span"); const pagesBox = el("div"); const paras = el("div"); const labelsBox = el("div"); const out = el("div");
   const input = el("input",{type:"number",min:1,max:b.pages,value:R.page,style:"width:80px",onchange:e=>go(Number(e.target.value))});
   async function go(p){
     R.page = Math.min(b.pages,Math.max(1,p||1)); R.sel=null; input.value=R.page;
@@ -581,6 +593,34 @@ function vReview(){
     const lay = R.data.layout.length ? el("div",{class:"card"},el("b",{},"Lỗi dàn trang đo được trên trang này"),
       el("ul",{},R.data.layout.map(m=>el("li",{},(LAYOUT[m.kind]||m.kind)+": "+m.detail)))) : null;
     paras.replaceChildren(...[lay,...R.data.paragraphs.map(paraView)].filter(Boolean));
+    labelsBox.replaceChildren(...(R.data.labels.length ? [labelsView()] : []));
+  }
+  function labelsView(){
+    const inputs = R.data.labels.map(l=>{ const i = el("input",{type:"text","aria-label":"Bản dịch của nhãn "+l.source}); i.value = l.translation; return i; });
+    const save = el("button",{class:"btn primary",onclick:async()=>{
+      const changed = R.data.labels.map((l,n)=>[l,inputs[n].value]).filter(([l,v])=>v!==l.translation);
+      save.disabled=true; out.replaceChildren(msg("Đang lưu và dựng lại trang "+R.data.page+"..."));
+      try{
+        const issues = [];
+        for (const [l,v] of changed) issues.push(...(await api("PUT",`books/${b.id}/paragraph`,{source:l.key,translation:v})).issues);
+        const page = R.data.page;
+        const j = await api("POST",`books/${b.id}/rebuild`,{page});
+        S.rebuilds[j.id] = {
+          notice: ["Đã dựng lại trang "+page+(issues.length?" · còn "+issues.length+" cảnh báo: "+issues.map(i=>i.detail).join("; "):""), issues.length?"":"ok"],
+          ended: ()=>{ save.disabled=false; out.replaceChildren(); },
+        };
+        await refresh({only:{book:b.id, tab:"review"}, quiet:true});
+      }catch(e){ out.replaceChildren(msg(e.message,"bad")); save.disabled=false; }
+    }},"Lưu nhãn và dựng lại trang này");
+    return el("div",{class:"card"},el("h2",{},"Chữ trong hình trên trang"),
+      el("table",{class:"labels"},el("tr",{},el("th",{},"Gốc"),el("th",{},"Bản dịch")),
+        R.data.labels.map((l,n)=>el("tr",{},
+          el("td",{},l.source," ",
+            l.kept_source?el("span",{class:"badge bad"},"giữ nguyên tiếng gốc"):null, l.edited?el("span",{class:"badge ok"},"đã sửa tay"):null,
+            l.does_not_fit?el("span",{class:"badge warn"},"không vừa chỗ, hình giữ chữ gốc"):null,
+            l.issues.map(i=>el("span",{class:"badge "+(i.severity==="error"?"bad":"warn"),title:i.kind},i.detail))),
+          el("td",{},inputs[n])))),
+      el("div",{class:"row"},save));
   }
   function paintPages(){
     const d = R.data; const rev = b.rev;
@@ -627,7 +667,7 @@ function vReview(){
   }
   root.append(el("div",{class:"card"},el("div",{class:"row"},
       el("button",{class:"btn",onclick:()=>go(R.page-1)},"◀ Trước"),el("label",{},"Trang ",input," / "+b.pages),el("button",{class:"btn",onclick:()=>go(R.page+1)},"Sau ▶"),
-      el("span",{class:"muted"},"Trang có đoạn bị đánh dấu: "),legend),chips),el("div",{id:"job-rebuild"}),out,pagesBox,el("div",{class:"card"},el("h2",{},"Các đoạn trên trang"),paras));
+      el("span",{class:"muted"},"Trang có đoạn bị đánh dấu: "),legend),chips),el("div",{id:"job-rebuild"}),out,pagesBox,el("div",{class:"card"},el("h2",{},"Các đoạn trên trang"),paras),labelsBox);
   if (S.notice){ out.replaceChildren(msg(...S.notice)); S.notice=null; }
   api("GET",`books/${b.id}/flagged-pages`).then(list=>{
     // The class is set only with entries: .legend's display would override a hidden attribute.

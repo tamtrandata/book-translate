@@ -43,6 +43,8 @@ Or translate from the command line. Each command below is run as `uv run booktra
     booktrans translate book.pdf --model claude:sonnet --max-usd 3 --formats full,print,side-by-side
     booktrans trial book.pdf --models deepseek:deepseek-flash,claude:sonnet --pages 5-7
 
+`quote` and `translate` take `--ocr` to include the words inside pictures; see "Words inside pictures".
+
 ## Web app
 
     booktrans serve            # opens http://127.0.0.1:8765 in your browser; reachable from this computer only
@@ -96,6 +98,22 @@ translation rights you hold. This tool cannot check that for you.
 Hand edits from the review screen are kept in `edits.json` of the work folder and win over the model's text in every later render.
 
 Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on real PDFs (about 1.5 GB RAM per book; one test builds two books at once).
+
+## Words inside pictures
+
+Off unless you turn it on: tick "Dịch cả chữ trong hình (OCR)" in section "1. Kiểu dịch" of a book, or pass `--ocr` to
+`quote` and `translate`. It needs macOS, because the reading is done by Apple Vision on your computer; elsewhere the
+checkbox is greyed out with the reason. With it off, no picture is read and Apple Vision is not loaded.
+
+Pictures that cover at least 2% of a page are read in the book's source language, and what was read is kept in
+`work/ocr.json`. Each picture's labels go to the model in one request, so they are in the quote, count against the
+ceiling and are cached like paragraphs. After the page is typeset, each translated label is printed over the original
+words. A label that would have to shrink below 70% of its size stays in the source language and is listed under
+`figure_text` in `layout-report.json`. The review screen lists a page's labels, and an edited label is printed again
+when the page is rebuilt.
+
+Only pictures in books with selectable text are read: scanned books are still refused, words drawn as vector graphics
+are not read, and OCR can misread a label.
 
 ## The patched BabelDOC
 

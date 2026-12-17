@@ -1,0 +1,191 @@
+"""The words printed inside a book's pictures: found with OCR, grouped into labels, kept in the work folder.
+
+Boxes are in points on the page as it is displayed, so they hold for the original and for the rendered translation.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+import pymupdf
+
+from . import vision
+from .pdflock import one_at_a_time
+from .vision import Line, Word
+
+FILE = "ocr.json"
+MIN_AREA_SHARE = 0.02  # of the page; smaller pictures are icons and ornaments
+ZOOM = 3
+MIN_CONFIDENCE = 0.5
+MIN_LETTERS = 2
+MAX_TEXT_SHARE = 0.3  # a label more covered than this by the PDF's own words is that text, not the picture's
+MAX_WORD_GAP = 1.5  # in line heights; Vision joins labels that merely share a baseline, such as axis ticks
+
+Box = tuple[float, float, float, float]
+Reader = Callable[[bytes, int, int, str], list[Line]]
+
+
+@dataclass(frozen=True)
+class Label:
+    text: str
+    box: Box
+    angle: int
+
+
+@dataclass(frozen=True)
+class Figure:
+    page: int  # 1-based in the original PDF
+    box: Box
+    labels: tuple[Label, ...]
+
+
+# A label's translation and its hand edits are stored under this key. It names the place as well as the text:
+# the same word means different things in two figures, and must never be taken for a paragraph.
+KEY_MARK = "\x1ffigure\x1f"
+
+
+def label_key(page: int, label: Label) -> str:
+    return f"{KEY_MARK}{page}\x1f{round(label.box[0])},{round(label.box[1])}\x1f{label.text}"
+
+
+def is_label_key(source: str) -> bool:
+    return source.startswith(KEY_MARK)
+
+
+def key_page(key: str) -> int:
+    return int(key[len(KEY_MARK):].split("\x1f", 1)[0])
+
+
+def key_text(key: str) -> str:
+    return key[len(KEY_MARK):].split("\x1f", 2)[2]
+
+
+def _runs(line: Line, width: float, height: float) -> Iterable[list[Word]]:
+    """The words of one line, cut at a word with no letter or digit (a legend's swatch) and at a wide gap."""
+    run: list[Word] = []
+    for word in line.words:
+        if not any(c.isalnum() for c in word.text):
+            if run:
+                yield run
+            run = []
+            continue
+        if run and _gap(run[-1], word, width, height) > MAX_WORD_GAP:
+            yield run
+            run = []
+        run.append(word)
+    if run:
+        yield run
+
+
+def _gap(a: Word, b: Word, width: float, height: float) -> float:
+    """The distance from `a` to `b` along the reading direction, in heights of `a`."""
+    ax0, ay0, ax1, ay1 = a.box[0] * width, a.box[1] * height, a.box[2] * width, a.box[3] * height
+    bx0, by0, bx1, by1 = b.box[0] * width, b.box[1] * height, b.box[2] * width, b.box[3] * height
+    if a.angle in (90, 270):
+        gap, size = (ay0 - by1 if a.angle == 90 else by0 - ay1), ax1 - ax0
+    else:
+        gap, size = (bx0 - ax1 if a.angle == 0 else ax0 - bx1), ay1 - ay0
+    return gap / size if size > 0 else 0.0
+
+
+def labels_from(lines: list[Line], box: Box) -> list[Label]:
+    """The labels worth translating in what Vision read from the picture at `box`."""
+    x, y, width, height = box[0], box[1], box[2] - box[0], box[3] - box[1]
+    found = []
+    for line in lines:
+        if line.confidence < MIN_CONFIDENCE:
+            continue
+        for run in _runs(line, width, height):
+            text = " ".join(w.text for w in run)
+            if sum(c.isalpha() for c in text) < MIN_LETTERS:
+                continue
+            found.append(Label(text,
+                               (round(x + min(w.box[0] for w in run) * width, 2),
+                                round(y + min(w.box[1] for w in run) * height, 2),
+                                round(x + max(w.box[2] for w in run) * width, 2),
+                                round(y + max(w.box[3] for w in run) * height, 2)),
+                               Counter(w.angle for w in run).most_common(1)[0][0]))
+    return found
+
+
+def _covered(box: Box, others: Iterable[Box]) -> float:
+    """The share of `box` that `others` cover, counting each of them separately."""
+    area = (box[2] - box[0]) * (box[3] - box[1])
+    if area <= 0:
+        return 1.0
+    shared = 0.0
+    for o in others:
+        w, h = min(box[2], o[2]) - max(box[0], o[0]), min(box[3], o[3]) - max(box[1], o[1])
+        if w > 0 and h > 0:
+            shared += w * h
+    return shared / area
+
+
+@one_at_a_time
+def _pictures(pdf: Path, number: int) -> tuple[list[tuple[Box, bytes, int, int]], list[Box]]:
+    """The pictures of page `number` large enough to read, rendered, and the boxes of the page's own words."""
+    with pymupdf.open(pdf) as doc:
+        page = doc[number - 1]
+        if page.rotation:
+            page.remove_rotation()
+        whole = page.rect.get_area()
+        boxes: list[pymupdf.Rect] = []
+        for info in page.get_image_info():
+            rect = pymupdf.Rect(info["bbox"]) & page.rect
+            if rect.is_empty or rect.get_area() < MIN_AREA_SHARE * whole:
+                continue
+            if any((rect & seen).get_area() > 0.95 * max(rect.get_area(), seen.get_area()) for seen in boxes):
+                continue  # one picture drawn twice, such as an image and its mask
+            boxes.append(rect)
+        out = []
+        for rect in boxes:
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(ZOOM, ZOOM), clip=rect)
+            out.append((tuple(round(v, 2) for v in rect), pix.tobytes("png"), pix.width, pix.height))
+        words = [tuple(w[:4]) for w in page.get_text("words")] if out else []
+    return out, words
+
+
+def read(pdf: Path, src: str, pages: list[int], *, checkpoint: Callable[[], None] = lambda: None,
+         progress: Callable[[int, int], None] = lambda done, total: None,
+         reader: Reader | None = None) -> list[Figure]:
+    reader = reader or vision.read_lines
+    figures = []
+    for done, number in enumerate(pages):
+        checkpoint()
+        progress(done, len(pages))
+        pictures, words = _pictures(pdf, number)
+        taken: list[Box] = []  # pictures can overlap, and a label in both is one label
+        for box, png, width, height in pictures:
+            checkpoint()
+            labels = []
+            for label in labels_from(reader(png, width, height, src), box):
+                if _covered(label.box, words) > MAX_TEXT_SHARE or _covered(label.box, taken) > 0.5:
+                    continue
+                taken.append(label.box)
+                labels.append(label)
+            figures.append(Figure(number, box, tuple(labels)))
+    return figures
+
+
+def save(work: Path, fingerprint: str, src: str, pages: list[int], figures: list[Figure]) -> None:
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = work / (FILE + ".tmp")
+    tmp.write_text(json.dumps({"pdf": fingerprint, "src": src, "pages": pages,
+                               "figures": [asdict(f) for f in figures]}, ensure_ascii=False))
+    tmp.replace(work / FILE)
+
+
+def load(work: Path, fingerprint: str, src: str, pages: list[int] | None = None) -> list[Figure] | None:
+    """The stored figures of this PDF, or None when there are none for it; with `pages`, only if exactly those were read."""
+    try:
+        stored = json.loads((work / FILE).read_text())
+    except FileNotFoundError:
+        return None
+    if stored["pdf"] != fingerprint or stored["src"] != src or (pages is not None and stored["pages"] != pages):
+        return None
+    return [Figure(f["page"], tuple(f["box"]),
+                   tuple(Label(l["text"], tuple(l["box"]), l["angle"]) for l in f["labels"])) for f in stored["figures"]]

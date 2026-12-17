@@ -104,8 +104,12 @@ class StandIn:
                 if status != 200:
                     return self._send(status, {"error": "injected"})
                 user = body["messages"][-1]["content"]
+                labels = re.search(r"<labels>\n(.*?)\n</labels>", user, re.S)
                 m = re.search(r"<translate>\n(.*?)\n</translate>", user, re.S)
-                if m:
+                if labels:
+                    lines = [line.split(". ", 1) for line in labels.group(1).splitlines()]
+                    answer = "\n".join(f"{n}. {pseudo_vi(text, standin.keep_words)}" for n, text in lines)
+                elif m:
                     asked = re.search(r"<formulas>\n.*?: (.*?)\n</formulas>", user, re.S)
                     formulas = tuple(asked.group(1).split(", ")) if asked else ()
                     with standin._lock:

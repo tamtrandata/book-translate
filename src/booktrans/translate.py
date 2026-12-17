@@ -7,12 +7,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Sequence
 
 from . import prompts
 from .cache import Cache, request_key
 from .checks import Issue, check, has_error
 from .control import RunControl
+from .figures import Figure, is_label_key, key_text, label_key
 from .glossary import Glossary
 from .languages import Pair
 from .paragraphs import Piece, Unit, group, keep_as_is, split_translation
@@ -27,6 +28,11 @@ MAX_PROVIDER_ERROR_LINES = 5
 FATAL_KINDS = ("placeholders", "empty")  # a translation with these cannot be placed on the page
 
 
+def check_label(text: str, translated: str, pair: Pair, glossary: Glossary | None) -> list[Issue]:
+    # A label is a few words, often abbreviated in one language and not the other: its length says nothing.
+    return [i for i in check(text, translated, pair, glossary) if i.kind != "length"]
+
+
 def _issue_words(issue: Issue) -> str:
     """An issue in the owner's language, for the run log."""
     after_colon = issue.detail.partition(": ")[2]
@@ -35,6 +41,8 @@ def _issue_words(issue: Issue) -> str:
     if issue.kind == "formulas":
         named = issue.detail.partition(": check ")[2]
         return f"kiểm tra công thức {named}" if named else f"công thức bị mất hoặc đổi: {after_colon}"
+    if issue.kind == "labels":
+        return "model không trả lời đủ từng nhãn trong hình"
     if issue.kind == "length":
         ratio = re.search(r"\d+\.\d+", issue.detail)
         return f"độ dài lạ ({ratio.group(0).replace('.', ',')})" if ratio else "độ dài lạ"
@@ -68,6 +76,7 @@ class Result:
     spent_before_usd: float = 0.0  # billed for this book by earlier runs
     prompt_tokens: int = 0  # billed counts as the provider reported them
     completion_tokens: int = 0
+    labels: dict[str, str] = field(default_factory=dict)  # figure label key -> what is printed for it
 
     @property
     def book_cost_usd(self) -> float:
@@ -119,6 +128,11 @@ class BookTranslator:
                                    formulas, marked=text is None and bool(unit.seams))
         return Request(i, system, user, request_key(self.provider.identity() + self.pair.src + self.pair.dst, system, user))
 
+    def _figure_request(self, index: int, figure: Figure) -> Request:
+        system = prompts.figure_system_prompt(self.pair, self.genre)
+        user = prompts.figure_user_prompt([label.text for label in figure.labels], self.glossary)
+        return Request(index, system, user, request_key(self.provider.identity() + self.pair.src + self.pair.dst, system, user))
+
     def plan(self, paragraphs: list[str], pieces: list[Piece | None] | None = None) -> tuple[list[Unit], list[Request]]:
         units = group(paragraphs, pieces)
         return units, [self._request(units, i) for i in range(len(units))]
@@ -130,12 +144,15 @@ class BookTranslator:
     def _model_units(self, units: list[Unit]) -> list[int]:
         return [i for i, u in enumerate(units) if not self._answered_by_itself(u)]
 
-    def quote(self, paragraphs: list[str], pieces: list[Piece | None] | None = None) -> Quote:
+    def quote(self, paragraphs: list[str], pieces: list[Piece | None] | None = None,
+              figures: Sequence[Figure] = ()) -> Quote:
         units, reqs = self.plan(paragraphs, pieces)
-        needed = [reqs[i] for i in self._model_units(units)]
-        todo = [r for r in needed if self.cache.get(r.key) is None]
-        pt = sum(count_tokens(r.system) + count_tokens(r.user) for r in todo)
-        source_tokens = sum(count_tokens(units[r.unit_index].text) for r in todo)
+        needed = [(reqs[i], units[i].text) for i in self._model_units(units)]
+        needed += [(self._figure_request(i, f), "\n".join(label.text for label in f.labels))
+                   for i, f in enumerate(figures) if f.labels]
+        todo = [(r, text) for r, text in needed if self.cache.get(r.key) is None]
+        pt = sum(count_tokens(r.system) + count_tokens(r.user) for r, _ in todo)
+        source_tokens = sum(count_tokens(text) for _, text in todo)
         thinking = self.provider.output_factor
         ct = int(source_tokens * OUTPUT_TOKEN_FACTOR * thinking)
         price = self.provider.price()
@@ -143,9 +160,12 @@ class BookTranslator:
                      thinking)
 
     def run(self, paragraphs: list[str], progress: Callable[[int, int], None] | None = None,
-            pieces: list[Piece | None] | None = None) -> Result:
+            pieces: list[Piece | None] | None = None, figures: Sequence[Figure] = ()) -> Result:
         units, reqs = self.plan(paragraphs, pieces)
-        quote = self.quote(paragraphs, pieces)
+        # A figure with labels is one more unit of work, after the paragraphs: same workers, pause, ceiling and failures.
+        figures = [f for f in figures if f.labels]
+        items = len(units) + len(figures)
+        quote = self.quote(paragraphs, pieces, figures)
         spent = self.cache.spent()
         price = self.provider.price()
         self._free = price.input == 0 and price.output == 0  # the Claude plan: no money to ceiling
@@ -156,7 +176,8 @@ class BookTranslator:
         state = {"failures": 0, "fatal": None, "done": 0, "answered": 0, "last_error": "", "milestone": 0}
         started = self.control.clock()
         self._flag_lines = self._provider_errors = 0
-        self.log.line(f"Cần dịch {len(units)} đoạn · {quote.cached} đoạn có sẵn trong bộ nhớ đệm"
+        with_figures = f" và chữ trong {len(figures)} hình" if figures else ""
+        self.log.line(f"Cần dịch {len(units)} đoạn{with_figures} · {quote.cached} đoạn có sẵn trong bộ nhớ đệm"
                       f" · đã tốn trước ${spent:.4f}")
 
         # BabelDOC asks for a translation by source text only, so every lone "A" gets one answer.
@@ -164,7 +185,7 @@ class BookTranslator:
         dropcap_letters = {u.parts[0] for u in units if u.dropcap}
 
         def work(i: int) -> None:
-            if self._answered_by_itself(units[i]):
+            if i < len(units) and self._answered_by_itself(units[i]):
                 with self._lock:
                     source = units[i].parts[0]
                     if source not in dropcap_letters:
@@ -200,7 +221,10 @@ class BookTranslator:
                     result.skipped += 1
                 return False
             try:
-                self._do_unit(units, i, reqs[i], result, state)
+                if i < len(units):
+                    self._do_unit(units, i, reqs[i], result, state)
+                else:
+                    self._do_figure(figures[i - len(units)], result, state)
             except ProviderInterrupted:
                 raise
             except CeilingReached:
@@ -221,21 +245,21 @@ class BookTranslator:
                     if state["failures"] >= MAX_CONSECUTIVE_FAILURES:
                         state["fatal"] = ProviderError(
                             f"too many consecutive provider failures; run stopped, progress is saved. Last: {exc}")
-                    for part in units[i].parts:
+                    for part in units[i].parts if i < len(units) else self._label_keys(figures[i - len(units)]):
                         result.flags.append(Flag(part, "", [Issue("provider", "error", f"provider failed: {exc}")], True))
             # Counted while the worker still holds the unit, so a pause that settles now saves this count.
             with self._lock:
                 state["done"] += 1
                 if progress:
-                    progress(state["done"], len(units))
-                self._milestone(state, len(units), result, self.control.clock() - started)
+                    progress(state["done"], items)
+                self._milestone(state, items, result, self.control.clock() - started)
             return True
 
         pool = ThreadPoolExecutor(max_workers=self.workers)
         try:
             try:
                 with self.control.waiting():
-                    list(pool.map(work, range(len(units))))
+                    list(pool.map(work, range(items)))
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)  # on Ctrl-C the cache already holds finished work
             self._flag_inexact_formulas(paragraphs, pieces, result)
@@ -286,7 +310,8 @@ class BookTranslator:
         result.flags.append(flag)
         self._flag_lines += 1
         if self._flag_lines <= MAX_FLAG_LINES:
-            excerpt = " ".join(strip_placeholders(flag.source).split())
+            shown = key_text(flag.source) if is_label_key(flag.source) else flag.source
+            excerpt = " ".join(strip_placeholders(shown).split())
             excerpt = excerpt[:60].rstrip() + "…" if len(excerpt) > 60 else excerpt
             self.log.line(f"⚠ Đánh dấu: {'; '.join(_issue_words(i) for i in flag.issues)} — “{excerpt}”", "warn")
 
@@ -356,6 +381,52 @@ class BookTranslator:
                 else:
                     result.translations[letter] = blank
                 result.total -= 1
+
+    @staticmethod
+    def _label_keys(figure: Figure) -> list[str]:
+        return [label_key(figure.page, label) for label in figure.labels]
+
+    def _label_answer(self, texts: list[str], raw: str) -> tuple[list[str], list[list[Issue]]] | None:
+        answers = prompts.parse_labels(raw, len(texts))
+        if answers is None:
+            return None
+        return answers, [check_label(t, a, self.pair, self.glossary) for t, a in zip(texts, answers)]
+
+    def _do_figure(self, figure: Figure, result: Result, state: dict) -> None:
+        req = self._figure_request(0, figure)
+        texts = [label.text for label in figure.labels]
+        cached = self.cache.get(req.key)
+        best = self._label_answer(texts, cached) if cached is not None else None
+        if best is not None:
+            with self._lock:
+                result.cache_hits += 1
+        else:
+            raw, pt, ct = self._call(req.system, req.user, result)
+            best = self._label_answer(texts, raw)
+            errors = ["the answer was not the same numbered list, one line per label"] if best is None else \
+                     [i.detail for issues in best[1] for i in issues if i.severity == "error"]
+            if errors:
+                retry = req.user + f"\n\nYour previous answer had problems: {'; '.join(errors)}. Translate again and fix them."
+                raw2, pt2, ct2 = self._call(req.system, retry, result)
+                pt, ct = pt + pt2, ct + ct2
+                second = self._label_answer(texts, raw2)
+                if second is not None and (best is None or sum(map(len, second[1])) <= sum(map(len, best[1]))):
+                    best, raw = second, raw2
+            if best is not None:  # an answer that cannot be read is not kept: the next run asks again
+                self.cache.put(req.key, raw, pt, ct)
+        with self._lock:
+            state["failures"] = 0
+            state["answered"] += 1
+            for n, key in enumerate(self._label_keys(figure)):
+                if best is None:
+                    result.labels[key] = texts[n]
+                    self._flag(result, Flag(key, "", [Issue("labels", "error", "the model did not answer with one line per label")], True))
+                    continue
+                answer, issues = best[0][n], best[1][n]
+                keep_source = any(i.kind in FATAL_KINDS for i in issues)
+                result.labels[key] = texts[n] if keep_source else answer
+                if issues:
+                    self._flag(result, Flag(key, answer, issues, keep_source))
 
     def _record(self, source: str, translated: str, issues: list[Issue], result: Result) -> bool:
         """Store one paragraph's answer; True when the source text was kept instead."""

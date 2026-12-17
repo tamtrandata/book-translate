@@ -1,0 +1,497 @@
+"""Intent: the words inside a PDF's pictures can be translated, as an option that is off until the owner turns it on
+(captain's words: "thêm tính năng OCR để có thể dịch các chữ trong ảnh trong file pdf. tuy nhiên tính năng OCR này là 1
+option mặc định là tắt, chỉ khi nào tôi chủ đích bật lên thì mới sử dụng nó thôi"), in the way the approved plan DISS-54
+part ocr-hinh describes. The chart is drawn here; no book from anyone's library is used. BabelDOC is
+tests/webfixtures.FakeEngine and the model the local stand-in; Apple Vision is real where a test says so."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pymupdf
+import pytest
+
+from booktrans import book as bk
+from booktrans import cli, figure_paint, figures as figs, vision
+from booktrans.cache import Cache
+from booktrans.control import Stopped
+from booktrans.languages import parse_pair
+from booktrans.providers import DeepSeekProvider
+from booktrans.quote import OverCeiling
+from booktrans.translate import BookTranslator
+from booktrans.web.library import DEFAULT_SETTINGS
+from standin import pseudo_vi
+from test_web import book, translate, web  # noqa: F401  (fixtures)
+from webfixtures import make_pdf
+
+PROSE = ("The town library counted its visitors for one year and drew the result as a chart, "
+         "so that the librarians could decide when to keep the reading room open late.")
+PICTURE = pymupdf.Rect(40, 200, 380, 427)
+
+
+def chart_book(path: Path) -> Path:
+    """One page: a paragraph of real text and, below it, a raster chart with words inside."""
+    with pymupdf.open() as chart:
+        p = chart.new_page(width=340, height=227)
+        p.insert_text((92, 26), "Library visits by month", fontsize=14)
+        p.insert_text((30, 176), "number of visitors", fontsize=11, rotate=90)
+        p.draw_line((57, 42), (57, 188))
+        p.draw_line((57, 188), (325, 188))
+        p.draw_line((82, 58), (100, 58), color=(0.85, 0.2, 0.15), width=3)
+        p.insert_text((106, 62), "Members", fontsize=10)
+        pix = p.get_pixmap(dpi=216, alpha=False)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        page.insert_textbox(pymupdf.Rect(40, 50, 380, 170), PROSE, fontsize=10)
+        page.insert_image(PICTURE, pixmap=pix)
+        doc.save(path)
+    return path
+
+
+def line(*words, confidence=1.0):
+    """An OCR line as Apple Vision returns it: (text, left, right) per word, in fractions of the picture."""
+    return vision.Line(confidence, [vision.Word(t, (a, 0.40, b, 0.45), 0) for t, a, b in words])
+
+
+def texts_of(lines) -> list[str]:
+    return [label.text for label in figs.labels_from(lines, tuple(PICTURE))]
+
+
+def chart_reader(png, width, height, src):
+    """What Apple Vision answers for chart_book's picture, to the second decimal."""
+    return [vision.Line(1.0, [vision.Word("Members", (0.29, 0.21, 0.42, 0.29), 0)]),
+            vision.Line(1.0, [vision.Word("Library", (0.27, 0.05, 0.41, 0.125), 0),
+                              vision.Word("visits", (0.43, 0.05, 0.54, 0.125), 0),
+                              vision.Word("by", (0.56, 0.05, 0.62, 0.125), 0),
+                              vision.Word("month", (0.63, 0.05, 0.76, 0.125), 0)])]
+
+
+@pytest.fixture
+def ocr_reader(monkeypatch):
+    monkeypatch.setattr(vision, "read_lines", chart_reader)
+    monkeypatch.setattr(vision, "unavailable_reason", lambda src=None: None)
+
+
+@pytest.fixture
+def chart(tmp_path):
+    return chart_book(tmp_path / "visits.pdf")
+
+
+@pytest.fixture
+def pdf(chart):
+    return chart
+
+
+@pytest.fixture
+def nobody_reads(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("the figure reader was called with OCR off")
+
+    monkeypatch.setattr(figs, "read", refuse)
+    monkeypatch.setattr(vision, "read_lines", refuse)
+
+
+# -- off unless turned on ----------------------------------------------------------------------------
+
+def test_a_new_book_starts_with_ocr_off(web, book):
+    assert DEFAULT_SETTINGS["ocr"] is False
+    assert web.ok("GET", f"books/{book}")["settings"]["ocr"] is False
+
+
+def test_with_ocr_off_a_quote_and_a_whole_translation_never_call_the_figure_reader(web, book, standin, nobody_reads):
+    web.ok("POST", f"books/{book}/quote")
+    job = translate(web, book, mode="full")
+    assert job["state"] == "done", job
+    entry = web.server.app.entry(book)
+    assert not (entry.book.work / "ocr.json").exists()
+    assert not any("<labels>" in r["body"]["messages"][-1]["content"] for r in standin.chat_requests())
+    assert "figure_text" not in json.loads((entry.book.work / "layout-report.json").read_text())
+
+
+def test_a_book_saved_before_the_switch_existed_is_off(web, book, nobody_reads):
+    library = web.server.app.library
+    meta = web.server.app.entry(book).dir / "meta.json"
+    saved = json.loads(meta.read_text())
+    del saved["settings"]["ocr"]
+    saved["settings"]["mode"] = "full"
+    meta.write_text(json.dumps(saved))
+    assert "ocr" not in library.get(book).meta["settings"]
+    job = web.ok("POST", f"books/{book}/translate")
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+
+
+def test_importing_the_app_loads_nothing_of_apple_vision():
+    probe = ("import sys, booktrans.cli, booktrans.web.server, booktrans.figures, booktrans.figure_paint; "
+             "print(sorted(m for m in ('Vision', 'objc', 'Foundation') if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"
+
+
+# -- where it cannot run -----------------------------------------------------------------------------
+
+def test_on_a_system_without_apple_vision_the_reason_says_so(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert "macOS" in vision.unavailable_reason()
+
+
+def test_the_switch_cannot_be_turned_on_where_vision_is_missing(web, book, monkeypatch):
+    monkeypatch.setattr(vision, "unavailable_reason", lambda src=None: "Tính năng này chỉ chạy trên macOS.")
+    assert web.ok("GET", "state")["ocr_unavailable"] == "Tính năng này chỉ chạy trên macOS."
+    r = web.call("PUT", f"books/{book}/settings", {"ocr": True})
+    assert r.status_code >= 400 and "macOS" in r.text
+    assert web.ok("GET", f"books/{book}")["settings"]["ocr"] is False
+
+
+def test_a_book_left_on_and_moved_to_such_a_system_is_refused_before_any_work(web, book, ocr_reader, monkeypatch, standin):
+    web.ok("PUT", f"books/{book}/settings", {"ocr": True})
+    monkeypatch.setattr(vision, "unavailable_reason", lambda src=None: "Tính năng này chỉ chạy trên macOS.")
+    r = web.call("POST", f"books/{book}/translate")
+    assert r.status_code == 409 and "macOS" in r.text
+    assert web.call("POST", f"books/{book}/quote").status_code == 409
+    assert standin.chat_requests() == []
+
+
+# -- reading -----------------------------------------------------------------------------------------
+
+def test_a_legend_swatch_splits_one_ocr_line_into_two_labels_and_stays_out_of_both():
+    read = line(("Members", 0.10, 0.22), ("—", 0.235, 0.265), ("Guests", 0.28, 0.38))
+    assert texts_of([read]) == ["Members", "Guests"]
+
+
+def test_words_far_apart_on_one_line_are_two_labels():
+    assert texts_of([line(("January", 0.05, 0.16), ("April", 0.60, 0.68))]) == ["January", "April"]
+
+
+def test_words_side_by_side_are_one_label_boxed_in_page_points():
+    (label,) = figs.labels_from([line(("month", 0.30, 0.40), ("of", 0.41, 0.45), ("the", 0.46, 0.51), ("year", 0.52, 0.60))],
+                                tuple(PICTURE))
+    assert label.text == "month of the year"
+    assert label.box == pytest.approx((40 + 0.30 * 340, 200 + 0.40 * 227, 40 + 0.60 * 340, 200 + 0.45 * 227), abs=0.02)
+
+
+@pytest.mark.parametrize("text", ["2019", "8", "A", "3.5%", "x"])
+def test_a_label_with_fewer_than_two_letters_is_left_alone(text):
+    assert texts_of([line((text, 0.1, 0.2))]) == []
+
+
+def test_a_label_apple_vision_is_unsure_of_is_left_alone():
+    assert texts_of([line(("Members", 0.1, 0.3), confidence=0.3)]) == []
+    assert texts_of([line(("Members", 0.1, 0.3), confidence=0.5)]) == ["Members"]
+
+
+def test_words_the_pdf_already_holds_as_text_over_the_picture_are_not_read_twice(tmp_path):
+    path = chart_book(tmp_path / "plain.pdf")
+    with pymupdf.open(path) as doc:
+        x0, y0 = PICTURE.x0 + 0.29 * PICTURE.width, PICTURE.y0 + 0.28 * PICTURE.height
+        doc[0].insert_text((x0, y0), "Members", fontsize=12)
+        doc.saveIncr()
+    found = figs.read(path, "en", [1], reader=chart_reader)
+    assert [label.text for f in found for label in f.labels] == ["Library visits by month"]
+
+
+@pytest.mark.parametrize("side,expected", [(70, 0), (75, 1)])
+def test_only_a_picture_covering_two_percent_of_the_page_is_read(tmp_path, side, expected):
+    path = tmp_path / "icon.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=500)  # 2% of it is a square of side 70.7
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False)
+        pix.clear_with(180)
+        page.insert_image(pymupdf.Rect(50, 50, 50 + side, 50 + side), pixmap=pix)
+        doc.save(path)
+    seen = []
+    figs.read(path, "en", [1], reader=lambda *a: seen.append(a) or [])
+    assert len(seen) == expected
+
+
+def test_the_reader_gets_the_picture_at_three_times_its_size_and_the_books_language(chart):
+    seen = []
+    figs.read(chart, "ja", [1], reader=lambda png, w, h, src: seen.append((w, h, src)) or [])
+    assert seen == [(340 * 3, 227 * 3, "ja")]
+
+
+def test_a_stop_ends_the_reading_before_the_next_picture(chart):
+    def stop():
+        raise Stopped()
+
+    seen = []
+    with pytest.raises(Stopped):
+        figs.read(chart, "en", [1], checkpoint=stop, reader=lambda *a: seen.append(a) or [])
+    assert seen == []
+
+
+def test_what_was_read_is_reused_for_the_same_pdf_and_language_only(tmp_path, chart):
+    found = figs.read(chart, "en", [1], reader=chart_reader)
+    figs.save(tmp_path, "abc", "en", [1], found)
+    assert figs.load(tmp_path, "abc", "en", [1]) == found
+    assert figs.load(tmp_path, "other-pdf", "en", [1]) is None
+    assert figs.load(tmp_path, "abc", "ja", [1]) is None
+    assert figs.load(tmp_path, "abc", "en", [1, 2]) is None
+
+
+@pytest.mark.skipif(vision.unavailable_reason("en") is not None, reason="Apple Vision runs on macOS only")
+def test_apple_vision_reads_the_words_of_a_real_picture_the_upright_axis_title_included(chart):
+    labels = {label.text.lower(): label.angle for f in figs.read(chart, "en", [1]) for label in f.labels}
+    assert labels == {"library visits by month": 0, "number of visitors": 90, "members": 0}
+
+
+# -- translating -------------------------------------------------------------------------------------
+
+def figures_of(*texts_per_figure):
+    return [figs.Figure(n, tuple(PICTURE), [figs.Label(t, (100, 250 + 20 * i, 180, 262 + 20 * i), 0)
+                                            for i, t in enumerate(texts)])
+            for n, texts in enumerate(texts_per_figure, 1)]
+
+
+TWO = figures_of(["Library visits by month", "Members", "Guests"], ["month of the year", "Peak season"])
+
+
+def translator(standin, tmp_path, **kw):
+    p = DeepSeekProvider(api_key="k", base_url=standin.url)
+    return BookTranslator(p, Cache(tmp_path / "c.sqlite"), parse_pair("en-vi"), workers=1, **kw)
+
+
+def test_each_picture_goes_out_as_one_request_with_its_labels_numbered(standin, tmp_path):
+    result = translator(standin, tmp_path).run([], figures=TWO)
+    asked = [r["body"]["messages"][-1]["content"] for r in standin.chat_requests()]
+    assert len(asked) == 2
+    assert "<labels>\n1. Library visits by month\n2. Members\n3. Guests\n</labels>" in asked[0]
+    assert "<labels>\n1. month of the year\n2. Peak season\n</labels>" in asked[1]
+    assert result.labels == {figs.label_key(f.page, label): pseudo_vi(label.text) for f in TWO for label in f.labels}
+
+
+def test_a_second_run_takes_the_labels_from_the_cache(standin, tmp_path):
+    first = translator(standin, tmp_path).run([], figures=TWO)
+    again = translator(standin, tmp_path).run([], figures=TWO)
+    assert len(standin.chat_requests()) == 2
+    assert again.cache_hits == 2 and again.labels == first.labels
+
+
+def test_the_quote_counts_one_request_per_picture_beside_the_paragraphs(standin, tmp_path):
+    bt = translator(standin, tmp_path)
+    assert bt.quote([PROSE], figures=TWO).requests == 3
+    bt.run([], figures=TWO)
+    after = bt.quote([PROSE], figures=TWO)
+    assert (after.requests, after.cached) == (1, 2)
+
+
+def test_the_money_ceiling_refuses_picture_requests_before_any_is_sent(standin, tmp_path):
+    with pytest.raises(OverCeiling):
+        translator(standin, tmp_path, max_usd=0.0).run([], figures=TWO)
+    assert standin.chat_requests() == []
+
+
+def test_an_answer_without_the_numbered_lines_keeps_the_labels_as_they_are_and_flags_them(standin, tmp_path):
+    bt = translator(standin, tmp_path)
+    real = bt.provider.complete
+    from dataclasses import replace
+
+    bt.provider.complete = lambda s, u: replace(real(s, u), text="Xin lỗi, tôi không thấy hình nào.")
+    result = bt.run([], figures=TWO[1:])
+    assert result.labels == {figs.label_key(2, label): label.text for label in TWO[1].labels}
+    keys = set(result.labels)
+    assert {f.source for f in result.flags if f.kept_source} == keys
+
+
+# -- printing ----------------------------------------------------------------------------------------
+
+def vector_chart(path: Path, draw) -> Path:
+    """A page whose picture is drawn straight on it, so a test knows where every mark is."""
+    with pymupdf.open() as doc:
+        draw(doc.new_page(width=420, height=595))
+        doc.save(path)
+    return path
+
+
+def spans(path: Path) -> list[tuple[str, float, tuple]]:
+    with pymupdf.open(path) as doc:
+        return [(s["text"], s["size"], tuple(round(v) for v in ln["dir"]))
+                for b in doc[0].get_text("dict")["blocks"] if b["type"] == 0
+                for ln in b["lines"] for s in ln["spans"] if "Noto" in s["font"]]
+
+
+def picture_of(path: Path) -> list[figs.Label]:
+    """The labels as OCR would box them: the bounds of the words drawn on the page."""
+    with pymupdf.open(path) as doc:
+        return [figs.Label(" ".join(s["text"] for s in ln["spans"]), tuple(ln["bbox"]),
+                           90 if round(ln["dir"][1]) == -1 else 0)
+                for b in doc[0].get_text("dict")["blocks"] if b["type"] == 0 for ln in b["lines"]]
+
+
+def paint(path: Path, vietnamese: dict[str, str]):
+    labels = picture_of(path)
+    figure = figs.Figure(1, (0, 0, 420, 595), labels)
+    translations = {figs.label_key(1, label): vietnamese[label.text] for label in labels if label.text in vietnamese}
+    return figure_paint.paint(path, [figure], translations, [1], figure_paint.font_file())
+
+
+def test_a_label_is_printed_in_vietnamese_at_about_its_own_size(tmp_path):
+    path = vector_chart(tmp_path / "a.pdf", lambda p: p.insert_text((100, 100), "Members", fontsize=12))
+    assert paint(path, {"Members": "Hội viên"}) == (1, [])
+    ((text, size, direction),) = spans(path)
+    assert text == "Hội viên" and direction == (1, 0)
+    assert 10 < size < 14
+
+
+def test_an_upright_label_is_printed_upright(tmp_path):
+    path = vector_chart(tmp_path / "a.pdf", lambda p: p.insert_text((100, 300), "number of visitors", fontsize=11, rotate=90))
+    assert paint(path, {"number of visitors": "số lượt khách"})[0] == 1
+    assert [(t, d) for t, _, d in spans(path)] == [("số lượt khách", (0, -1))]
+
+
+def test_labels_in_one_row_are_printed_at_one_size(tmp_path):
+    def draw(p):
+        p.insert_text((60, 300), "January", fontsize=10)
+        p.insert_text((190, 300), "April", fontsize=10)
+        p.insert_text((320, 300), "July", fontsize=10)
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    assert paint(path, {"January": "Tháng Một", "April": "Tháng Tư", "July": "Tháng Bảy"})[0] == 3
+    assert len({round(size, 2) for _, size, _ in spans(path)}) == 1
+
+
+def test_a_label_that_would_shrink_below_seventy_percent_keeps_its_words_and_is_reported(tmp_path):
+    def draw(p):
+        p.draw_rect(pymupdf.Rect(246, 150, 392, 186))
+        p.insert_text((255, 172), "Peak season", fontsize=11)
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    before = path.read_bytes()
+    long = "Mùa cao điểm đông khách nhất trong cả năm"
+    assert paint(path, {"Peak season": long}) == (0, [{"page": 1, "text": "Peak season", "translation": long}])
+    assert path.read_bytes() == before
+
+
+def test_a_longer_label_stops_short_of_the_line_drawn_beside_it(tmp_path):
+    def draw(p):
+        p.insert_text((100, 100), "Members", fontsize=12)
+        p.draw_line((158, 70), (158, 130), width=2)
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    assert paint(path, {"Members": "Các hội viên"})[0] == 1
+    with pymupdf.open(path) as doc:
+        (box,) = [pymupdf.Rect(s["bbox"]) for b in doc[0].get_text("dict")["blocks"] if b["type"] == 0
+                  for ln in b["lines"] for s in ln["spans"] if "Noto" in s["font"]]
+    assert box.x1 <= 157
+
+
+def test_a_legend_swatch_beside_a_label_keeps_its_colour(tmp_path):
+    def draw(p):
+        p.draw_line((82, 96), (100, 96), color=(1, 0, 0), width=3)
+        p.insert_text((104, 100), "Members", fontsize=10)
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    assert paint(path, {"Members": "Những hội viên"})[0] == 1
+    with pymupdf.open(path) as doc:
+        pix = doc[0].get_pixmap(clip=pymupdf.Rect(90, 95, 92, 97), alpha=False)
+    assert pix.pixel(0, 0) == (255, 0, 0)
+
+
+def test_the_wiped_label_takes_the_colour_around_it(tmp_path):
+    def draw(p):
+        p.draw_rect(pymupdf.Rect(60, 60, 300, 140), color=None, fill=(1, 1, 0))
+        p.insert_text((100, 105), "Members", fontsize=12)
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    assert paint(path, {"Members": "Ai"})[0] == 1
+    with pymupdf.open(path) as doc:
+        pix = doc[0].get_pixmap(clip=pymupdf.Rect(101, 97, 103, 99), alpha=False)
+    assert pix.pixel(0, 0) == (255, 255, 0)
+
+
+def test_a_name_the_model_kept_leaves_the_picture_untouched(tmp_path):
+    path = vector_chart(tmp_path / "a.pdf", lambda p: p.insert_text((100, 100), "OpenStreetMap", fontsize=12))
+    before = path.read_bytes()
+    assert paint(path, {"OpenStreetMap": "OpenStreetMap"}) == (0, [])
+    assert path.read_bytes() == before
+
+
+# -- the whole book ----------------------------------------------------------------------------------
+
+def printed(pdf_path: Path) -> str:
+    with pymupdf.open(pdf_path) as doc:
+        return " ".join(" ".join(page.get_text().split()) for page in doc)
+
+
+def test_turned_on_the_run_reads_the_picture_logs_it_and_prints_its_words_in_both_exports(web, book, standin, ocr_reader):
+    standin.keep_words = set()
+    quote = web.ok("PUT", f"books/{book}/settings", {"ocr": True}) and web.ok("POST", f"books/{book}/quote")
+    assert quote["requests"] == 2
+    job = translate(web, book, mode="bilingual", layout="print")
+    assert job["state"] == "done", job
+    assert "Đọc chữ trong hình · 1 hình · 2 nhãn" in json.dumps(job, ensure_ascii=False)
+    out = web.server.app.entry(book).dir / "out"
+    for name in ("visits.vi.pdf", "visits.en-vi.print.pdf"):
+        assert pseudo_vi("Members") in printed(out / name), name
+
+
+def test_the_quote_reads_the_pictures_once_and_the_run_reuses_them(web, book, ocr_reader, monkeypatch):
+    calls = []
+    monkeypatch.setattr(vision, "read_lines", lambda *a: calls.append(1) or chart_reader(*a))
+    web.ok("PUT", f"books/{book}/settings", {"ocr": True, "mode": "full"})
+    web.ok("POST", f"books/{book}/quote")
+    assert calls == [1]
+    assert translate(web, book)["state"] == "done"
+    assert calls == [1]
+
+
+def test_a_label_too_long_for_its_place_is_listed_in_the_layout_report(web, book, ocr_reader, monkeypatch):
+    long = "một bản dịch dài hơn rất nhiều so với chỗ mà nhãn gốc chiếm trong hình này, không cách nào in vừa " * 2
+    real = bk.current_labels
+    monkeypatch.setattr(bk, "current_labels", lambda b: {k: (long if "Members" in k else v) for k, v in real(b).items()})
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    report = json.loads((web.server.app.entry(book).book.work / "layout-report.json").read_text())
+    assert [(item["page"], item["text"]) for item in report["figure_text"]] == [(1, "Members")]
+
+
+def test_review_lists_the_pages_labels_and_an_edited_one_is_printed_by_rebuilding_the_page(web, book, ocr_reader):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    page = web.ok("GET", f"books/{book}/review/1")
+    by_source = {label["source"]: label for label in page["labels"]}
+    assert set(by_source) == {"Members", "Library visits by month"}
+    members = by_source["Members"]
+    assert not members["edited"] and members["translation"]
+
+    web.ok("PUT", f"books/{book}/paragraph", {"source": members["key"], "translation": "Hội viên"})
+    edited = {label["source"]: label for label in web.ok("GET", f"books/{book}/review/1")["labels"]}
+    assert edited["Members"]["translation"] == "Hội viên" and edited["Members"]["edited"]
+
+    out = web.server.app.entry(book).dir / "out" / "visits.vi.pdf"
+    assert "Hội viên" not in printed(out)
+    job = web.ok("POST", f"books/{book}/rebuild", {"page": 1})
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+    assert "Hội viên" in printed(out)
+
+
+# -- command line ------------------------------------------------------------------------------------
+
+@pytest.fixture
+def shell(standin, tmp_path, monkeypatch, chart):
+    from webfixtures import FakeEngine
+
+    monkeypatch.setattr(cli, "BabelDocEngine", FakeEngine)
+    monkeypatch.setenv("BOOKTRANS_DEEPSEEK_URL", standin.url)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    return [str(chart), "--work", str(tmp_path / "work")]
+
+
+def test_command_line_quote_leaves_pictures_out_without_the_flag(shell, capsys, nobody_reads):
+    assert cli.main(["quote", *shell]) == 0
+    assert "1 request(s)" in capsys.readouterr().out
+
+
+def test_command_line_quote_prices_pictures_with_the_flag(shell, capsys, ocr_reader):
+    assert cli.main(["quote", *shell, "--ocr"]) == 0
+    assert "2 request(s)" in capsys.readouterr().out
+
+
+def test_command_line_translate_prints_the_pictures_words_with_the_flag(shell, capsys, ocr_reader, tmp_path, standin):
+    assert cli.main(["translate", *shell, "--ocr", "--formats", "full", "--out", str(tmp_path / "out")]) == 0
+    assert pseudo_vi("Members") in printed(tmp_path / "out" / "visits.vi.pdf")
+
+
+def test_command_line_says_why_the_flag_cannot_be_used_here(shell, capsys, monkeypatch):
+    monkeypatch.setattr(vision, "unavailable_reason", lambda src=None: "Tính năng này chỉ chạy trên macOS.")
+    assert cli.main(["quote", *shell, "--ocr"]) != 0
+    assert "macOS" in capsys.readouterr().err

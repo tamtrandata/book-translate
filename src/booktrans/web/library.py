@@ -33,6 +33,7 @@ DEFAULT_SETTINGS = {
     "mode": "bilingual",  # "full": the translated book only; "bilingual": original and translation together
     "layout": "print",  # bilingual only: "print" (left original, right translation) or "side-by-side"
     "max_usd": 3.0,
+    "ocr": False,  # also translate the words inside pictures; a book saved before this key existed has it off
 }
 
 
@@ -50,6 +51,8 @@ class Settings:
         out.update({k: data[k] for k in DEFAULT_SETTINGS if k in data})
         if out["mode"] not in cls.MODES or out["layout"] not in cls.LAYOUTS:
             raise ValueError("mode must be full or bilingual; layout print or side-by-side")
+        if not isinstance(out["ocr"], bool):
+            raise ValueError("ocr must be true or false")
         if out["max_usd"] is not None:
             out["max_usd"] = float(out["max_usd"])
             if out["max_usd"] < 0:

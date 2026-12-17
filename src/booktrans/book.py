@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import figure_paint, figures as figs
 from .cache import Cache
 from .control import RunControl
 from .engine.base import LayoutEngine
@@ -59,6 +60,11 @@ class Book:
     @property
     def edits_file(self) -> Path:
         return self.work / "edits.json"
+
+    @property
+    def labels_file(self) -> Path:
+        """The figure labels' translations. It exists only while the last completed translation had OCR on."""
+        return self.work / "figure-translations.json"
 
     @property
     def cache(self) -> Cache:
@@ -170,25 +176,55 @@ def approved_glossary(book: Book) -> Glossary | None:
     return g
 
 
-def quote(book: Book, provider: Provider, genre: str | None) -> Quote:
+def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT,
+                 control: RunControl | None = None) -> list[figs.Figure]:
+    """The book's pictures with the words OCR finds in them; read once per PDF and page choice, then taken from ocr.json."""
+    numbers = page_numbers(pages, page_count(book.pdf))
+    pdf = fingerprint(book.pdf)
+    found = figs.load(book.work, pdf, book.pair.src, numbers)
+    if found is None:
+        def progress(done: int, total: int) -> None:
+            log.step(f"Đọc chữ trong hình · trang {done}/{total}", done, total)
+
+        try:
+            found = figs.read(book.pdf, book.pair.src, numbers, progress=progress,
+                              checkpoint=control.checkpoint if control else lambda: None)
+        finally:
+            log.step(None)
+        figs.save(book.work, pdf, book.pair.src, numbers, found)
+    log.line(f"Đọc chữ trong hình · {len(found)} hình · {sum(len(f.labels) for f in found)} nhãn")
+    return found
+
+
+def figures_read(book: Book, pages: str | None = None) -> bool:
+    """True when the pictures of `pages` were already read from this PDF, so `read_figures` will not run OCR."""
+    return figs.load(book.work, fingerprint(book.pdf), book.pair.src, page_numbers(pages, page_count(book.pdf))) is not None
+
+
+def quote(book: Book, provider: Provider, genre: str | None, figures: list[figs.Figure] | None = None) -> Quote:
     cache = book.cache
     try:
-        return BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book)).quote(load_paragraphs(book), load_pieces(book))
+        return BookTranslator(provider, cache, book.pair, genre=genre, glossary=approved_glossary(book)).quote(
+            load_paragraphs(book), load_pieces(book), figures or ())
     finally:
         cache.close()
 
 
 def translate(book: Book, provider: Provider, *, genre: str | None, workers: int,
               max_usd: float | None, progress=None, control: RunControl | None = None, log: RunLog = SILENT,
-              glossary: Callable[[], Glossary | None] | None = None) -> Result:
-    """`glossary` supplies the table the run started with; without it the book's approved table is read now."""
+              glossary: Callable[[], Glossary | None] | None = None,
+              figures: list[figs.Figure] | None = None) -> Result:
+    """`glossary` supplies the table the run started with; without it the book's approved table is read now.
+
+    `figures` is given when OCR is on for this run; None translates the paragraphs only.
+    """
     cache = book.cache
     glossary = glossary() if glossary else approved_glossary(book)
     log.line(f"Dùng bảng tên đã duyệt · {len(glossary.entries)} mục" if glossary else "Không có bảng tên cho cuốn này")
     bt = BookTranslator(provider, cache, book.pair, genre=genre, glossary=glossary,
                         workers=workers, max_usd=max_usd, control=control, log=log)
     try:
-        result = bt.run(load_paragraphs(book), progress, load_pieces(book))
+        result = bt.run(load_paragraphs(book), progress, load_pieces(book), figures or ())
     finally:
         cache.close()
     if result.cancelled or result.stopped_by_ceiling:
@@ -196,6 +232,10 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
         # leave the review screen and a page rebuild with source text for every paragraph not reached.
         return result
     (book.work / "translations.json").write_text(json.dumps(result.translations, ensure_ascii=False))
+    if figures is None:
+        book.labels_file.unlink(missing_ok=True)
+    else:
+        book.labels_file.write_text(json.dumps(result.labels, ensure_ascii=False))
     (book.work / "flags.json").write_text(json.dumps(
         [{"source": f.source, "translation": f.translation, "kept_source": f.kept_source,
           "issues": [vars(i) for i in f.issues]} for f in result.flags], ensure_ascii=False, indent=2))
@@ -223,8 +263,41 @@ def current_translations(book: Book) -> dict[str, str]:
     """What the render uses: the model's translations, with the owner's hand edits over them."""
     translations = json.loads((book.work / "translations.json").read_text())
     if book.edits_file.exists():
-        translations.update(json.loads(book.edits_file.read_text()))
+        edits = json.loads(book.edits_file.read_text())
+        translations.update({k: v for k, v in edits.items() if not figs.is_label_key(k)})
     return translations
+
+
+def current_labels(book: Book) -> dict[str, str] | None:
+    """The figure labels as they are printed, hand edits included; None when the translation has no figure text."""
+    if not book.labels_file.exists():
+        return None
+    labels = json.loads(book.labels_file.read_text())
+    if book.edits_file.exists():
+        edits = json.loads(book.edits_file.read_text())
+        labels.update({k: v for k, v in edits.items() if k in labels})
+    return labels
+
+
+def paint_figures(book: Book, rendered: Path, pages: str | None, log: RunLog = SILENT) -> list[dict] | None:
+    """Print the translated figure labels into `rendered`, a render of `pages`.
+
+    Returns the labels left in the source language because they do not fit, or None when there is no figure text to print.
+    """
+    labels = current_labels(book)
+    if labels is None:
+        return None
+    found = figs.load(book.work, fingerprint(book.pdf), book.pair.src)
+    if found is None:
+        raise RuntimeError("Không tìm thấy kết quả đọc chữ trong hình của cuốn này; bấm Bắt đầu dịch để đọc lại.")
+    if not labels:
+        return []
+    log.step("Dựng PDF · in chữ Việt lên hình")
+    printed, left = figure_paint.paint(rendered, found, labels, page_numbers(pages, page_count(book.pdf)),
+                                       figure_paint.font_file())
+    kept = f" · {len(left)} nhãn giữ chữ gốc vì không vừa chỗ" if left else ""
+    log.line(f"In chữ trong hình · {printed} nhãn{kept}")
+    return left
 
 
 def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, str], mono: Path,
@@ -306,12 +379,14 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     built = stage(mono)
     try:
         broken, glued, nudge_passes = render_with_gaps(book, engine, translations, built, pages, log, control)
+        check()
+        figure_text = paint_figures(book, built, pages, log)
         outputs = {"full": mono}
         original = book.pdf if pages is None else _slice(book, pages)
         check()
         log.step("Dựng PDF · đo bố cục")
         report = write_layout_report(book, original, built, translations, broken, glued, nudge_passes,
-                                     dest=stage(book.work / "layout-report.json"))
+                                     dest=stage(book.work / "layout-report.json"), figure_text=figure_text)
         log.line(f"Đo bố cục: {len(report['overlaps'])} chỗ chữ đè chữ · {len(report['cut_off'])} đoạn bị cắt · "
                  f"{len(report['shrunk_over_15_percent'])} đoạn nhỏ hơn 15% · {len(report['source_left'])} dòng còn tiếng gốc")
         exported("full", "bản dịch đầy đủ")
@@ -339,24 +414,31 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     return outputs
 
 
-@one_at_a_time
-def _slice(book: Book, pages: str) -> Path:
-    """Original restricted to `pages` (BabelDOC syntax like 5-7), so it lines up with a partial render.
+def page_numbers(pages: str | None, total: int) -> list[int]:
+    """The 1-based pages that `pages` (BabelDOC syntax like 5-7) selects from a book of `total` pages; all for None.
 
     BabelDOC writes each selected page once, in book order, whatever order or repeats the list has,
     and ignores page numbers past the end; the same set is taken here.
     """
+    if pages is None:
+        return list(range(1, total + 1))
+    wanted: set[int] = set()
+    for part in pages.split(","):
+        a, _, b = part.strip().partition("-")
+        lo, hi = (int(a or 1), int(b or total)) if "-" in part else (int(a), int(a))
+        wanted.update(range(lo, hi + 1))
+    return sorted(n for n in wanted if 1 <= n <= total)
+
+
+@one_at_a_time
+def _slice(book: Book, pages: str) -> Path:
+    """Original restricted to `pages`, so it lines up with a partial render."""
     import pymupdf
 
     with pymupdf.open(book.pdf) as src:
-        wanted: set[int] = set()
-        for part in pages.split(","):
-            a, _, b = part.strip().partition("-")
-            lo, hi = (int(a or 1), int(b or len(src))) if "-" in part else (int(a), int(a))
-            wanted.update(range(lo, hi + 1))
         out = book.work / "original-slice.pdf"
         with pymupdf.open() as doc:
-            for p in sorted(n for n in wanted if 1 <= n <= len(src)):
+            for p in page_numbers(pages, len(src)):
                 doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
             doc.save(out)
     return out
@@ -364,7 +446,7 @@ def _slice(book: Book, pages: str) -> Path:
 
 def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
                         broken: list[BrokenWord], glued: list[Gap], nudge_passes: int,
-                        dest: Path | None = None) -> dict:
+                        dest: Path | None = None, figure_text: list[dict] | None = None) -> dict:
     """Measure the rendered book: text over text, drawn brackets over text, text cut off, words cut or glued at a line end, wide holes
     in a line, font shrink above 15%, source left behind.
 
@@ -386,5 +468,7 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
         "broken_word_render_passes": nudge_passes,
         "source_left": [{"page": p, "text": t[:80]} for p, t in leftover_source_lines(translated, book.pair)],
     }
+    if figure_text is not None:
+        report["figure_text"] = figure_text
     (dest or book.work / "layout-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
     return report
