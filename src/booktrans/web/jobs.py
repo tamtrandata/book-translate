@@ -140,22 +140,26 @@ class BookWrites:
 
     @contextmanager
     def guard(self, book_id: str):
+        book_id = book_id.split("~", 1)[0]
         with self._lock:
             lock = self._locks.setdefault(book_id, threading.RLock())
         with lock:
             yield
 
     def reserve(self, book_id: str) -> None:
+        book_id = book_id.split("~", 1)[0]
         with self.guard(book_id):
             if book_id in self._active:
                 raise Busy("Sách đang có việc chạy; hãy đợi việc đó kết thúc.")
             self._active.add(book_id)
 
     def release(self, book_id: str) -> None:
+        book_id = book_id.split("~", 1)[0]
         with self.guard(book_id):
             self._active.remove(book_id)
 
     def busy(self, book_id: str) -> bool:
+        book_id = book_id.split("~", 1)[0]
         with self.guard(book_id):
             return book_id in self._active
 

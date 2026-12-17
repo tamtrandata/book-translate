@@ -83,7 +83,7 @@ th{background:#f0eee9}
 const TOKEN = document.querySelector('meta[name="booktrans-token"]').content;
 const TABS = [["books","Sách"],["translate","Dịch"],["trial","Dịch thử"],["glossary","Bảng tên"],["review","Duyệt"],["export","Xuất"],["keys","Khóa API"]];
 const PAIR_NAMES = {"en-vi":"Anh → Việt","zh-vi":"Trung → Việt","ja-vi":"Nhật → Việt"};
-const S = {state:null, book:null, tab:"books", poll:null, removing:new Set(), review:{page:1,data:null,sel:null}};
+const S = {state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), review:{page:1,data:null,sel:null}};
 
 function el(tag, attrs, ...kids){
   const e = document.createElement(tag);
@@ -108,9 +108,16 @@ function msg(text, cls){ return el("div",{class:"msg "+(cls||"")},text); }
 function bookById(id){ return S.state.books.find(b=>b.id===id); }
 function cur(){ return S.book ? bookById(S.book) : null; }
 
-async function refresh(){
-  S.state = await api("GET","state");
+function applyState(state, seq){
+  if (seq!==S.seq) return false;
+  S.state = state;
   if (S.book && !bookById(S.book)){ S.book = null; S.tab = "books"; S.review = {page:1,data:null,sel:null}; LOG.clear(null); }
+  return true;
+}
+async function refresh(){
+  const seq = ++S.seq;
+  const state = await api("GET","state");
+  if (!applyState(state, seq)) return;
   const b = cur();
   if (b && b.job && active(b.job)) watch(b.job.id);
   else if (S.state.busy && active(S.state.busy)) watch(S.state.busy.id);
@@ -125,7 +132,7 @@ function watch(jobId){
       const j = await api("GET","jobs/"+jobId);
       showJob(j);
       if (j.kind==="translate" || j.kind==="prepare") paintLog(j.book, j.log);
-      if (!active(j)){ clearInterval(S.poll); S.poll=null; S.state = await api("GET","state"); draw(); showJob(j); }
+      if (!active(j)){ clearInterval(S.poll); S.poll=null; await refresh(); showJob(j); }
     }catch(e){ clearInterval(S.poll); S.poll=null; }
   },1000);
 }
@@ -254,6 +261,18 @@ function draw(){
 }
 
 /* ---------- Sách ---------- */
+function confirmRemove(book){
+  return new Promise(resolve=>{
+    let accepted = false;
+    const cancel = el("button",{class:"btn",type:"button",onclick:()=>dialog.close()},"Hủy");
+    const yes = el("button",{class:"btn danger",type:"button",onclick:()=>{accepted=true;dialog.close();}},"Chuyển vào Thùng rác");
+    const dialog = el("dialog",{},el("h2",{},`Xoá «${book.name}»?`),
+      el("p",{},"Cả thư mục và PDF đã xuất trong app sẽ vào Thùng rác. Phí đã trả không được hoàn. Mở lại là sách mới; dịch lại có thể tốn tiền."),
+      el("div",{class:"row"},cancel,yes));
+    dialog.addEventListener("close",()=>{dialog.remove();resolve(accepted);},{once:true});
+    document.body.append(dialog); dialog.showModal(); cancel.focus();
+  });
+}
 function vBooks(){
   const file = el("input",{type:"file",accept:".pdf,application/pdf"});
   const pair = el("select",{},Object.entries(PAIR_NAMES).map(([v,l])=>el("option",{value:v},l)));
@@ -275,12 +294,12 @@ function vBooks(){
     el("td",{},usd(b.spent_usd)),
     el("td",{},el("button",{class:"btn",disabled:S.removing.has(b.id),onclick:()=>{S.book=b.id;S.tab="translate";draw();}},"Chọn"), " ",
       el("button",{class:"btn danger",disabled:S.removing.has(b.id),onclick:async()=>{
-        if (!confirm(`Chuyển «${b.name}» vào Thùng rác? PDF đã xuất trong app cũng đi cùng. Phí đã trả không được hoàn; mở lại là sách mới và dịch lại có thể tốn tiền.`)) return;
+        if (!await confirmRemove(b)) return;
         S.removing.add(b.id); draw();
         try{
           await api("DELETE",`books/${encodeURIComponent(b.id)}`);
-          S.state.books = S.state.books.filter(item=>item.id!==b.id);
-          if (S.book===b.id){ S.book=null; S.review={page:1,data:null,sel:null}; LOG.clear(null); }
+          const state = {...S.state, books:S.state.books.filter(item=>item.id!==b.id)};
+          applyState(state, ++S.seq);
           S.removing.delete(b.id); draw();
         }catch(e){ S.removing.delete(b.id); draw(); alert(e.message); }
       }},"Xoá"))));

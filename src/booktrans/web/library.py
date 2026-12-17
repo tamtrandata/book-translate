@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,7 +75,17 @@ class Entry:
         return bk.Book(self.pdf, self.dir / "work", parse_pair(self.meta["pair"]))
 
     def save(self) -> None:
-        (self.dir / "meta.json").write_text(json.dumps(self.meta, ensure_ascii=False, indent=1))
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.dir, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                output.write(json.dumps(self.meta, ensure_ascii=False, indent=1))
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temporary, self.dir / "meta.json")
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _slug(name: str) -> str:
@@ -113,16 +126,17 @@ class Library:
         self.root = root or home() / "library"
 
     def _path(self, book_id: str) -> Path:
-        if not re.fullmatch(r"[0-9a-f]{12}-[a-z]{2}-[a-z]{2}", book_id):
+        directory = book_id.split("~", 1)[0]
+        if not re.fullmatch(r"[0-9a-f]{12}-[a-z]{2}-[a-z]{2}", directory):
             raise KeyError(book_id)
-        return self.root / book_id
+        return self.root / directory
 
-    def add(self, name: str, source: Path, pair: str) -> Entry:
+    def add(self, name: str, source: Path, pair: str, book_id: str | None = None) -> Entry:
         """Take the uploaded file `source` (it is moved) into the library as a book of language pair `pair`."""
         if pair not in SUPPORTED_PAIRS:
             raise BookRefused(f"cặp ngôn ngữ {pair!r} chưa hỗ trợ: {', '.join(SUPPORTED_PAIRS)}")
         pages = check_text_layer(source)
-        book_id = book_id_for(source, pair)
+        book_id = book_id or book_id_for(source, pair)
         target = self._path(book_id)
         if target.is_symlink():
             raise BookRefused("Không thể mở sách vì thư mục sách là liên kết.")
@@ -133,27 +147,45 @@ class Library:
                 raise BookRefused("Thư mục sách đã tồn tại nhưng không đầy đủ; không ghi đè.") from None
             source.unlink()
             return existing
-        target.mkdir(parents=True)
-        file = _slug(name) + ".pdf"
-        shutil.move(source, target / file)
-        entry = Entry(book_id, target, {"name": Path(name).stem, "file": file, "pair": pair, "pages": pages,
-                                        "settings": dict(DEFAULT_SETTINGS)})
-        entry.save()
-        return entry
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".book-", dir=self.root) as staging:
+            directory = Path(staging)
+            file = _slug(name) + ".pdf"
+            shutil.move(source, directory / file)
+            meta = {"name": Path(name).stem, "file": file, "pair": pair, "pages": pages,
+                    "settings": dict(DEFAULT_SETTINGS), "instance": uuid.uuid4().hex}
+            Entry(book_id, directory, meta).save()
+            directory.rename(target)
+        return self.get(book_id)
 
     def get(self, book_id: str) -> Entry:
         path = self._path(book_id)
         if path.is_symlink() or not path.is_dir() or not (path / "meta.json").is_file():
             raise KeyError(book_id)
-        return Entry(book_id, path, json.loads((path / "meta.json").read_text()))
+        meta_file = path / "meta.json"
+        meta = json.loads(meta_file.read_text())
+        generation = meta.get("instance") or f"legacy-{(path / meta['file']).stat().st_ino:x}"
+        identity = f"{path.name}~{generation}"
+        if "~" in book_id and book_id != identity:
+            raise KeyError(book_id)
+        return Entry(identity, path, meta)
+
+    def ids(self) -> list[str]:
+        try:
+            return [p.name for p in self.root.iterdir()
+                    if re.fullmatch(r"[0-9a-f]{12}-[a-z]{2}-[a-z]{2}", p.name)]
+        except FileNotFoundError:
+            return []
 
     def list(self) -> list[Entry]:
-        if not self.root.exists():
-            return []
-        found = [self.get(p.name) for p in sorted(self.root.iterdir())
-                 if not p.is_symlink() and p.is_dir() and (p / "meta.json").exists()
-                 and re.fullmatch(r"[0-9a-f]{12}-[a-z]{2}-[a-z]{2}", p.name)]
-        return sorted(found, key=lambda e: e.dir.stat().st_mtime, reverse=True)
+        found = []
+        for book_id in self.ids():
+            try:
+                entry = self.get(book_id)
+                found.append((entry.dir.stat().st_mtime, entry))
+            except (KeyError, FileNotFoundError, json.JSONDecodeError):
+                continue
+        return [entry for _, entry in sorted(found, key=lambda item: item[0], reverse=True)]
 
     def remove(self, book_id: str) -> None:
         entry = self.get(book_id)

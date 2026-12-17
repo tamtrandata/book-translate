@@ -184,14 +184,14 @@ class App:
 
     def books_json(self) -> list[dict]:
         books = []
-        for entry in self.library.list():
-            with self.jobs.writes.guard(entry.id):
+        for book_id in self.library.ids():
+            with self.jobs.writes.guard(book_id):
                 try:
-                    entry = self.library.get(entry.id)
-                except KeyError:
+                    entry = self.library.get(book_id)
+                    books.append((entry.dir.stat().st_mtime, self.book_json(entry)))
+                except (KeyError, FileNotFoundError):
                     continue
-                books.append(self.book_json(entry))
-        return books
+        return [book for _, book in sorted(books, key=lambda item: item[0], reverse=True)]
 
     def state(self) -> dict:
         running = self.jobs.running()
@@ -446,6 +446,9 @@ class Handler(BaseHTTPRequestHandler):
     # -- plumbing ------------------------------------------------------------------------------
 
     def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
+        if getattr(self, "_defer_response", False):
+            self._pending_response = (status, body, content_type, extra)
+            return
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -469,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(403, "Thiếu mã phiên; tải lại trang.")
 
     def _body(self, limit: int = MAX_JSON_BYTES) -> dict:
+        if hasattr(self, "_parsed_body"):
+            return self._parsed_body
         length = int(self.headers.get("Content-Length") or 0)
         if length > limit:
             raise Refused(413, "Dữ liệu gửi lên quá lớn.")
@@ -567,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(413, "Tệp PDF trống hoặc lớn hơn 400 MB.")
         name = query.get("name", ["book.pdf"])[0]
         pair = query.get("pair", ["en-vi"])[0]
+        if pair not in SUPPORTED_PAIRS:
+            raise BookRefused(f"cặp ngôn ngữ {pair!r} chưa hỗ trợ: {', '.join(SUPPORTED_PAIRS)}")
         app.library.root.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=app.library.root, suffix=".upload", delete=False) as tmp:
             left = length
@@ -580,9 +587,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             book_id = book_id_for(path, pair)
             with app.jobs.writes.guard(book_id):
-                entry = app.library.add(name, path, pair)
+                entry = app.library.add(name, path, pair, book_id=book_id)
                 job = app.start_prepare(entry)
-                self._json(200, {**app.book_json(entry), "job": job.to_json()})
+                result = {**app.book_json(entry), "job": job.to_json()}
+            self._json(200, result)
         finally:
             path.unlink(missing_ok=True)
 
@@ -593,8 +601,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, app.books_json())
             if method == "POST":
                 return self._upload(query)
-        with app.jobs.writes.guard(parts[0]):
-            return self._book(method, parts, query)
+        if "~" not in parts[0]:
+            raise Refused(404, "Không có cuốn sách này.")
+        if method in ("POST", "PUT"):
+            self._parsed_body = self._body()
+        self._defer_response = True
+        try:
+            with app.jobs.writes.guard(parts[0]):
+                self._book(method, parts, query)
+        finally:
+            self._defer_response = False
+        return self._send(*self._pending_response)
 
     def _book(self, method: str, parts: list[str], query: dict) -> None:
         app = self.server.app
