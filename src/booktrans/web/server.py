@@ -31,19 +31,22 @@ from ..glossary import KINDS, Entry, Glossary
 from ..languages import GENRES, SUPPORTED_PAIRS
 from ..providers import make_provider
 from ..providers.base import ProviderError
-from ..providers.claude_cli import MODELS as CLAUDE_MODELS
+from ..providers.claude_cli import MODELS as CLAUDE_MODELS, ClaudePlanProvider
 from ..providers.deepseek import MODELS as DEEPSEEK_MODELS
 from ..providers.openrouter import fetch_models
 from ..quote import OverCeiling
 from ..secrets import PROVIDERS_WITH_KEYS, delete_key, get_key, redact, set_key
+from ..turns import Turns
 from . import connection, runstate
 from .jobs import Busy, Job, Jobs, read_log_file
 from .library import BookRefused, Library, Settings, MAX_PDF_BYTES, book_id_for
+from .slots import SlottedEngine, physical_memory, slots_for
 
 STATIC = Path(__file__).parent / "static"
 PAGES_PATTERN = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MODEL_LIST_SECONDS = 600
+CLAUDE_REQUESTS_AT_ONCE = 4  # one plan's allowance serves every book
 MODE_NAMES = {"full": "toàn bộ cuốn", "print": "sách in song ngữ", "side-by-side": "hai trang ngang song ngữ"}
 
 
@@ -58,6 +61,8 @@ class App:
         self.library = library or Library()
         self.engine_factory = engine_factory
         self.jobs = Jobs()
+        self.slots = Turns(slots_for(physical_memory()))
+        self.claude_turns = Turns(CLAUDE_REQUESTS_AT_ONCE)
         self.token = token_source.token_urlsafe(24)
         self.hosts: set[str] = set()
         self._models: tuple[float, list] | None = None
@@ -86,24 +91,11 @@ class App:
             pid_file.unlink(missing_ok=True)
 
     def close(self) -> None:
-        """The server is going away: end the running job's BabelDOC process and release its waiting threads."""
-        job = self.jobs.running()
-        if job:
-            job.control.close()
+        """The server is going away: end every job's BabelDOC process and release its waiting threads."""
+        self.jobs.close()
 
-    def paused_entry(self):
-        """The book whose translation is paused, in this server or in the one before it."""
-        job = self.jobs.running()
-        for entry in self.library.list():
-            if job is None and runstate.load(entry.book.work) is not None:
-                return entry
-            if job is not None and job.book_id == entry.id and job.control.state != "running":
-                return entry
-        return None
-
-    def refuse_if_paused(self) -> None:
-        entry = self.paused_entry()
-        if entry:
+    def refuse_if_paused(self, entry) -> None:
+        if (self.job_json(entry) or {}).get("state") in ("pausing", "paused"):
             raise Busy(f"Sách «{entry.meta['name']}» đang tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
 
     def job_json(self, entry) -> dict | None:
@@ -113,7 +105,7 @@ class App:
             if saved is not None:
                 return {"id": None, "kind": "translate", "book": entry.id, "state": "paused", "stage": saved["stage"],
                         "done": saved["done"], "total": saved["total"], "message": "", "result": saved["result"],
-                        "waiting": 0, "paused": {"at": saved["at"], "spent": saved["spent"]},
+                        "waiting": 0, "paused": {"at": saved["at"], "spent": saved["spent"]}, "queued": None,
                         "step": saved["step"], "seconds": 0}
         return job.to_json() if job else None
 
@@ -125,8 +117,10 @@ class App:
         except KeyError:
             raise Refused(404, "Không có cuốn sách này.") from None
 
-    def engine(self, entry):
-        return self.engine_factory(entry.book.pair)
+    def engine(self, entry, job: Job | None = None):
+        """With `job`, the engine waits for a BabelDOC slot and its process ends with the job."""
+        engine = self.engine_factory(entry.book.pair)
+        return SlottedEngine(engine, self.slots, entry.meta["name"], job) if job else engine
 
     def provider(self, spec: str):
         name = spec.partition(":")[0]
@@ -134,6 +128,8 @@ class App:
             provider = make_provider(spec)
         except ValueError as exc:
             raise Refused(400, str(exc)) from None
+        if isinstance(provider, ClaudePlanProvider):
+            provider.turns = self.claude_turns
         if name in PROVIDERS_WITH_KEYS and not get_key(name):
             raise Refused(400, f"Chưa có khóa API {name}. Nhập khóa ở mục Khóa API rồi thử kết nối.")
         return provider
@@ -194,15 +190,14 @@ class App:
         return [book for _, book in sorted(books, key=lambda item: item[0], reverse=True)]
 
     def state(self) -> dict:
-        running = self.jobs.running()
-        paused = None if running else self.paused_entry()
+        books = self.books_json()
         return {
             "pairs": list(SUPPORTED_PAIRS), "genres": sorted(GENRES),
             "models": {"deepseek": [f"deepseek:{m}" for m in DEEPSEEK_MODELS],
                        "claude": [f"claude:{m}" for m in CLAUDE_MODELS]},
             "keys": {p: bool(get_key(p)) for p in PROVIDERS_WITH_KEYS},
-            "books": self.books_json(),
-            "busy": running.to_json() if running else self.job_json(paused) if paused else None,
+            "books": books,
+            "busy": [b["job"] for b in books if b["job"] and b["job"]["state"] in ("running", "pausing", "paused")],
         }
 
     def quote(self, entry) -> dict:
@@ -231,13 +226,13 @@ class App:
     def start_prepare(self, entry) -> Job:
         def work(job: Job) -> None:
             job.stage = "Đọc sách"
-            book, engine = entry.book, self.engine(entry)
-            bk.ensure_prepared(book, engine, None, job)
+            book, engine = entry.book, self.engine(entry, job)
+            bk.ensure_prepared(book, engine, None, job, job.control.clock)
             job.step("Đọc sách · tìm vị trí từng đoạn trên trang")
             review.locations(book, engine)
             job.step(None)
 
-        return self.jobs.start("prepare", entry.id, work, refuse=self.refuse_if_paused)
+        return self.jobs.start("prepare", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
 
     def start_translate(self, entry, resumed: dict | None = None) -> Job:
         """A new translation run, or with `resumed` the paused one a previous server saved."""
@@ -249,7 +244,7 @@ class App:
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
 
         def work(job: Job) -> None:
-            book, engine, control = entry.book, self.engine(entry), job.control
+            book, engine, control = entry.book, self.engine(entry, job), job.control
             snapshot = {"settings": s, "glossary": resumed["glossary"] if resumed else None}
 
             def on_paused() -> None:
@@ -311,7 +306,7 @@ class App:
 
         return self.jobs.start("translate", entry.id, work, log_file=entry.book.work / "run-log.txt",
                                resume=resumed is not None,
-                               refuse=(lambda: None) if resumed else self.refuse_if_paused)
+                               refuse=(lambda: None) if resumed else lambda: self.refuse_if_paused(entry))
 
     def resume_saved(self, entry) -> Job:
         saved = runstate.load(entry.book.work)
@@ -354,7 +349,7 @@ class App:
             g, cost = bk.build_glossary(book, provider)
             job.result = {"entries": len(g.entries), "cost_usd": cost}
 
-        return self.jobs.start("glossary", entry.id, work, refuse=self.refuse_if_paused)
+        return self.jobs.start("glossary", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
 
     def start_trial(self, entry, models: list[str], pages: str) -> Job:
         if not 2 <= len(models) <= 4:
@@ -367,11 +362,11 @@ class App:
 
         def work(job: Job) -> None:
             job.stage = "Dịch thử"
-            cols = bk.trial(entry.book, self.engine(entry), models, pages, s["genre"])
+            cols = bk.trial(entry.book, self.engine(entry, job), models, pages, s["genre"], self.provider)
             job.result = {"models": [{"model": c.model, "cost_usd": c.cost_usd, "flagged": c.flagged, "error": c.error}
                                      for c in cols]}
 
-        return self.jobs.start("trial", entry.id, work, refuse=self.refuse_if_paused)
+        return self.jobs.start("trial", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
 
     def start_rebuild(self, entry, page: int) -> Job:
         mono = entry.book.mono_path(entry.out)
@@ -382,10 +377,10 @@ class App:
 
         def work(job: Job) -> None:
             job.stage = f"Dựng lại trang {page}"
-            outputs = review.rebuild_page(entry.book, self.engine(entry), entry.out, page)
+            outputs = review.rebuild_page(entry.book, self.engine(entry, job), entry.out, page)
             job.result = {"page": page, "files": sorted(p.name for p in outputs.values())}
 
-        return self.jobs.start("rebuild", entry.id, work, refuse=self.refuse_if_paused)
+        return self.jobs.start("rebuild", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
 
     # -- writes --------------------------------------------------------------------------------
 
@@ -563,9 +558,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _upload(self, query: dict) -> None:
         app = self.server.app
-        app.refuse_if_paused()
-        if app.jobs.running():
-            raise Refused(409, "Đang có một việc chạy; đợi xong hoặc dừng nó rồi mở sách mới.")
         length = int(self.headers.get("Content-Length") or 0)
         if not 0 < length <= MAX_PDF_BYTES:
             raise Refused(413, "Tệp PDF trống hoặc lớn hơn 400 MB.")

@@ -10,6 +10,7 @@ import pymupdf
 from .checks import _sentence_untranslated
 from .formulas import page_strokes
 from .languages import Pair
+from .pdflock import one_at_a_time
 
 OVERLAP_FRACTION = 0.3  # share of the smaller line's area covered by another line
 
@@ -38,6 +39,7 @@ def _lines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
     return out
 
 
+@one_at_a_time
 def find_overlaps(pdf: Path) -> list[Overlap]:
     """Pairs of lines (from any blocks, one block included) whose boxes cover each other: text over text."""
     found: list[Overlap] = []
@@ -55,6 +57,7 @@ def find_overlaps(pdf: Path) -> list[Overlap]:
     return found
 
 
+@one_at_a_time
 def leftover_source_lines(pdf: Path, pair: Pair) -> list[tuple[int, str]]:
     """Lines that still read as the source language in the translated PDF."""
     out = []
@@ -66,6 +69,7 @@ def leftover_source_lines(pdf: Path, pair: Pair) -> list[tuple[int, str]]:
     return out
 
 
+@one_at_a_time
 def text_of(pdf: Path) -> str:
     with pymupdf.open(pdf) as doc:
         return "\n".join(p.get_text() for p in doc)
@@ -91,6 +95,7 @@ def _block_sizes(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, float, str]]:
     return out
 
 
+@one_at_a_time
 def font_shrinks(original: Path, translated: Path) -> list[Shrink]:
     """Paragraph boxes whose translated text is set more than MAX_SHRINK smaller than the original.
 
@@ -111,6 +116,7 @@ def font_shrinks(original: Path, translated: Path) -> list[Shrink]:
     return found
 
 
+@one_at_a_time
 def missing_translations(pdf: Path, translations: dict[str, str]) -> list[str]:
     """Translations whose ending cannot be found in the rendered PDF: text that was cut off."""
     import re
@@ -127,6 +133,7 @@ def missing_translations(pdf: Path, translations: dict[str, str]) -> list[str]:
     return missing
 
 
+@one_at_a_time
 def strokes_over_text(pdf: Path) -> list[StrokeOverText]:
     """Drawn brackets and bars (formulas that print them as lines, not letters) that cover a letter.
 

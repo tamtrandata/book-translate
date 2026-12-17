@@ -474,14 +474,17 @@ def test_a_stopped_run_keeps_the_last_finished_translation_for_page_rebuilds(web
     assert len(standin.chat_requests()) == seen
 
 
-def test_a_new_book_is_refused_while_a_job_runs(web, book, tmp_path):
+def test_a_new_book_opens_while_another_books_job_runs(web, book, tmp_path):
+    """Captain's words: "cho phép dịch cùng 1 lúc nhiều sách khác nhau"."""
     gate = threading.Event()
-    web.server.app.jobs.start("x", book, lambda j: gate.wait(10))
+    first = web.server.app.jobs.start("x", book, lambda j: gate.wait(20))
     try:
-        r = web.call("POST", "books?name=b.pdf&pair=en-vi", content=make_pdf(tmp_path / "b.pdf").read_bytes(),
+        r = web.call("POST", "books?name=b.pdf&pair=en-vi",
+                     content=make_pdf(tmp_path / "b.pdf", [["A second book with a paragraph of its own, long enough to count as text."]]).read_bytes(),
                      headers={"Content-Type": "application/pdf"})
-        assert r.status_code == 409
-        assert len(web.ok("GET", "state")["books"]) == 1
+        assert r.status_code == 200, r.text
+        assert len(web.ok("GET", "state")["books"]) == 2
+        assert first.finished is None
     finally:
         gate.set()
 

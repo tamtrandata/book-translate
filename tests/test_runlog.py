@@ -165,7 +165,7 @@ def test_pressing_stop_ends_the_log_with_the_stop(web, book, monkeypatch):
     plain = DeepSeekProvider.complete
 
     def complete(self, system, user):
-        web.server.app.jobs.running().control.stop()
+        web.server.app.jobs.running()[0].control.stop()
         return plain(self, system, user)
 
     monkeypatch.setattr(DeepSeekProvider, "complete", complete)

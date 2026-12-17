@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pymupdf
 
+from .pdflock import one_at_a_time
+
 
 class ExportError(RuntimeError):
     pass
@@ -24,6 +26,7 @@ def _check_pair(original: pymupdf.Document, translated: pymupdf.Document) -> Non
         )
 
 
+@one_at_a_time
 def export_print(original: Path, translated: Path, out: Path) -> int:
     with pymupdf.open(original) as a, pymupdf.open(translated) as b, pymupdf.open() as doc:
         _check_pair(a, b)
@@ -35,6 +38,7 @@ def export_print(original: Path, translated: Path, out: Path) -> int:
         return len(doc)
 
 
+@one_at_a_time
 def export_side_by_side(original: Path, translated: Path, out: Path) -> int:
     with pymupdf.open(original) as a, pymupdf.open(translated) as b, pymupdf.open() as doc:
         _check_pair(a, b)

@@ -19,6 +19,7 @@ from typing import Iterable
 import pymupdf
 
 from .placeholders import PLACEHOLDER
+from .pdflock import one_at_a_time
 
 # Size limits of a drawn bracket or bar, in points, measured on O'Reilly's Think Bayes.
 MIN_HEIGHT, MAX_HEIGHT, MAX_BRACKET_WIDTH, MAX_BAR_WIDTH = 5, 24, 4.5, 1.6
@@ -237,6 +238,7 @@ def _only_formulas(marked: str) -> bool:
     return not any(ch.isalpha() for ch in plain)
 
 
+@one_at_a_time
 def read(pdf: Path, paragraphs: list[str], locations: list) -> list[Printed | None]:
     """What each paragraph looks like on the page; None for a paragraph the page could not place.
 
@@ -318,6 +320,7 @@ def _start_in_stream(block: list[_Char], offset: int) -> int:
     return n
 
 
+@one_at_a_time
 def erase(pdf: Path, out: Path, strokes: dict[int, Iterable[tuple[float, float, float, float]]]) -> None:
     """Copy `pdf` to `out` without the given drawn strokes (page number from 0 -> rectangles).
 

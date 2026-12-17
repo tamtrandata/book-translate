@@ -21,6 +21,7 @@ import pymupdf
 from .. import book as bk
 from ..languages import SUPPORTED_PAIRS, parse_pair
 from ..paths import home
+from ..pdflock import one_at_a_time
 from .trash import move_to_trash
 
 MAX_PDF_BYTES = 400 * 1024 * 1024
@@ -93,6 +94,7 @@ def _slug(name: str) -> str:
     return stem or "book"
 
 
+@one_at_a_time
 def check_text_layer(path: Path) -> int:
     """Page count of a PDF with selectable text; raises BookRefused for anything else."""
     try:

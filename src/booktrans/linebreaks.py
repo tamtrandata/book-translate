@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pymupdf
 
+from .pdflock import one_at_a_time
 from .placeholders import PLACEHOLDER, strip_placeholders
 
 NUDGE = "\u00a0 \u00a0 "  # two wider gaps move the break far enough on Alice; one cured fewer. A zero-width space glues words instead
@@ -55,6 +56,7 @@ def _lines(pdf: Path) -> list[tuple[int, list[str]]]:
     return out
 
 
+@one_at_a_time
 def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[BrokenWord], list[Gap]]:
     """Words cut across a line end and words glued together, judged against the translations.
 
@@ -87,6 +89,7 @@ def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[Bro
     return cut, glued
 
 
+@one_at_a_time
 def find_wide_gaps(pdf: Path) -> list[Gap]:
     """Runs of two or more spaces inside a printed line, with the words around them.
 

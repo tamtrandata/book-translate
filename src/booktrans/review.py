@@ -20,6 +20,7 @@ from .export import export_print, export_side_by_side
 from .glossary import Glossary
 from .linebreaks import find_line_defects
 from .paragraphs import keep_as_is
+from .pdflock import one_at_a_time
 from .placeholders import strip_placeholders
 from .translate import FATAL_KINDS
 
@@ -115,6 +116,7 @@ def _highlights(translated: pymupdf.Page, text: str) -> list[list[float]]:
     return []
 
 
+@one_at_a_time
 def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) -> dict:
     """Everything the review screen draws for one page."""
     rows, pages_of = _rows(book, engine)
@@ -197,14 +199,7 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) 
     translations = bk.current_translations(book)
     one = book.work / "page-rebuild.pdf"
     broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page))
-    spliced = mono.with_name(mono.name + ".new")
-    with pymupdf.open(mono) as full, pymupdf.open(one) as built:
-        if len(built) != 1 or not 1 <= page <= len(full):
-            raise RuntimeError(f"the engine returned {len(built)} pages for page {page} of {len(full)}")
-        full.delete_page(page - 1)
-        full.insert_pdf(built, from_page=0, to_page=0, start_at=page - 1)
-        full.save(spliced, garbage=3, deflate=True)
-    spliced.replace(mono)
+    _splice(mono, one, page)
     one.unlink(missing_ok=True)
     broken, glued = find_line_defects(mono, translations)  # the whole book's lines, not only this page's
     bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes)
@@ -217,6 +212,19 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int) 
     return outputs
 
 
+@one_at_a_time
+def _splice(mono: Path, one: Path, page: int) -> None:
+    spliced = mono.with_name(mono.name + ".new")
+    with pymupdf.open(mono) as full, pymupdf.open(one) as built:
+        if len(built) != 1 or not 1 <= page <= len(full):
+            raise RuntimeError(f"the engine returned {len(built)} pages for page {page} of {len(full)}")
+        full.delete_page(page - 1)
+        full.insert_pdf(built, from_page=0, to_page=0, start_at=page - 1)
+        full.save(spliced, garbage=3, deflate=True)
+    spliced.replace(mono)
+
+
+@one_at_a_time
 def page_png(pdf: Path, page: int, dpi: int = 100) -> bytes:
     with pymupdf.open(pdf) as doc:
         if not 1 <= page <= len(doc):

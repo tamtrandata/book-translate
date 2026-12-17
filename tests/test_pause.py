@@ -75,8 +75,7 @@ def sending(web, book, held):
     until(lambda: held.arrived == 4, "four paragraphs in flight")
     yield job
     held.open()
-    running = web.server.app.jobs.running()
-    if running:
+    for running in web.server.app.jobs.running():
         running.control.stop()
 
 
@@ -224,7 +223,7 @@ def test_stop_during_any_step_of_the_build_leaves_the_previous_files_as_they_wer
     assert translate(web, book, mode="bilingual", layout=layout, max_usd=5)["state"] == "done"
     before = outputs_of(web, book)
     jobs = web.server.app.jobs
-    press_during(monkeypatch, owner, name, lambda: jobs.running().control.stop())
+    press_during(monkeypatch, owner, name, lambda: jobs.running()[0].control.stop())
 
     job = translate(web, book, max_usd=5)
     assert (job["state"], job["message"]) == ("cancelled", "Đã dừng. Bản dịch mới chưa dựng PDF; bấm Bắt đầu dịch để dựng, không tốn tiền dịch.")
@@ -236,7 +235,7 @@ def test_stop_during_any_step_of_the_build_leaves_the_previous_files_as_they_wer
                          ids=["render", "find_line_defects", "write_layout_report"])
 def test_pause_during_a_step_of_the_build_takes_effect_before_the_next_one(web, book, monkeypatch, owner, name, not_yet):
     jobs = web.server.app.jobs
-    press_during(monkeypatch, owner, name, lambda: jobs.running().control.pause())
+    press_during(monkeypatch, owner, name, lambda: jobs.running()[0].control.pause())
     web.ok("PUT", f"books/{book}/settings", {"mode": "bilingual", "layout": "print", "max_usd": 5})
     job = web.ok("POST", f"books/{book}/translate")["id"]
     try:
@@ -248,8 +247,8 @@ def test_pause_during_a_step_of_the_build_takes_effect_before_the_next_one(web, 
         assert state_of(web, job) == "done"
         assert web.ok("GET", f"books/{book}")["files"] == ["alice.en-vi.print.pdf", "alice.vi.pdf"]
     finally:
-        if jobs.running():
-            jobs.running().control.stop()
+        for running in jobs.running():
+            running.control.stop()
 
 
 # -- what a paused run holds, and what it leaves for the next server -----------------------------------
@@ -262,7 +261,7 @@ def test_other_work_is_refused_by_the_name_of_the_paused_book(web, book, held, s
                        (f"books/{book}/trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1"})]:
         r = web.call("POST", path, body)
         assert (r.status_code, r.json()["error"]) == (409, "Sách «alice» đang tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước."), path
-    assert web.ok("GET", "state")["busy"]["state"] == "paused"
+    assert [j["state"] for j in web.ok("GET", "state")["busy"]] == ["paused"]
 
 
 @pytest.fixture
@@ -304,7 +303,7 @@ def test_a_paused_run_is_still_paused_on_the_next_server(web, book, paused_while
     shown = after.ok("GET", f"books/{book}")["job"]
     assert (shown["id"], shown["state"], shown["stage"], shown["done"], shown["total"]) == (None, "paused", "Dịch", 4, PARAGRAPHS)
     assert shown["paused"]["spent"] > 0
-    assert after.ok("GET", "state")["busy"]["book"] == book
+    assert [j["book"] for j in after.ok("GET", "state")["busy"]] == [book]
     r = after.call("POST", f"books/{book}/translate")
     assert (r.status_code, r.json()["error"]) == (409, "Sách «alice» đang tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
     assert after.call("DELETE", f"books/{book}").status_code == 409

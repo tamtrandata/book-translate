@@ -12,7 +12,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import nullcontext
 
+from ..turns import Turns
 from .base import Completion, Price, Provider, ProviderError, ProviderInterrupted, ProviderRejected
 
 MODELS = ("sonnet", "opus")
@@ -31,6 +33,7 @@ def _bills_elsewhere(name: str) -> bool:
 
 class ClaudePlanProvider(Provider):
     name = "claude"
+    turns: Turns | None = None  # set by a caller whose books share one limit on calls in flight
 
     def __init__(self, model: str = "sonnet", *, executable: str | None = None, timeout: float = 300.0):
         if model not in MODELS:
@@ -67,8 +70,16 @@ class ClaudePlanProvider(Provider):
                 raise ProviderInterrupted(str(exc)) from exc
             raise
 
+    def _refuse_if_holding(self) -> None:
+        if self.holding():
+            raise ProviderInterrupted("the run was paused or stopped before this request was sent")
+
     def _complete(self, system: str, user: str) -> Completion:
         command = self.command(system)
+        with self.turns.held(check=self._refuse_if_holding) if self.turns else nullcontext():
+            return self._call(command, user)
+
+    def _call(self, command: list[str], user: str) -> Completion:
         # An empty working folder, so no project CLAUDE.md is found from where booktrans was started.
         env = {k: v for k, v in os.environ.items() if not _bills_elsewhere(k)}
         with tempfile.TemporaryDirectory() as cwd:

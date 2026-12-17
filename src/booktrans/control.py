@@ -32,9 +32,10 @@ class RunControl:
         self._working = 1
         self._units = 0
         self._paused = self._settled = self._stopped = self._closing = False
+        self._queued = False
         self._process: subprocess.Popen | None = None
-        self._paused_for = 0.0  # seconds spent paused so far, without the pause in progress
-        self._paused_at = 0.0
+        self._idle_for = 0.0  # seconds spent paused or queued so far, without the stretch in progress
+        self._idle_at = 0.0
 
     @property
     def stopped(self) -> bool:
@@ -56,10 +57,23 @@ class RunControl:
         return self._units
 
     def clock(self) -> float:
-        """Seconds of work: time.monotonic() with every pause taken out, for durations and estimates."""
+        """Seconds of work: time.monotonic() with every pause and every wait for a turn taken out, for durations and estimates."""
         with self._cond:
             now = time.monotonic()
-            return now - self._paused_for - ((now - self._paused_at) if self._paused else 0.0)
+            return now - self._idle_for - ((now - self._idle_at) if self._paused or self._queued else 0.0)
+
+    def _mark(self, *, paused: bool | None = None, queued: bool | None = None) -> None:
+        # One stretch for both: a run paused while it is queued must not have that time taken out twice.
+        was = self._paused or self._queued
+        if paused is not None:
+            self._paused = paused
+        if queued is not None:
+            self._queued = queued
+        now = time.monotonic()
+        if was and not (self._paused or self._queued):
+            self._idle_for += now - self._idle_at
+        elif not was and (self._paused or self._queued):
+            self._idle_at = now
 
     def holding(self) -> bool:
         """True once a pause or a stop was asked for: nothing new may be sent, and a failed send is not retried."""
@@ -69,7 +83,7 @@ class RunControl:
         with self._cond:
             if self.holding():
                 return
-            self._paused, self._paused_at = True, time.monotonic()
+            self._mark(paused=True)
             self._signal(signal.SIGSTOP)
             self._settle()
 
@@ -95,9 +109,8 @@ class RunControl:
             self._end()
 
     def _unpause(self) -> None:
-        if self._paused:
-            self._paused_for += time.monotonic() - self._paused_at  # a stop ends a pause too: it is not work time
-        self._paused = self._settled = False
+        self._mark(paused=False)  # a stop ends a pause too: it is not work time
+        self._settled = False
 
     def _end(self) -> None:
         self._unpause()
@@ -162,6 +175,20 @@ class RunControl:
             yield
         finally:
             with self._cond:
+                self._wait_while_paused()
+                self._working += 1
+
+    @contextmanager
+    def queued(self) -> Iterator[None]:
+        """Like `waiting`, for the owning thread while it waits its turn for a shared resource: not work time."""
+        with self._cond:
+            self._mark(queued=True)
+            self._leave()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._mark(queued=False)
                 self._wait_while_paused()
                 self._working += 1
 

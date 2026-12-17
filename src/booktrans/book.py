@@ -16,6 +16,7 @@ from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
 from .paragraphs import Piece
+from .pdflock import one_at_a_time
 from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudge
 from .providers import make_provider
 from .providers.base import Provider
@@ -64,10 +65,11 @@ class Book:
         return Cache(self.work / "cache.sqlite")
 
 
-def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: RunLog = SILENT) -> list[str]:
+def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: RunLog = SILENT,
+            clock: Callable[[], float] = time.monotonic) -> list[str]:
     if log is not SILENT:
         log.line(f"Đọc sách · BabelDOC · {page_count(book.pdf)} trang", "head")
-    with engine_run(log, "Đọc sách", READING_STAGES) as run:
+    with engine_run(log, "Đọc sách", READING_STAGES, clock=clock) as run:
         paragraphs = engine.extract(book.pdf, book.work, pages, **run.kwargs)
     log.line(f"Đọc xong · {len(paragraphs)} đoạn · {run.summary}")
     pieces = engine.read_pieces(book.pdf, paragraphs)
@@ -79,6 +81,7 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: Run
     return paragraphs
 
 
+@one_at_a_time
 def page_count(pdf: Path) -> int:
     import pymupdf
 
@@ -97,7 +100,8 @@ def is_prepared(book: Book) -> bool:
     return book.paragraphs_file.exists() and "pieces" in json.loads(book.paragraphs_file.read_text())
 
 
-def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: RunLog = SILENT) -> list[str]:
+def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: RunLog = SILENT,
+                    clock: Callable[[], float] = time.monotonic) -> list[str]:
     """Reuse the stored paragraphs only when they came from this PDF's content and the same pages."""
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
@@ -105,7 +109,7 @@ def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: Ru
         if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored:
             log.line(f"Sách đã đọc từ trước · {len(stored['paragraphs'])} đoạn")
             return stored["paragraphs"]
-    return prepare(book, engine, pages, log)
+    return prepare(book, engine, pages, log, clock)
 
 
 def load_paragraphs(book: Book) -> list[str]:
@@ -198,10 +202,11 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
     return result
 
 
-def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre: str | None) -> list[TrialColumn]:
+def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre: str | None,
+          provider_for: Callable[[str], Provider] = make_provider) -> list[TrialColumn]:
     """Translate `pages` with each model, side by side; the money spent counts toward the book's ceiling."""
     paragraphs = engine.extract(book.pdf, book.work, pages)
-    columns = run_trial(paragraphs, [make_provider(s) for s in specs], book.pair, book.work, genre=genre,
+    columns = run_trial(paragraphs, [provider_for(s) for s in specs], book.pair, book.work, genre=genre,
                         pieces=engine.read_pieces(book.pdf, paragraphs))
     ledger = book.cache
     try:
@@ -331,6 +336,7 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     return outputs
 
 
+@one_at_a_time
 def _slice(book: Book, pages: str) -> Path:
     """Original restricted to `pages` (BabelDOC syntax like 5-7), so it lines up with a partial render.
 

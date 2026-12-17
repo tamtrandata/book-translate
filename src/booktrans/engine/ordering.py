@@ -17,6 +17,7 @@ from pathlib import Path
 import pymupdf
 
 from ..paragraphs import OPENING_QUOTES
+from ..pdflock import one_at_a_time
 from ..placeholders import PLACEHOLDER, strip_placeholders
 
 PREFIX = 24  # alphanumeric characters used to find a paragraph
@@ -139,6 +140,7 @@ def _place(pdf: Path, paragraphs: list[str]):
     return blocks, placed, block_at, taken
 
 
+@one_at_a_time
 def reading_order(pdf: Path, paragraphs: list[str]) -> list[str]:
     _, placed, _, _ = _place(pdf, paragraphs)
     # Unlocated paragraphs keep their place after the previous located one. A drop cap (half-offset key)
@@ -166,6 +168,7 @@ class Location:
     # paragraph and the next one on the same page: a sentence that goes on after it was cut there
 
 
+@one_at_a_time
 def locate(pdf: Path, paragraphs: list[str]) -> list[Location | None]:
     """Page and block of each paragraph, in the order given (None where the text cannot be found)."""
     blocks, placed, block_at, taken = _place(pdf, paragraphs)

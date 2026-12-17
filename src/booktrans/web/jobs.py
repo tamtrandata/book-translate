@@ -1,6 +1,6 @@
-"""Background work for the web app: one job at a time, with progress, a log, and pause and stop.
+"""Background work for the web app: one job per book, books side by side, with progress, a log, and pause and stop.
 
-BabelDOC needs about 1.3 GB of memory per run, so jobs never overlap, whichever book they belong to.
+What limits memory is not the number of jobs: a job takes a slot (slots.py) only while BabelDOC runs for it.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -20,9 +20,15 @@ from ..secrets import redact
 
 MAX_LOG_LINES = 500
 
+STOPPED_MESSAGES = {
+    "prepare": "Đã dừng. Sách chưa đọc xong; bấm Đọc lại sách để làm lại.",
+    "trial": "Đã dừng dịch thử.",
+    "rebuild": "Đã dừng. Trang này chưa được dựng lại.",
+}
+
 
 class Busy(RuntimeError):
-    """Another job is running."""
+    """The book already has a job, running or paused."""
 
 
 def _clock() -> str:
@@ -67,6 +73,7 @@ class Job(RunLog):
         self._t0 = self.control.clock()
         self._worked: float | None = None  # seconds of work, fixed when the job ends
         self.paused: dict | None = None  # when the run last settled: the time and the book's money spent
+        self.queued: list[str] | None = None  # while the job waits for a BabelDOC slot: the books holding the slots
         self._log_lock = threading.Lock()
         self._lines: deque[dict] = deque(maxlen=MAX_LOG_LINES)
         self._count = 0  # lines ever added; also the number of the newest line
@@ -74,6 +81,13 @@ class Job(RunLog):
         self._live: dict | None = None
         self._step: dict | None = None
         self._log_file = log_file
+
+    def wait_for_slot(self, holders: list[str] | None) -> None:
+        """Called again and again while the job waits for a BabelDOC slot, and with None once it no longer does."""
+        if holders and self.queued is None and self.control.state == "running":
+            names = ", ".join(f"«{name}»" for name in holders)
+            self.line(f"Chờ lượt dựng PDF · {names} đang giữ suất")
+        self.queued = holders
 
     def progress(self, done: int, total: int) -> None:
         self.done, self.total = done, total
@@ -124,7 +138,7 @@ class Job(RunLog):
         finished = self.finished
         out = {"id": self.id, "kind": self.kind, "book": self.book_id,
                "state": self.state if finished else self.control.state, "stage": self.stage,
-               "waiting": self.control.units_in_flight, "paused": self.paused,
+               "waiting": self.control.units_in_flight, "paused": self.paused, "queued": self.queued,
                "done": self.done, "total": self.total, "message": self.message, "result": self.result,
                "step": self._step, "seconds": round(self.worked(), 1), "stopping": self.control.stopped and not finished}
         if log:
@@ -169,47 +183,37 @@ class Jobs:
         self.writes = writes or BookWrites()
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
-        self._running: Job | None = None
+        self._closing = False
         self._threads: list[threading.Thread] = []
 
-    def start(self, kind: str, book_id: str | None, work: Callable[[Job], None], log_file: Path | None = None,
+    def start(self, kind: str, book_id: str, work: Callable[[Job], None], log_file: Path | None = None,
               resume: bool = False, refuse: Callable[[], None] = lambda: None) -> Job:
-        """Run `work` in the background. `log_file` receives the job's log lines; it is emptied first unless
-        the job resumes a paused run. `refuse` raises Busy for a reason this class cannot see."""
-        with self.writes.guard(book_id) if book_id else nullcontext():
-            with self._lock:
-                running = self.running()
-                if running is not None and running.control.state == "running":
-                    raise Busy("Đang có một việc khác chạy; hãy chờ nó xong hoặc dừng nó.")
-                refuse()
-                if running is not None:
-                    raise Busy("Đang có một việc tạm dừng: bấm Tiếp tục hoặc Dừng hẳn trước.")
-                if book_id:
-                    self.writes.reserve(book_id)
-                try:
-                    if log_file and not resume:
-                        log_file.parent.mkdir(parents=True, exist_ok=True)
-                        log_file.write_text("")
-                    job = Job(kind, book_id, log_file)
-                    if resume:
-                        job.continue_log()
-                    self._jobs[job.id] = job
-                    self._running = job
-                except BaseException:
-                    if book_id:
-                        self.writes.release(book_id)
-                    raise
-            thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
-            self._threads.append(thread)
+        """Run `work` in the background, unless the book has a job already. `log_file` receives the job's log
+        lines; it is emptied first unless the job resumes a paused run. `refuse` raises Busy for a reason this
+        class cannot see."""
+        with self.writes.guard(book_id):
+            refuse()
+            self.writes.reserve(book_id)
+            job = None
             try:
+                if log_file and not resume:
+                    log_file.parent.mkdir(parents=True, exist_ok=True)
+                    log_file.write_text("")
+                job = Job(kind, book_id, log_file)
+                if resume:
+                    job.continue_log()
+                thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
+                with self._lock:
+                    if self._closing:
+                        raise Busy("Máy chủ đang tắt.")
+                    self._jobs[job.id] = job
+                    self._threads.append(thread)
                 thread.start()
             except BaseException:
                 with self._lock:
-                    self._jobs.pop(job.id, None)
-                    if self._running is job:
-                        self._running = None
-                if book_id:
-                    self.writes.release(book_id)
+                    if job is not None:
+                        self._jobs.pop(job.id, None)
+                self.writes.release(book_id)
                 raise
             return job
 
@@ -222,9 +226,10 @@ class Jobs:
             pass
         except Stopped:
             job.state = "cancelled"
-            job.message = ("Đã dừng. Bản dịch mới chưa dựng PDF; bấm Bắt đầu dịch để dựng, không tốn tiền dịch."
-                           if job.stage == "Dựng PDF" else
-                           "Đã dừng. Phần đã dịch được giữ lại; bấm Bắt đầu dịch để làm tiếp.")
+            job.message = STOPPED_MESSAGES.get(job.kind) or (
+                "Đã dừng. Bản dịch mới chưa dựng PDF; bấm Bắt đầu dịch để dựng, không tốn tiền dịch."
+                if job.stage == "Dựng PDF" else
+                "Đã dừng. Phần đã dịch được giữ lại; bấm Bắt đầu dịch để làm tiếp.")
         except OverCeiling as exc:
             job.state = "stopped"
             job.message = (f"Báo giá ${exc.quote.usd:.4f}" + (f" cộng ${exc.spent:.4f} đã tốn cho cuốn này" if exc.spent else "")
@@ -249,15 +254,24 @@ class Jobs:
                     job._worked = job.worked()
                     job.finished = time.time()
                 finally:
-                    if job.book_id:
-                        self.writes.release(job.book_id)
+                    self.writes.release(job.book_id)
 
     def get(self, job_id: str) -> Job:
         return self._jobs[job_id]
 
-    def running(self) -> Job | None:
-        """The job that holds the machine: working, pausing or paused."""
-        return self._running if self._running is not None and self._running.state == "running" else None
+    def running(self) -> list[Job]:
+        """Every job that has not ended: working, waiting for a slot, pausing or paused."""
+        with self._lock:
+            return [job for job in self._jobs.values() if job.finished is None]
+
+    def close(self) -> None:
+        """End every job's BabelDOC process and release its waiting threads; no job starts after this."""
+        with self._lock:
+            self._closing = True
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            if job.finished is None:
+                job.control.close()
 
     def writing(self, book_id: str) -> bool:
         return self.writes.busy(book_id)
@@ -265,13 +279,14 @@ class Jobs:
     def forget(self, book_id: str) -> None:
         with self._lock:
             self._jobs = {key: job for key, job in self._jobs.items() if job.book_id != book_id}
-            if self._running and self._running.book_id == book_id:
-                self._running = None
 
     def latest(self, book_id: str, kinds: tuple[str, ...] | None = None) -> Job | None:
-        mine = [j for j in self._jobs.values() if j.book_id == book_id and (kinds is None or j.kind in kinds)]
+        with self._lock:
+            mine = [j for j in self._jobs.values() if j.book_id == book_id and (kinds is None or j.kind in kinds)]
         return max(mine, key=lambda j: j.started, default=None)
 
     def wait_idle(self, timeout: float = 60.0) -> None:
-        for t in list(self._threads):
+        with self._lock:
+            threads = list(self._threads)
+        for t in threads:
             t.join(timeout)
