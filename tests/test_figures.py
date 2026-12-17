@@ -342,7 +342,7 @@ def test_an_upright_label_is_printed_upright(tmp_path):
 def test_labels_in_one_row_are_printed_at_one_size(tmp_path):
     def draw(p):
         p.insert_text((60, 300), "January", fontsize=10)
-        p.insert_text((190, 300), "April", fontsize=10)
+        p.insert_text((190, 300), "April", fontsize=11.5)
         p.insert_text((320, 300), "July", fontsize=10)
 
     path = vector_chart(tmp_path / "a.pdf", draw)
