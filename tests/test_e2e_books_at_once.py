@@ -99,7 +99,9 @@ def test_two_books_go_through_babeldoc_side_by_side_into_their_own_pdfs(served):
     assert together == alone
 
 
-def test_a_server_that_exits_with_two_builds_frozen_leaves_neither_behind(tmp_path, standin):
+# The operating system also ends a stopped, orphaned process group, so this proves the outcome (both books still paused,
+# no process left), not that App.close did the kill; test_pause.py owns the kill by RunControl.close.
+def test_a_server_that_exits_with_two_builds_frozen_keeps_both_paused_and_leaves_no_process(tmp_path, standin):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
