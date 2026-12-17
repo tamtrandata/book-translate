@@ -300,8 +300,9 @@ def _paint_figure(page: pymupdf.Page, figure: Figure, translations: dict[str, st
             plans = [p for p in plans if p is not clash]
     # Every label is wiped before any text goes down, or a later wipe would take off an earlier label's text.
     for plan in placed:
-        area = _wipe_area(px, plan.label, plan.background, _pad(plan.cross))
-        page.draw_rect(pymupdf.Rect(area), color=None, fill=tuple(v / 255 for v in plan.background), overlay=True)
+        # Outside the picture the page is the book's own print, which this never draws over.
+        area = pymupdf.Rect(_wipe_area(px, plan.label, plan.background, _pad(plan.cross))) & pymupdf.Rect(figure.box)
+        page.draw_rect(area, color=None, fill=tuple(v / 255 for v in plan.background), overlay=True)
     for plan in placed:
         _draw(page, plan, fontfile)
     return len(placed), [{"key": label_key(figure.page, p.label), "page": figure.page, "text": p.label.text,

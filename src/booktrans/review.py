@@ -250,24 +250,35 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
         report_file = book.work / "layout-report.json"
         before = json.loads(report_file.read_text()).get("figure_text", []) if report_file.exists() else []
         figure_text = sorted([x for x in before if x["page"] != page] + figure_text, key=lambda x: x["page"])
-    spliced = _splice(mono, one, page)
-    # Published outside the PyMuPDF lock: the wait for that lock can be long, and a stop during it must win.
-    try:
-        if control:
-            control.publish(lambda: spliced.replace(mono), reading)
-        else:
-            spliced.replace(mono)
-    finally:
-        spliced.unlink(missing_ok=True)
-    one.unlink(missing_ok=True)
-    broken, glued = find_line_defects(mono, translations)  # the whole book's lines, not only this page's
-    bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes, figure_text=figure_text)
+    staged = {mono: _splice(mono, one, page)}
+
+    def stage(final: Path) -> Path:
+        staged[final] = final.with_name(final.name + ".new")
+        return staged[final]
+
+    def put_in_place() -> None:
+        for final, made in staged.items():
+            made.replace(final)
+
+    # As in a whole render: everything is made beside the files it replaces, so readers never see the new page
+    # with the old report or bilingual files, and a stop or a failure leaves the previous set.
+    built = staged[mono]
     outputs = {"full": mono}
-    for name, export in (("print", export_print), ("side-by-side", export_side_by_side)):
-        target = book.export_path(out_dir, name)
-        if target.exists():
-            export(book.pdf, mono, target)
-            outputs[name] = target
+    try:
+        one.unlink(missing_ok=True)
+        broken, glued = find_line_defects(built, translations)  # the whole book's lines, not only this page's
+        bk.write_layout_report(book, book.pdf, built, translations, broken, glued, passes,
+                               dest=stage(book.work / "layout-report.json"), figure_text=figure_text)
+        for name, export in (("print", export_print), ("side-by-side", export_side_by_side)):
+            target = book.export_path(out_dir, name)
+            if target.exists():
+                export(book.pdf, built, stage(target))
+                outputs[name] = target
+        # Published outside the PyMuPDF lock: the wait for that lock can be long, and a stop during it must win.
+        control.publish(put_in_place, reading) if control else put_in_place()
+    finally:
+        for made in staged.values():
+            made.unlink(missing_ok=True)
     return outputs
 
 

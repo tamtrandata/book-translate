@@ -488,6 +488,27 @@ def test_a_swatch_that_nearly_touches_its_label_is_not_wiped(tmp_path, angle, sw
             assert pix.pixel(0, 0) == (255, 0, 0), (x, y)
 
 
+@pytest.mark.parametrize("box,mark,probe", [
+    ((100.3, 130, 160, 140), (80, 125, 99.7, 145), (99.4, 135)),
+    ((240, 130, 299.7, 140), (300.3, 125, 320, 145), (300.4, 135)),
+    ((170, 80.3, 230, 90.3), (165, 60, 235, 79.7), (200, 79.4)),
+    ((170, 189.7, 230, 199.7), (165, 200.3, 235, 220), (200, 200.4)),
+], ids=["left", "right", "top", "bottom"])
+def test_print_just_outside_a_picture_is_not_wiped_with_a_label_at_its_edge(tmp_path, box, mark, probe):
+    def draw(p):
+        p.draw_rect(pymupdf.Rect(mark), color=None, fill=(1, 0, 0))
+        p.draw_rect(pymupdf.Rect(box) + (2, 2, -2, -2), color=None, fill=(0, 0, 0))  # the label's ink
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    label = figs.Label("Members", box, 0)
+    assert figure_paint.paint(path, [figs.Figure(1, (100, 80, 300, 200), [label])], {figs.label_key(1, label): "Hội"},
+                              [1], figure_paint.font_file())[0] == 1
+    with pymupdf.open(path) as doc:
+        x, y = probe
+        pix = doc[0].get_pixmap(clip=pymupdf.Rect(x, y, x + 0.3, y + 0.3), matrix=pymupdf.Matrix(3, 3), alpha=False)
+    assert pix.pixel(0, 0) == (255, 0, 0)
+
+
 def test_printing_again_in_the_same_process_wraps_babeldocs_download_once():
     from babeldoc.assets import assets
 
@@ -724,15 +745,21 @@ def test_a_first_quote_with_ocr_hashes_the_book_and_looks_for_read_pictures_once
 
 @pytest.mark.parametrize("kind,ocr_after", [("translate", True), ("translate", False), ("rebuild", True)],
                          ids=["labels-replaced", "labels-removed", "page-rebuilt"])
-def test_a_new_pdf_is_put_in_place_while_no_request_can_read_the_book(web, book, ocr_reader, monkeypatch, kind, ocr_after):
-    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+def test_a_new_pdf_its_report_and_its_bilingual_book_are_put_in_place_while_no_request_can_read_them(web, book, ocr_reader, monkeypatch, kind, ocr_after):
+    assert translate(web, book, ocr=True, mode="bilingual", layout="print")["state"] == "done"
+    entry = web.server.app.entry(book)
+    out = entry.dir / "out"
+    files = [out / "visits.vi.pdf", out / "visits.en-vi.print.pdf", entry.book.work / "layout-report.json"]
+    # A file that is renamed into place is another file; one written where it stands keeps its inode.
+    old = [f.stat().st_ino for f in files]
     lock = web.server.app.jobs.writes
-    readable = []
+    readable, replaced_before, replaced_after = [], [], []
 
     def look():
         with lock._locks[book.split("~", 1)[0]] as _:
             pass
 
+    contents = [f.read_bytes() for f in files]
     real = RunControl.publish
 
     def publish(self, commit, *rest):
@@ -741,17 +768,23 @@ def test_a_new_pdf_is_put_in_place_while_no_request_can_read_the_book(web, book,
             reader.start()
             reader.join(0.3)
             readable.append(not reader.is_alive())
+            replaced_before.append([f.stat().st_ino != was for f, was in zip(files, old)])
+            untouched = [f.read_bytes() for f in files]
+            assert untouched == contents
             commit()
+            replaced_after.append([f.stat().st_ino != was for f, was in zip(files, old)])
 
         real(self, observed, *rest)
 
     monkeypatch.setattr(RunControl, "publish", publish)
     if kind == "translate":
-        assert translate(web, book, ocr=ocr_after, mode="full")["state"] == "done"
+        assert translate(web, book, ocr=ocr_after)["state"] == "done"
     else:
-        web.ok("POST", f"books/{book}/rebuild", {"page": 1})
+        job = web.ok("POST", f"books/{book}/rebuild", {"page": 1})
         web.server.app.jobs.wait_idle()
+        assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
     assert readable == [False]
+    assert replaced_before == [[False, False, False]] and replaced_after == [[True, True, True]]
 
 
 def test_a_run_paused_before_it_publishes_leaves_the_book_readable():
