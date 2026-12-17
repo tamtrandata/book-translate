@@ -120,10 +120,30 @@ async function refresh({preserveBook=null}={}){
   const state = await api("GET","state");
   if (!applyState(state, seq)) return;
   const b = cur();
-  if (b && b.job && active(b.job)) watch(b.job.id);
-  else if (S.state.busy && active(S.state.busy)) watch(S.state.busy.id);
   if (!(preserveBook && S.book===preserveBook && S.tab===tab && tab!=="books")) draw();
 }
+// The list shows every book's job, while watch() follows only the selected book's.
+let listPolling = false;
+async function pollList(){
+  if (listPolling || S.tab!=="books" || !S.state?.books.some(b=>b.job && active(b.job))) return;
+  listPolling = true;
+  const seq = S.seq;
+  try{
+    const state = await api("GET","state");
+    if (S.tab!=="books" || !applyState(state, seq)) return;
+    // Cells are updated in place: a redraw would drop the chosen upload file and a click landing on a rebuilt button.
+    const rows = [...document.querySelectorAll("tr[data-book]")];
+    // The server orders books by last change, so a running book moves; rows keep their place until books come or go.
+    if (rows.map(r=>r.dataset.book).sort().join()!==state.books.map(b=>b.id).sort().join()){ draw(); return; }
+    for (const row of rows){
+      const b = bookById(row.dataset.book);
+      row.querySelector(".status").replaceChildren(...bookBadges(b));
+      row.querySelector(".spent").textContent = usd(b.spent_usd);
+    }
+  }catch(e){ /* the next tick asks again */ }
+  finally{ listPolling = false; }
+}
+setInterval(pollList, 3000);
 // A paused job changes only when someone presses a button, so the page stops asking about it.
 function active(j){ return j.state==="running" || j.state==="pausing"; }
 function watch(jobId){
@@ -161,8 +181,12 @@ function duration(seconds){
 }
 // What the status line says and how full its bar is (null: no bar). Reading and translating follow the step
 // that is running; the other jobs count paragraphs.
+const pct = (done,total) => total ? Math.round(100*done/total) : 0;
+function queuedText(holders){
+  return "Chờ lượt dựng PDF" + (holders.length ? ` · ${holders.map(n=>`«${n}»`).join(", ")} đang giữ suất` : "");
+}
 function jobStatus(j){
-  const pct = (done,total) => total ? Math.round(100*done/total) : 0;
+  if (j.queued && j.state==="running" && !j.stopping) return [`${queuedText(j.queued)} · ${duration(j.seconds)}`, null];
   const count = j.total ? ` — ${j.done}/${j.total} đoạn (${pct(j.done,j.total)}%)` : "";
   if (j.kind!=="translate" && j.kind!=="prepare") return [`${j.stage}${count} · ${j.seconds}s`, pct(j.done,j.total)];
   const what = j.stage==="Dịch" ? `Dịch${count}` : j.step ? j.step.text : j.stage;
@@ -184,6 +208,8 @@ function jobView(j){
   const [text, pct] = jobStatus(j);
   const out = [el("div",{},el("span",{class:"badge "+badge},label)," ",text)];
   if (j.state==="running" && pct!==null) out.push(el("div",{class:"bar"},el("i",{style:`width:${pct}%`})));
+  if (j.kind!=="translate" && j.queued && j.state==="running")
+    out.push(el("div",{class:"row"},el("button",{class:"btn danger",disabled:j.stopping,onclick:()=>control(j,"cancel")},"Dừng hẳn")));
   if (j.kind==="translate" && (active(j) || j.state==="paused")){
     const paused = j.state==="paused";
     out.push(el("div",{class:"row"},
@@ -261,7 +287,7 @@ function draw(){
   const tabs = document.getElementById("tabs"); tabs.replaceChildren();
   for (const [id,label] of TABS){
     const need = ["translate","trial","glossary","review","export"].includes(id) && !cur();
-    tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;draw();}},label));
+    tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;draw();if(id==="books")pollList();}},label));
   }
   const b = cur();
   document.getElementById("current").textContent = b ? `${b.name} · ${PAIR_NAMES[b.pair]} · ${b.pages} trang` : "Chưa chọn sách";
@@ -269,6 +295,7 @@ function draw(){
   const views = {books:vBooks,translate:vTranslate,trial:vTrial,glossary:vGlossary,review:vReview,export:vExport,keys:vKeys};
   main.append(views[S.tab]());
   const j = b && b.job; if (j) showJob(j);
+  if (j && active(j)) watch(j.id);
   if (b && S.tab==="translate"){
     LOG.restore();
     api("GET",`books/${b.id}/log`).then(data=>paintLog(b.id,data)).catch(()=>{});
@@ -288,6 +315,25 @@ function confirmRemove(book){
     document.body.append(dialog); dialog.showModal(); cancel.focus();
   });
 }
+function bookBadges(b){
+  const badge = (cls,text) => el("span",{class:"badge "+cls},text);
+  const j = b.job, out = [];
+  if (j && (active(j) || j.state==="paused")){
+    const share = j.kind==="translate" && j.stage==="Dịch" && j.total ? ` ${pct(j.done,j.total)}%` : "";
+    let text;
+    if (j.state==="paused") text = "tạm dừng"+share;
+    else if (j.stopping) text = "đang dừng";
+    else if (j.state==="pausing") text = "đang tạm dừng";
+    else if (j.queued) text = "chờ suất dựng";
+    else if (j.kind==="translate") text = j.stage==="Dịch" ? "đang dịch"+share : j.stage==="Dựng PDF" ? "đang dựng PDF" : "đang chuẩn bị dịch";
+    else text = {prepare:"đang đọc",trial:"đang dịch thử",glossary:"đang trích bảng tên",rebuild:"đang dựng lại trang"}[j.kind] || "đang chạy";
+    out.push(badge("warn",text));
+    if (j.kind==="prepare") return out;
+  }
+  out.push(badge(b.prepared?"ok":"warn", b.prepared?"đã đọc":"chưa đọc"));
+  if (b.translated) out.push(badge("ok","đã dịch"));
+  return out;
+}
 function vBooks(){
   const file = el("input",{type:"file",accept:".pdf,application/pdf"});
   const pair = el("select",{},Object.entries(PAIR_NAMES).map(([v,l])=>el("option",{value:v},l)));
@@ -304,11 +350,10 @@ function vBooks(){
     }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
     open.disabled=false;
   }},"Mở sách");
-  const list = S.state.books.map(b=>el("tr",{},
+  const list = S.state.books.map(b=>el("tr",{"data-book":b.id},
     el("td",{},b.name), el("td",{},PAIR_NAMES[b.pair]), el("td",{},b.pages),
-    el("td",{},el("span",{class:"badge "+(b.prepared?"ok":"warn")},b.prepared?"đã đọc":"đang đọc"),
-      b.translated?el("span",{class:"badge ok"},"đã dịch"):null),
-    el("td",{},usd(b.spent_usd)),
+    el("td",{class:"status"},bookBadges(b)),
+    el("td",{class:"spent"},usd(b.spent_usd)),
     el("td",{},el("button",{class:"btn",disabled:S.removing.has(b.id),onclick:()=>{S.book=b.id;S.tab="translate";draw();}},"Chọn"), " ",
       el("button",{class:"btn danger",disabled:S.removing.has(b.id),onclick:async()=>{
         if (!await confirmRemove(b)) return;
@@ -402,7 +447,7 @@ function vTranslate(){
       el("div",{class:"row"},el("label",{},"Trần tiền cho cả cuốn (USD): ",ceiling),quoteBtn),quoteBox,
       el("p",{class:"muted"},"Trần tính cả tiền các lần chạy trước, bảng tên và dịch thử của cuốn này. Muốn làm tiếp lần dừng, đặt trần cao hơn tổng đã tốn.")),
     el("div",{class:"card"},el("h2",{},"4. Dịch"),
-      b.prepared||!reading?null:msg("Đang đọc sách, vui lòng chờ..."),
+      b.prepared||!reading?null:msg("Sách chưa đọc xong, vui lòng chờ..."),
       b.glossary&&!b.glossary.approved?msg("Bảng tên đang chờ duyệt: mở mục Bảng tên và bấm Duyệt trước khi dịch.","bad"):null,
       el("div",{class:"row"},go),el("div",{id:"job-translate"}),el("div",{id:"job-prepare"}),LOG.node),
     layoutReport(b));
@@ -530,7 +575,11 @@ function vReview(){
       try{
         const r = await api("PUT",`books/${b.id}/paragraph`,{source:p.source,translation:ta.value});
         const j = await api("POST",`books/${b.id}/rebuild`,{page:R.data.page});
-        await waitJob(j.id);
+        await waitJob(j.id, running=>{
+          if (running.queued) out.replaceChildren(msg(queuedText(running.queued)),
+            el("div",{class:"row"},el("button",{class:"btn danger",disabled:running.stopping,onclick:()=>api("POST",`jobs/${running.id}/cancel`,{}).catch(e=>alert(e.message))},"Dừng hẳn")));
+          else out.replaceChildren(msg("Đang lưu và dựng lại trang "+R.data.page+"..."));
+        });
         if (S.book===b.id && S.tab==="review") S.notice = ["Đã dựng lại trang "+R.data.page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"];
         await refresh();
       }catch(e){ out.replaceChildren(msg(e.message,"bad")); save.disabled=false; }
@@ -553,9 +602,9 @@ function vReview(){
   go(R.page);
   return root;
 }
-function waitJob(id){
+function waitJob(id, onRunning){
   return new Promise((ok,bad)=>{ const t=setInterval(async()=>{ try{ const j=await api("GET","jobs/"+id);
-    if (j.state==="running") return; clearInterval(t); j.state==="done"?ok(j):bad(new Error(j.message||"Không dựng lại được trang.")); }catch(e){ clearInterval(t); bad(e);} },700); });
+    if (j.state==="running"){ onRunning?.(j); return; } clearInterval(t); j.state==="done"?ok(j):bad(new Error(j.message||"Không dựng lại được trang.")); }catch(e){ clearInterval(t); bad(e);} },700); });
 }
 
 /* ---------- Xuất ---------- */
