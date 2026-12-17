@@ -10,9 +10,11 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 
 STAGING = ".booktrans-download-"  # followed by the pid of the worker that owns the folder
+_installing = threading.Lock()
 
 
 def _running(pid: int) -> bool:
@@ -36,10 +38,18 @@ def _remove_abandoned(cache: Path) -> None:
 
 
 def install() -> None:
-    """Make BabelDOC's downloads appear in the cache only once they are whole. For this process."""
+    """Make BabelDOC's downloads appear in the cache only once they are whole. For this process, once: the web
+    server asks again at every build that prints figure labels, and each wrapper would nest in the last."""
     from babeldoc import const
     from babeldoc.assets import assets
 
+    with _installing:
+        if getattr(assets.download_file, "booktrans_whole", False):
+            return
+        _wrap(assets, const)
+
+
+def _wrap(assets, const) -> None:
     _remove_abandoned(Path(const.CACHE_FOLDER))
     download = assets.download_file
 
@@ -50,4 +60,5 @@ def install() -> None:
             await download(client, url, whole, sha3_256)
             os.replace(whole, path)
 
+    download_file.booktrans_whole = True
     assets.download_file = download_file

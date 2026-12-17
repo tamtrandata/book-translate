@@ -6,6 +6,7 @@ tests/webfixtures.FakeEngine and the model the local stand-in; Apple Vision is r
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pymupdf
@@ -14,7 +15,9 @@ import pytest
 from booktrans import book as bk
 from booktrans import cli, figure_paint, figures as figs, vision
 from booktrans.cache import Cache
-from booktrans.control import Stopped
+from booktrans.control import RunControl, Stopped
+from booktrans.engine import assets as whole_downloads
+from booktrans.providers import ProviderError
 from booktrans.languages import parse_pair
 from booktrans.providers import DeepSeekProvider
 from booktrans.quote import OverCeiling
@@ -229,6 +232,39 @@ def test_what_was_read_is_reused_for_the_same_pdf_and_language_only(tmp_path, ch
     assert figs.load(tmp_path, "abc", "en", [1, 2]) is None
 
 
+@pytest.mark.parametrize("press", ["stop", "pause"])
+def test_a_book_stopped_or_paused_while_it_waits_for_apple_vision_does_not_start_reading(chart, press):
+    control = RunControl()
+    seen, ended = [], []
+
+    def run():
+        try:
+            figs.read(chart, "en", [1], checkpoint=control.checkpoint, holding=control.holding,
+                      reader=lambda *a: seen.append(a) or [])
+        except Stopped:
+            ended.append("stopped")
+
+    another_book = vision._lock
+    another_book.acquire()
+    worker = threading.Thread(target=run)
+    try:
+        worker.start()
+        worker.join(0.5)
+        assert worker.is_alive() and seen == []
+        getattr(control, press)()
+    finally:
+        another_book.release()
+    worker.join(1.0)
+    assert seen == []
+    if press == "pause":
+        assert worker.is_alive() and not another_book.locked()
+        control.resume()
+        worker.join(10)
+        assert len(seen) == 1
+    else:
+        assert ended == ["stopped"]
+
+
 @pytest.mark.skipif(vision.unavailable_reason("en") is not None, reason="Apple Vision runs on macOS only")
 def test_apple_vision_reads_the_words_of_a_real_picture_the_upright_axis_title_included(chart):
     labels = {label.text.lower(): label.angle for f in figs.read(chart, "en", [1]) for label in f.labels}
@@ -279,6 +315,29 @@ def test_the_money_ceiling_refuses_picture_requests_before_any_is_sent(standin, 
     with pytest.raises(OverCeiling):
         translator(standin, tmp_path, max_usd=0.0).run([], figures=TWO)
     assert standin.chat_requests() == []
+
+
+def test_the_quote_counts_the_numbers_an_answer_has_to_repeat(standin, tmp_path):
+    ticks = figures_of([f"tick{c}" for c in "abcdefghij"])
+    bt = translator(standin, tmp_path)
+    words_only = BookTranslator.quote(bt, ["\n".join(f"tick{c}" for c in "abcdefghij")]).completion_tokens
+    assert bt.quote([], figures=ticks).completion_tokens >= words_only + 10
+
+
+def test_a_picture_the_provider_fails_on_keeps_its_labels_beside_the_flags(standin, tmp_path):
+    bt = translator(standin, tmp_path)
+    real = bt.provider.complete
+
+    def complete(system, user):
+        if "Peak season" in user:
+            raise ProviderError("the model declined this request")
+        return real(system, user)
+
+    bt.provider.complete = complete
+    result = bt.run([], figures=TWO)
+    failed = {figs.label_key(2, label): label.text for label in TWO[1].labels}
+    assert {k: v for k, v in result.labels.items() if figs.key_page(k) == 2} == failed
+    assert {f.source for f in result.flags if f.kept_source} == set(failed)
 
 
 def test_an_answer_without_the_numbered_lines_keeps_the_labels_as_they_are_and_flags_them(standin, tmp_path):
@@ -358,8 +417,82 @@ def test_a_label_that_would_shrink_below_seventy_percent_keeps_its_words_and_is_
     path = vector_chart(tmp_path / "a.pdf", draw)
     before = path.read_bytes()
     long = "Mùa cao điểm đông khách nhất trong cả năm"
-    assert paint(path, {"Peak season": long}) == (0, [{"page": 1, "text": "Peak season", "translation": long}])
+    (label,) = picture_of(path)
+    assert paint(path, {"Peak season": long}) == (0, [{"key": figs.label_key(1, label), "page": 1, "text": "Peak season",
+                                                      "translation": long}])
     assert path.read_bytes() == before
+
+
+def paint_blocks(path: Path, labels: list[figs.Label], texts: list[str], marks: list[float] = ()) -> dict[str, float]:
+    """Paint labels whose ink is a solid block filling their box, so capitals measure exactly height / 0.72 points.
+    `marks` are the x of vertical lines drawn beside them. Returns the size each text was printed at."""
+    def draw(p):
+        for label in labels:
+            p.draw_rect(pymupdf.Rect(label.box), color=None, fill=(0, 0, 0))
+        for x in marks:
+            p.draw_line((x, 280), (x, 315), width=1)
+
+    vector_chart(path, draw)
+    translations = {figs.label_key(1, label): text for label, text in zip(labels, texts)}
+    figure_paint.paint(path, [figs.Figure(1, (0, 0, 420, 595), labels)], translations, [1], figure_paint.font_file())
+    return {t: size for t, size, _ in spans(path) if t.strip()}
+
+
+def test_no_label_is_printed_below_seventy_percent_of_its_own_size_to_match_its_row(tmp_path):
+    large = figs.Label("MEMBERS", (40, 300 - 0.72 * 13, 140, 300), 0)
+    small = figs.Label("GUESTS", (250, 300 - 0.72 * 10.5, 290, 300), 0)
+    width = pymupdf.Font(fontfile=str(figure_paint.font_file())).text_length("NHỮNG KHÁCH", fontsize=1)
+    # Room for the small label at 8.6 pt: above 70% of the row's median size and below 70% of the large label's own.
+    after = 8.6 * width - 40
+    sizes = paint_blocks(tmp_path / "a.pdf", [large, small], ["HỘI VIÊN", "NHỮNG KHÁCH"], [248.8, 290 + after + 1.5])
+    assert "HỘI VIÊN" in sizes
+    own = {"HỘI VIÊN": 13, "NHỮNG KHÁCH": 10.5}
+    assert all(size >= 0.7 * own[text] - 0.3 for text, size in sizes.items()), sizes  # 0.3: the ink is measured in third-points
+    assert len({round(size, 2) for size in sizes.values()}) == 1
+
+
+def test_labels_that_want_the_same_free_space_still_share_one_size(tmp_path):
+    first = figs.Label("APRIL", (100, 300 - 7.2, 130, 300), 0)
+    second = figs.Label("JUNE", (142, 300 - 7.2, 182, 300), 0)
+    # Lines close on the outer sides leave each label only the gap between them to grow into.
+    sizes = paint_blocks(tmp_path / "a.pdf", [first, second], ["THÁNG TƯ", "THÁNG BẢY"], [98.5, 183.5])
+    assert set(sizes) == {"THÁNG TƯ", "THÁNG BẢY"}
+    assert len({round(size, 2) for size in sizes.values()}) == 1
+
+
+@pytest.mark.parametrize("angle,swatch,box,probe", [
+    (0, (80, 90, 99.3, 100), (100, 90, 160, 100), (97, 94)),
+    (0, (160.7, 90, 180, 100), (100, 90, 160, 100), (162, 94)),
+    (90, (90, 260.7, 100, 280), (90, 200, 100, 260), (94, 262)),
+    (270, (90, 180, 100, 199.3), (90, 200, 100, 260), (94, 197)),
+])
+def test_a_swatch_that_nearly_touches_its_label_is_not_wiped(tmp_path, angle, swatch, box, probe):
+    def draw(p):
+        p.draw_rect(pymupdf.Rect(swatch), color=None, fill=(1, 0, 0))
+        x0, y0, x1, y1 = box
+        inside = pymupdf.Rect(box) + ((2, 2, -2, -2))
+        p.draw_rect(inside, color=None, fill=(0, 0, 0))  # the label's ink
+
+    path = vector_chart(tmp_path / "a.pdf", draw)
+    label = figs.Label("Members", box, angle)
+    assert figure_paint.paint(path, [figs.Figure(1, (0, 0, 420, 595), [label])], {figs.label_key(1, label): "Hội"},
+                              [1], figure_paint.font_file())[0] == 1
+    # A pixel of the swatch that a wipe of the full padding would cover and a wipe up to the swatch does not.
+    edge = {(0, 80): (98.9, 95), (0, 160): (161.05, 95), (90, 90): (95, 261.05), (270, 90): (95, 198.9)}[(angle, int(swatch[0]))]
+    with pymupdf.open(path) as doc:
+        for x, y in (probe, edge):
+            pix = doc[0].get_pixmap(clip=pymupdf.Rect(x, y, x + 0.3, y + 0.3), matrix=pymupdf.Matrix(3, 3), alpha=False)
+            assert pix.pixel(0, 0) == (255, 0, 0), (x, y)
+
+
+def test_printing_again_in_the_same_process_wraps_babeldocs_download_once():
+    from babeldoc.assets import assets
+
+    figure_paint.font_file()
+    wrapped = assets.download_file
+    figure_paint.font_file()
+    whole_downloads.install()
+    assert assets.download_file is wrapped
 
 
 def test_a_longer_label_stops_short_of_the_line_drawn_beside_it(tmp_path):
@@ -438,7 +571,7 @@ def test_the_quote_reads_the_pictures_once_and_the_run_reuses_them(web, book, oc
 def test_a_label_too_long_for_its_place_is_listed_in_the_layout_report(web, book, ocr_reader, monkeypatch):
     long = "một bản dịch dài hơn rất nhiều so với chỗ mà nhãn gốc chiếm trong hình này, không cách nào in vừa " * 2
     real = bk.current_labels
-    monkeypatch.setattr(bk, "current_labels", lambda b: {k: (long if "Members" in k else v) for k, v in real(b).items()})
+    monkeypatch.setattr(bk, "current_labels", lambda *a: {k: (long if "Members" in k else v) for k, v in real(*a).items()})
     assert translate(web, book, ocr=True, mode="full")["state"] == "done"
     report = json.loads((web.server.app.entry(book).book.work / "layout-report.json").read_text())
     assert [(item["page"], item["text"]) for item in report["figure_text"]] == [(1, "Members")]
@@ -462,6 +595,107 @@ def test_review_lists_the_pages_labels_and_an_edited_one_is_printed_by_rebuildin
     web.server.app.jobs.wait_idle()
     assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
     assert "Hội viên" in printed(out)
+
+
+OCR_STATE = "figure-text.json"
+
+
+def test_a_run_without_ocr_that_is_stopped_while_building_leaves_the_labels_of_the_pdf_in_place(web, book, ocr_reader, monkeypatch):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    before = web.ok("GET", f"books/{book}/review/1")["labels"]
+    assert before
+
+    def stop(*a, **k):
+        raise Stopped()
+
+    with monkeypatch.context() as m:
+        m.setattr(bk, "write_layout_report", stop)
+        assert translate(web, book, ocr=False, mode="full")["state"] == "cancelled"
+    assert web.ok("GET", f"books/{book}/review/1")["labels"] == before
+    members = next(label for label in before if label["source"] == "Members")
+    web.ok("PUT", f"books/{book}/paragraph", {"source": members["key"], "translation": "Hội viên"})
+    web.ok("POST", f"books/{book}/rebuild", {"page": 1})
+    web.server.app.jobs.wait_idle()
+    assert "Hội viên" in printed(web.server.app.entry(book).dir / "out" / "visits.vi.pdf")
+
+
+def test_a_run_without_ocr_that_finishes_leaves_no_labels_behind(web, book, ocr_reader, standin):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    assert translate(web, book, ocr=False, mode="full")["state"] == "done"
+    assert web.ok("GET", f"books/{book}/review/1")["labels"] == []
+    assert not (web.server.app.entry(book).book.work / OCR_STATE).exists()
+    assert pseudo_vi("Members") not in printed(web.server.app.entry(book).dir / "out" / "visits.vi.pdf")
+
+
+def test_reading_other_pages_later_does_not_move_the_labels_of_the_pdf_in_place(web, book, ocr_reader):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    work = web.server.app.entry(book).book
+    figs.save(work.work, bk.fingerprint(work.pdf), "en", [], [])  # what a quote of other pages leaves in ocr.json
+    out = web.server.app.entry(book).dir / "out" / "visits.vi.pdf"
+    web.ok("POST", f"books/{book}/rebuild", {"page": 1})
+    web.server.app.jobs.wait_idle()
+    assert pseudo_vi("Members") in printed(out)
+
+
+def test_the_flags_of_the_pdf_in_place_outlive_the_next_runs_flags(web, book, ocr_reader, monkeypatch):
+    real = BookTranslator._call
+
+    def refuse_pictures(self, system, user, result):
+        if "<labels>" in user:
+            raise ProviderError("the model declined this request")
+        return real(self, system, user, result)
+
+    with monkeypatch.context() as m:
+        m.setattr(BookTranslator, "_call", refuse_pictures)
+        assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    flagged = web.ok("GET", f"books/{book}/review/1")["labels"]
+    assert {label["source"] for label in flagged if label["kept_source"]} == {"Members", "Library visits by month"}
+
+    def stop(*a, **k):
+        raise Stopped()
+
+    monkeypatch.setattr(bk, "write_layout_report", stop)
+    assert translate(web, book, ocr=False, mode="full")["state"] == "cancelled"
+    assert web.ok("GET", f"books/{book}/review/1")["labels"] == flagged
+
+
+def test_only_the_label_that_did_not_fit_is_marked_and_its_page_is_listed_for_review(web, book, ocr_reader):
+    assert translate(web, book, ocr=True, mode="full")["state"] == "done"
+    labels = web.ok("GET", f"books/{book}/review/1")["labels"]
+    members = next(label for label in labels if label["source"] == "Members")
+    work = web.server.app.entry(book).book.work
+    report = json.loads((work / "layout-report.json").read_text())
+    twin = members["key"].replace("\x1fMembers", "9\x1fMembers")  # the same words at another place on the page
+    for key, marked in ((twin, False), (members["key"], True)):
+        report["figure_text"] = [{"key": key, "page": 1, "text": "Members", "translation": members["translation"]}]
+        (work / "layout-report.json").write_text(json.dumps(report))
+        page = web.ok("GET", f"books/{book}/review/1")
+        assert next(x for x in page["labels"] if x["key"] == members["key"])["does_not_fit"] is marked
+    assert {"kind": "label_fit", "detail": "Members"} in page["layout"]
+    assert 1 in [p["page"] for p in web.ok("GET", f"books/{book}/flagged-pages")]
+
+
+def test_a_quote_prices_the_settings_it_started_with(web, book, monkeypatch):
+    monkeypatch.setattr(vision, "unavailable_reason", lambda src=None: None)
+    app = web.server.app
+    web.ok("PUT", f"books/{book}/settings", {"ocr": True})
+
+    def read_while_the_owner_switches_it_off(*a):
+        web.ok("PUT", f"books/{book}/settings", {"ocr": False})
+        return chart_reader(*a)
+
+    monkeypatch.setattr(vision, "read_lines", read_while_the_owner_switches_it_off)
+    assert app.quote(book)["requests"] == 2
+
+
+def test_a_quote_with_the_pictures_already_read_looks_them_up_once(web, book, ocr_reader, monkeypatch):
+    web.ok("PUT", f"books/{book}/settings", {"ocr": True})
+    web.ok("POST", f"books/{book}/quote")
+    loads = []
+    real = figs.load
+    monkeypatch.setattr(figs, "load", lambda *a: loads.append(1) or real(*a))
+    web.ok("POST", f"books/{book}/quote")
+    assert loads == [1]
 
 
 # -- command line ------------------------------------------------------------------------------------

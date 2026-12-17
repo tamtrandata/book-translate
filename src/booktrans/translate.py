@@ -153,8 +153,12 @@ class BookTranslator:
         todo = [(r, text) for r, text in needed if self.cache.get(r.key) is None]
         pt = sum(count_tokens(r.system) + count_tokens(r.user) for r, _ in todo)
         source_tokens = sum(count_tokens(text) for _, text in todo)
+        # A figure's answer repeats the number of every label; that part does not grow with the translation.
+        keys = {r.key for r, _ in todo}
+        numbering = sum(count_tokens(f"{n}. \n") for i, f in enumerate(figures) if f.labels
+                        and self._figure_request(i, f).key in keys for n in range(1, len(f.labels) + 1))
         thinking = self.provider.output_factor
-        ct = int(source_tokens * OUTPUT_TOKEN_FACTOR * thinking)
+        ct = int((source_tokens * OUTPUT_TOKEN_FACTOR + numbering) * thinking)
         price = self.provider.price()
         return Quote(self.provider.identity(), len(todo), len(needed) - len(todo), pt, ct, price.cost(pt, ct),
                      thinking)
@@ -245,7 +249,14 @@ class BookTranslator:
                     if state["failures"] >= MAX_CONSECUTIVE_FAILURES:
                         state["fatal"] = ProviderError(
                             f"too many consecutive provider failures; run stopped, progress is saved. Last: {exc}")
-                    for part in units[i].parts if i < len(units) else self._label_keys(figures[i - len(units)]):
+                    if i < len(units):
+                        parts = units[i].parts
+                    else:
+                        figure = figures[i - len(units)]
+                        parts = self._label_keys(figure)
+                        # Kept as their source text, so the review screen still lists them for a hand edit.
+                        result.labels.update(zip(parts, (label.text for label in figure.labels)))
+                    for part in parts:
                         result.flags.append(Flag(part, "", [Issue("provider", "error", f"provider failed: {exc}")], True))
             # Counted while the worker still holds the unit, so a pause that settles now saves this count.
             with self._lock:

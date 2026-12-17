@@ -212,6 +212,53 @@ def _draw(page: pymupdf.Page, plan: _Plan, fontfile: str) -> None:
                      rotate=plan.label.angle, color=tuple(v / 255 for v in plan.ink))
 
 
+def _wipe_pad(px: _Pixels, label: Label, background, pad: float, at_start: bool) -> float:
+    """How far the wipe may reach beyond one end of the label: `pad`, or less where a mark of its own, such as a
+    legend's swatch, begins closer. Ink that runs on from the box's edge is the label's own and is wiped."""
+    x0, y0, x1, y1 = label.box
+    low = at_start == (label.angle in (0, 270))  # this end is the box's smaller coordinate
+    upright = label.angle in (90, 270)
+    edge = (y0 if low else y1) if upright else (x0 if low else x1)
+    sign = -1 if low else 1
+    step = 1 / ZOOM
+    allowed = pad
+    for f in (0.2, 0.35, 0.5, 0.65, 0.8):
+        seen_background = False
+        for k in range(int(pad * ZOOM) + 2):
+            at = edge + sign * (k + 0.5) * step
+            colour = px.at(x0 + f * (x1 - x0), at) if upright else px.at(at, y0 + f * (y1 - y0))
+            if colour is None:
+                break
+            if _distance(colour, background) <= MARK:
+                seen_background = True
+            elif seen_background:
+                allowed = min(allowed, k * step)
+                break
+    return allowed
+
+
+def _fit_rows(plans: list[_Plan], widths: dict[int, float]) -> tuple[list[_Plan], list[_Plan]]:
+    """Give every row one size, and split off the plans that would print below MIN_SCALE of their own size."""
+    kept, out = [], []
+    for row in _rows(plans):
+        fitting = []
+        for plan in row:
+            plan.fitted = (plan.length + plan.before + plan.after) / widths[id(plan)]
+            (fitting if plan.fitted >= MIN_SCALE * plan.size else out).append(plan)
+        while fitting:
+            size = min(median(p.size for p in fitting), min(p.fitted for p in fitting))
+            if all(size >= MIN_SCALE * p.size for p in fitting):
+                break
+            # The one with the least room is what pulls the row below a larger neighbour's floor.
+            tightest = min(fitting, key=lambda p: p.fitted)
+            fitting.remove(tightest)
+            out.append(tightest)
+        for plan in fitting:
+            plan.fitted = size
+        kept += fitting
+    return kept, out
+
+
 def _paint_figure(page: pymupdf.Page, figure: Figure, translations: dict[str, str], font: pymupdf.Font,
                   fontfile: str) -> tuple[int, list[dict]]:
     px = _Pixels(page, figure.box)
@@ -228,43 +275,39 @@ def _paint_figure(page: pymupdf.Page, figure: Figure, translations: dict[str, st
         drop = below - bottom * size
         plans.append(_Plan(label, text, size, drop, background, ink,
                            _free(px, label, background, True), _free(px, label, background, False)))
-    left: list[dict] = []
-    kept: list[_Plan] = []
-    for row in _rows(plans):
-        size = median(p.size for p in row)
-        fitting = []
-        for plan in row:
-            plan.size = size
-            width = font.text_length(plan.text, fontsize=1)
-            plan.fitted = min(size, (plan.length + plan.before + plan.after) / width)
-            if plan.fitted < MIN_SCALE * size:
-                left.append({"page": figure.page, "text": plan.label.text, "translation": plan.text})
-            else:
-                fitting.append(plan)
-        for plan in fitting:
-            plan.fitted = min(p.fitted for p in fitting)
-        kept += fitting
-    placed: list[_Plan] = []
-    for plan in kept:
-        width = font.text_length(plan.text, fontsize=1)
-        plan.taken = _place(plan, width, plan.fitted)
-        # Two labels measure the same gap between them as free; the second to take it gives way.
-        if any(_meet(plan.taken, other.taken) for other in placed):
-            plan.before = plan.after = 0.0
-            plan.fitted = min(plan.fitted, plan.length / width)
-            plan.taken = _place(plan, width, plan.fitted)
-            if plan.fitted < MIN_SCALE * plan.size or any(_meet(plan.taken, other.taken) for other in placed):
-                left.append({"page": figure.page, "text": plan.label.text, "translation": plan.text})
-                continue
-        placed.append(plan)
+    widths = {id(p): font.text_length(p.text, fontsize=1) for p in plans}
+    left: list[_Plan] = []
+    while True:
+        placed, out = _fit_rows(plans, widths)
+        clash = None
+        for index, plan in enumerate(placed):
+            plan.taken = _place(plan, widths[id(plan)], plan.fitted)
+            if any(_meet(plan.taken, other.taken) for other in placed[:index]):
+                clash = plan
+                break
+        left += out
+        plans = [p for p in plans if not any(p is o for o in out)]
+        if clash is None:
+            break
+        # Two labels measure the same gap between them as free. The second to take it gives its share back, and
+        # the rows are sized again so it still prints at its row's size; with no share left it stays as it is.
+        if clash.before or clash.after:
+            clash.before = clash.after = 0.0
+        else:
+            left.append(clash)
+            plans = [p for p in plans if p is not clash]
     # Every label is wiped before any text goes down, or a later wipe would take off an earlier label's text.
     for plan in placed:
         pad = _pad(plan.cross)
-        page.draw_rect(pymupdf.Rect(plan.label.box) + (-pad, -pad, pad, pad), color=None,
-                       fill=tuple(v / 255 for v in plan.background), overlay=True)
+        start, end = (_wipe_pad(px, plan.label, plan.background, pad, at) for at in (True, False))
+        x0, y0, x1, y1 = plan.label.box
+        area = {0: (x0 - start, y0 - pad, x1 + end, y1 + pad), 180: (x0 - end, y0 - pad, x1 + start, y1 + pad),
+                90: (x0 - pad, y0 - end, x1 + pad, y1 + start), 270: (x0 - pad, y0 - start, x1 + pad, y1 + end)}[plan.label.angle]
+        page.draw_rect(pymupdf.Rect(area), color=None, fill=tuple(v / 255 for v in plan.background), overlay=True)
     for plan in placed:
         _draw(page, plan, fontfile)
-    return len(placed), left
+    return len(placed), [{"key": label_key(figure.page, p.label), "page": figure.page, "text": p.label.text,
+                          "translation": p.text} for p in left]
 
 
 def _pad(cross: float) -> float:

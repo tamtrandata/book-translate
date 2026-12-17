@@ -150,6 +150,7 @@ def _pictures(pdf: Path, number: int) -> tuple[list[tuple[Box, bytes, int, int]]
 
 
 def read(pdf: Path, src: str, pages: list[int], *, checkpoint: Callable[[], None] = lambda: None,
+         holding: Callable[[], bool] = lambda: False,
          progress: Callable[[int, int], None] = lambda done, total: None,
          reader: Reader | None = None) -> list[Figure]:
     reader = reader or vision.read_lines
@@ -160,9 +161,10 @@ def read(pdf: Path, src: str, pages: list[int], *, checkpoint: Callable[[], None
         pictures, words = _pictures(pdf, number)
         taken: list[Box] = []  # pictures can overlap, and a label in both is one label
         for box, png, width, height in pictures:
-            checkpoint()
+            with vision.turn(checkpoint, holding):
+                lines = reader(png, width, height, src)
             labels = []
-            for label in labels_from(reader(png, width, height, src), box):
+            for label in labels_from(lines, box):
                 if _covered(label.box, words) > MAX_TEXT_SHARE or _covered(label.box, taken) > 0.5:
                     continue
                 taken.append(label.box)
@@ -171,11 +173,20 @@ def read(pdf: Path, src: str, pages: list[int], *, checkpoint: Callable[[], None
     return figures
 
 
+def to_json(figures: Iterable[Figure]) -> list[dict]:
+    return [asdict(f) for f in figures]
+
+
+def from_json(stored: list[dict]) -> list[Figure]:
+    return [Figure(f["page"], tuple(f["box"]),
+                   tuple(Label(l["text"], tuple(l["box"]), l["angle"]) for l in f["labels"])) for f in stored]
+
+
 def save(work: Path, fingerprint: str, src: str, pages: list[int], figures: list[Figure]) -> None:
     work.mkdir(parents=True, exist_ok=True)
     tmp = work / (FILE + ".tmp")
     tmp.write_text(json.dumps({"pdf": fingerprint, "src": src, "pages": pages,
-                               "figures": [asdict(f) for f in figures]}, ensure_ascii=False))
+                               "figures": to_json(figures)}, ensure_ascii=False))
     tmp.replace(work / FILE)
 
 
@@ -187,5 +198,4 @@ def load(work: Path, fingerprint: str, src: str, pages: list[int] | None = None)
         return None
     if stored["pdf"] != fingerprint or stored["src"] != src or (pages is not None and stored["pages"] != pages):
         return None
-    return [Figure(f["page"], tuple(f["box"]),
-                   tuple(Label(l["text"], tuple(l["box"]), l["angle"]) for l in f["labels"])) for f in stored["figures"]]
+    return from_json(stored["figures"])

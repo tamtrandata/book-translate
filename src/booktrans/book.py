@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -63,8 +64,15 @@ class Book:
 
     @property
     def labels_file(self) -> Path:
-        """The figure labels' translations. It exists only while the last completed translation had OCR on."""
+        """What the next build prints into the pictures: label places, translations and flags. It exists only while
+        the last completed translation had OCR on."""
         return self.work / "figure-translations.json"
+
+    @property
+    def figure_text_file(self) -> Path:
+        """The same for the PDF that is in place. A build replaces or removes it together with that PDF, so a later
+        run that is stopped, and a quote, leave a page rebuild and the review screen what they need."""
+        return self.work / "figure-text.json"
 
     @property
     def cache(self) -> Cache:
@@ -188,7 +196,8 @@ def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT,
 
         try:
             found = figs.read(book.pdf, book.pair.src, numbers, progress=progress,
-                              checkpoint=control.checkpoint if control else lambda: None)
+                              checkpoint=control.checkpoint if control else lambda: None,
+                              holding=control.holding if control else lambda: False)
         finally:
             log.step(None)
         figs.save(book.work, pdf, book.pair.src, numbers, found)
@@ -196,9 +205,9 @@ def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT,
     return found
 
 
-def figures_read(book: Book, pages: str | None = None) -> bool:
-    """True when the pictures of `pages` were already read from this PDF, so `read_figures` will not run OCR."""
-    return figs.load(book.work, fingerprint(book.pdf), book.pair.src, page_numbers(pages, page_count(book.pdf))) is not None
+def stored_figures(book: Book) -> list[figs.Figure] | None:
+    """What `read_figures` would return for the whole book without running OCR, or None."""
+    return figs.load(book.work, fingerprint(book.pdf), book.pair.src, page_numbers(None, page_count(book.pdf)))
 
 
 def quote(book: Book, provider: Provider, genre: str | None, figures: list[figs.Figure] | None = None) -> Quote:
@@ -235,7 +244,9 @@ def translate(book: Book, provider: Provider, *, genre: str | None, workers: int
     if figures is None:
         book.labels_file.unlink(missing_ok=True)
     else:
-        book.labels_file.write_text(json.dumps(result.labels, ensure_ascii=False))
+        book.labels_file.write_text(json.dumps({
+            "figures": figs.to_json(figures), "labels": result.labels,
+            "flags": [asdict(f) for f in result.flags if figs.is_label_key(f.source)]}, ensure_ascii=False))
     (book.work / "flags.json").write_text(json.dumps(
         [{"source": f.source, "translation": f.translation, "kept_source": f.kept_source,
           "issues": [vars(i) for i in f.issues]} for f in result.flags], ensure_ascii=False, indent=2))
@@ -268,28 +279,31 @@ def current_translations(book: Book) -> dict[str, str]:
     return translations
 
 
-def current_labels(book: Book) -> dict[str, str] | None:
-    """The figure labels as they are printed, hand edits included; None when the translation has no figure text."""
-    if not book.labels_file.exists():
+def current_labels(book: Book, stored: Path | None = None) -> dict[str, str] | None:
+    """The figure labels as they are printed, hand edits included; None when there is no figure text.
+
+    Without `stored` these are the labels of the PDF that is in place.
+    """
+    stored = stored or book.figure_text_file
+    if not stored.exists():
         return None
-    labels = json.loads(book.labels_file.read_text())
+    labels = json.loads(stored.read_text())["labels"]
     if book.edits_file.exists():
         edits = json.loads(book.edits_file.read_text())
         labels.update({k: v for k, v in edits.items() if k in labels})
     return labels
 
 
-def paint_figures(book: Book, rendered: Path, pages: str | None, log: RunLog = SILENT) -> list[dict] | None:
-    """Print the translated figure labels into `rendered`, a render of `pages`.
+def paint_figures(book: Book, rendered: Path, pages: str | None, stored: Path,
+                  log: RunLog = SILENT) -> list[dict] | None:
+    """Print the figure labels that `stored` holds into `rendered`, a render of `pages`.
 
     Returns the labels left in the source language because they do not fit, or None when there is no figure text to print.
     """
-    labels = current_labels(book)
+    labels = current_labels(book, stored)
     if labels is None:
         return None
-    found = figs.load(book.work, fingerprint(book.pdf), book.pair.src)
-    if found is None:
-        raise RuntimeError("Không tìm thấy kết quả đọc chữ trong hình của cuốn này; bấm Bắt đầu dịch để đọc lại.")
+    found = figs.from_json(json.loads(stored.read_text())["figures"])
     if not labels:
         return []
     log.step("Dựng PDF · in chữ Việt lên hình")
@@ -380,7 +394,9 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
     try:
         broken, glued, nudge_passes = render_with_gaps(book, engine, translations, built, pages, log, control)
         check()
-        figure_text = paint_figures(book, built, pages, log)
+        figure_text = paint_figures(book, built, pages, book.labels_file, log)
+        if figure_text is not None:
+            shutil.copyfile(book.labels_file, stage(book.figure_text_file))
         outputs = {"full": mono}
         original = book.pdf if pages is None else _slice(book, pages)
         check()
@@ -405,6 +421,8 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
         def put_in_place() -> None:
             for final, made in staged.items():
                 made.replace(final)
+            if figure_text is None:
+                book.figure_text_file.unlink(missing_ok=True)
 
         control.publish(put_in_place) if control else put_in_place()
     finally:

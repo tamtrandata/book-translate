@@ -47,7 +47,12 @@ def locations(book: bk.Book, engine: LayoutEngine) -> list[tuple[int, tuple[floa
 
 def _flags(book: bk.Book) -> dict[str, dict]:
     path = book.work / "flags.json"
-    return {f["source"]: f for f in json.loads(path.read_text())} if path.exists() else {}
+    flags = json.loads(path.read_text()) if path.exists() else []
+    # A figure label's flags come with the PDF that prints it: flags.json is already the next run's before that run is built.
+    flags = [f for f in flags if not figs.is_label_key(f["source"])]
+    if book.figure_text_file.exists():
+        flags += json.loads(book.figure_text_file.read_text())["flags"]
+    return {f["source"]: f for f in flags}
 
 
 def _formulas_of(book: bk.Book) -> dict[str, tuple[str, ...]]:
@@ -103,6 +108,7 @@ def _layout_marks(book: bk.Book, pages_of: dict[str, set[int]], translations: di
     out += [{"page": x["page"], "kind": "glued", "detail": x["text"]} for x in report["glued_words"]]
     out += [{"page": x["page"], "kind": "wide_gap", "detail": x["text"]} for x in report["wide_gaps"]]
     out += [{"page": x["page"], "kind": "source_left", "detail": x["text"]} for x in report["source_left"]]
+    out += [{"page": x["page"], "kind": "label_fit", "detail": x["text"]} for x in report.get("figure_text", [])]
     for tail in report["cut_off"]:
         for source, text in translations.items():
             if tail in text:
@@ -117,7 +123,7 @@ def _labels_on(book: bk.Book, page: int, marks: dict[str, dict], edits: dict[str
         return []
     report_file = book.work / "layout-report.json"
     report = json.loads(report_file.read_text()) if report_file.exists() else {}
-    left = {(x["page"], x["text"], x["translation"]) for x in report.get("figure_text", [])}
+    left = {(x["key"], x["translation"]) for x in report.get("figure_text", [])}
     out = []
     for key, translation in labels.items():
         if figs.key_page(key) != page:
@@ -126,7 +132,7 @@ def _labels_on(book: bk.Book, page: int, marks: dict[str, dict], edits: dict[str
         text = figs.key_text(key)
         out.append({"key": key, "source": text, "translation": translation, "edited": key in edits,
                     "kept_source": bool(flag and flag["kept_source"]), "issues": flag["issues"] if flag else [],
-                    "does_not_fit": (page, text, " ".join(translation.split())) in left})
+                    "does_not_fit": (key, " ".join(translation.split())) in left})
     return out
 
 
@@ -235,7 +241,7 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     translations = bk.current_translations(book)
     one = book.work / "page-rebuild.pdf"
     broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page), control=control)
-    figure_text = bk.paint_figures(book, one, str(page))
+    figure_text = bk.paint_figures(book, one, str(page), book.figure_text_file)
     if figure_text is not None:
         # The report describes the whole book: the other pages keep what their own build found.
         report_file = book.work / "layout-report.json"

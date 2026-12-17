@@ -209,38 +209,41 @@ class App:
             raise Refused(409, f"Cuốn này đang bật dịch chữ trong hình, nhưng máy này chưa làm được. {reason} "
                                "Bỏ tích ô đó ở mục «1. Kiểu dịch» để dịch không có chữ trong hình.")
 
-    def read_figures_for_quote(self, book_id: str) -> None:
-        """A quote with OCR on needs the figures' words. Reading them takes a while, so it holds the book the way
-        a job does and not the book's lock, which the book list waits for."""
-        with self.jobs.writes.guard(book_id):
+    def quote(self, book_id: str) -> dict:
+        """One reading of the settings prices the book. Pictures not read yet are read holding the book the way a
+        job does: that keeps a translation from reading them at the same time, and the book's lock, which the book
+        list waits for, is not held for as long as OCR takes."""
+        writes = self.jobs.writes
+        figures, unread = None, False
+        with writes.guard(book_id):
             entry = self.entry(book_id)
-            if not entry.meta["settings"].get("ocr") or not bk.is_prepared(entry.book):
-                return
-            self.refuse_without_ocr(entry, entry.meta["settings"])
-            if bk.figures_read(entry.book):
-                return
-            self.refuse_if_paused(entry)
-            self.jobs.writes.reserve(book_id)
-        try:
-            bk.read_figures(entry.book)
-        finally:
-            self.jobs.writes.release(book_id)
-
-    def quote(self, entry) -> dict:
-        book = entry.book
-        if not bk.is_prepared(book):
-            raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
-        s = entry.meta["settings"]
-        provider = self.provider(s["model"])
-        try:
-            q = bk.quote(book, provider, s["genre"], bk.read_figures(book) if s.get("ocr") else None)
-        except bk.GlossaryNotApproved:
-            raise Refused(409, "Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
-        ledger = book.cache
-        try:
-            spent = ledger.spent()
-        finally:
-            ledger.close()
+            book, s = entry.book, dict(entry.meta["settings"])
+            if not bk.is_prepared(book):
+                raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
+            provider = self.provider(s["model"])
+            if s.get("ocr"):
+                self.refuse_without_ocr(entry, s)
+                figures = bk.stored_figures(book)
+                unread = figures is None
+                if unread:
+                    self.refuse_if_paused(entry)
+                    writes.reserve(book_id)
+        if unread:
+            try:
+                figures = bk.read_figures(book)
+            finally:
+                writes.release(book_id)
+        with writes.guard(book_id):
+            self.entry(book_id)
+            try:
+                q = bk.quote(book, provider, s["genre"], figures)
+            except bk.GlossaryNotApproved:
+                raise Refused(409, "Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
+            ledger = book.cache
+            try:
+                spent = ledger.spent()
+            finally:
+                ledger.close()
         ceiling = s["max_usd"]
         return {"line": q.line(), "model": q.model, "requests": q.requests, "cached": q.cached, "usd": q.usd,
                 "thinking": q.thinking, "prompt_tokens": q.prompt_tokens, "completion_tokens": q.completion_tokens,
@@ -635,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(404, "Không có cuốn sách này.")
         body = self._body() if method in ("POST", "PUT") else {}
         if method == "POST" and parts[1:] == ["quote"]:
-            app.read_figures_for_quote(parts[0])
+            return self._json(200, app.quote(parts[0]))
         with app.jobs.writes.guard(parts[0]):
             response = self._book(method, parts, query, body)
         return self._send(*response)
@@ -662,8 +665,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_response(200, app.save_settings(entry, body))
         if key == ("POST", "prepare", 1):
             return self._json_response(200, app.start_prepare(entry).to_json())
-        if key == ("POST", "quote", 1):
-            return self._json_response(200, app.quote(entry))
         if key == ("POST", "translate", 1):
             return self._json_response(200, app.start_translate(entry).to_json())
         if key == ("POST", "resume", 1):
