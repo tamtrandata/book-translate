@@ -8,19 +8,42 @@ corrupt and deletes it, or loads it as it is.
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
+
+STAGING = ".booktrans-download-"  # followed by the pid of the worker that owns the folder
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _remove_abandoned(cache: Path) -> None:
+    """A worker is stopped with SIGKILL, so the download it was in the middle of is cleared by a later worker."""
+    for folder in cache.glob(f"*/{STAGING}*"):
+        owner = folder.name.removeprefix(STAGING).partition("-")[0]
+        if owner.isdecimal() and not _running(int(owner)):
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def install() -> None:
     """Make BabelDOC's downloads appear in the cache only once they are whole. For this process."""
+    from babeldoc import const
     from babeldoc.assets import assets
 
+    _remove_abandoned(Path(const.CACHE_FOLDER))
     download = assets.download_file
 
     async def download_file(client=None, url: str | None = None, path: Path | None = None, sha3_256: str | None = None):
         # Beside the destination: os.replace is atomic only within one file system.
-        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".booktrans-download-") as private:
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=f"{STAGING}{os.getpid()}-") as private:
             whole = Path(private) / path.name
             await download(client, url, whole, sha3_256)
             os.replace(whole, path)

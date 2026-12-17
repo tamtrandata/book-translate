@@ -82,15 +82,28 @@ class BabelDocEngine(LayoutEngine):
         """The worker's exit code; None when a pause or stop came first and no worker was started."""
         control = self.control
         # Its own process group, so one signal reaches it and whatever BabelDOC starts.
-        proc = control.launch(lambda: subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, process_group=0,
-        ))
+
+        def start() -> subprocess.Popen:
+            # In one step with the launch: a server that closes right after must find the worker to kill it,
+            # and one that dies must have left the pid for the next server.
+            proc = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, process_group=0,
+            )
+            control.adopt(proc)
+            try:
+                pid_file.write_text(str(proc.pid))
+            except BaseException:
+                with proc:
+                    proc.kill()
+                raise
+            return proc
+
+        proc = control.launch(start)
         if proc is None:
             return None
         with proc:
             try:
                 with control.process(proc):
-                    pid_file.write_text(str(proc.pid))
                     self._drain(proc, progress)
                     proc.wait()
             finally:

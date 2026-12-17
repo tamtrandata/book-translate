@@ -3,6 +3,8 @@ nhau"), with the behaviour of the approved plan DISS-54: one job per book, PDF b
 stop reaches only its own book, and Claude plan calls share one limit. BabelDOC is tests/webfixtures.FakeEngine here;
 tests/test_e2e_books_at_once.py runs it for real."""
 import os
+import signal
+import subprocess
 import threading
 import time
 
@@ -10,6 +12,7 @@ import httpx
 import pymupdf
 import pytest
 
+from booktrans import review
 from booktrans.cache import Cache
 from booktrans.control import RunControl, Stopped
 from booktrans.engine import assets as booktrans_assets
@@ -21,6 +24,8 @@ from booktrans.providers import claude_cli
 from booktrans.translate import BookTranslator
 from booktrans.turns import Turns
 from booktrans.web.jobs import Busy, Job, Jobs
+from booktrans.web.library import Library
+from booktrans.web.server import App
 from booktrans.web.slots import SlottedEngine, slots_for
 from test_pause import held, restart, state_of, until  # noqa: F401  (fixtures)
 from test_web import book, pdf, web  # noqa: F401  (fixtures)
@@ -528,6 +533,216 @@ def test_a_download_that_goes_wrong_leaves_the_file_another_process_already_fini
     asyncio.run(fetch(httpx.MockTransport(lambda request: httpx.Response(200, content=whole))))
     assert cached.read_bytes() == whole
     assert list(tmp_path.iterdir()) == [cached]
+
+
+# -- a press that lands between two steps ----------------------------------------------------------------
+
+def worker_stub(tmp_path, monkeypatch, body: str) -> None:
+    """Makes `body` the program BabelDocEngine starts as its worker."""
+    stub = tmp_path / "python"
+    stub.write_text(f"#!/bin/sh\n{body}\n")
+    stub.chmod(0o755)
+    monkeypatch.setattr(babeldoc_engine.sys, "executable", str(stub))
+
+
+def test_a_server_that_closes_right_as_a_worker_starts_still_kills_it(tmp_path, monkeypatch):
+    worker_stub(tmp_path, monkeypatch, "exec sleep 30")
+    job = Job("prepare", "one")
+    control = job.control
+    inner = babeldoc_engine.BabelDocEngine(parse_pair("en-vi"))
+    inner.control = control
+    seen: dict = {}
+    plain = control.launch
+
+    def launch_then_close(start):
+        proc = plain(start)
+        pid_file = tmp_path / babeldoc_engine.PID_FILE
+        seen["recorded"] = pid_file.read_text() if pid_file.exists() else None
+        seen["pid"] = str(proc.pid)
+        control.close()
+        try:
+            proc.wait(5)
+            seen["killed"] = True
+        except subprocess.TimeoutExpired:
+            seen["killed"] = False
+            os.killpg(proc.pid, signal.SIGKILL)
+        return proc
+
+    monkeypatch.setattr(control, "launch", launch_then_close)
+    with pytest.raises(Stopped):
+        inner._run_worker(tmp_path / "job.json", tmp_path / "stderr.log", None)
+    assert seen == {"recorded": seen["pid"], "pid": seen["pid"], "killed": True}
+
+
+def test_a_pause_that_lands_as_the_worker_ends_does_not_keep_the_slot(tmp_path, monkeypatch):
+    worker_stub(tmp_path, monkeypatch, "exit 0")
+    job = Job("prepare", "one")
+    slots = Turns(1)
+    inner = babeldoc_engine.BabelDocEngine(parse_pair("en-vi"))
+    SlottedEngine(inner, slots, "one", job)
+    plain = babeldoc_engine.BabelDocEngine._drain
+
+    def drain(proc, progress):
+        plain(proc, progress)
+        proc.wait()
+        job.control.pause()
+
+    monkeypatch.setattr(inner, "_drain", drain)
+    outcome: list = []
+    thread = threading.Thread(target=lambda: outcome.append(
+        inner._run_worker(tmp_path / "job.json", tmp_path / "stderr.log", None)))
+    thread.start()
+    try:
+        until(lambda: job.control.state == "paused", "the job settles as paused")
+        other_got_it = threading.Event()
+
+        def other():
+            with slots.held("two"):
+                other_got_it.set()
+
+        threading.Thread(target=other, daemon=True).start()
+        assert other_got_it.wait(5), "a worker that has ended kept its slot"
+        assert outcome == []
+        job.control.resume()
+        thread.join(10)
+        assert outcome == [0]
+    finally:
+        if thread.is_alive():
+            job.control.stop()
+
+
+def test_closing_the_app_kills_both_frozen_workers_while_the_server_process_lives_on(tmp_path, monkeypatch):
+    worker_stub(tmp_path, monkeypatch, "exec sleep 120")
+    app = App(Library(tmp_path / "library"))
+    app.slots = Turns(2)
+    works = {name: tmp_path / name for name in ("one", "two")}
+    jobs, pids = {}, {}
+
+    def reading(name):
+        def work(job):
+            inner = babeldoc_engine.BabelDocEngine(parse_pair("en-vi"))
+            SlottedEngine(inner, app.slots, name, job)
+            inner._run_worker(works[name] / "job.json", works[name] / "stderr.log", None)
+        return work
+
+    def process_state(pid):
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+    try:
+        for name, work in works.items():
+            work.mkdir()
+            jobs[name] = app.jobs.start("prepare", name, reading(name))
+            pid_file = work / babeldoc_engine.PID_FILE
+            until(lambda: pid_file.exists() and pid_file.read_text(), f"{name} has a worker")
+            pids[name] = int(pid_file.read_text())
+        for job in jobs.values():
+            job.control.pause()
+        until(lambda: [process_state(pid)[:1] for pid in pids.values()] == ["T", "T"], "both workers are frozen")
+
+        app.close()
+        # This process is their parent and is still alive, so nothing but close() can end them.
+        until(lambda: all(process_state(pid)[:1] in ("", "Z") for pid in pids.values()), "both workers are dead")
+        app.jobs.wait_idle(10)
+        assert app.jobs.running() == []
+    finally:
+        for pid in pids.values():
+            if process_state(pid)[:1] not in ("", "Z"):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_a_stop_while_a_rebuilt_page_waits_to_be_put_in_leaves_the_books_pdf_as_it_was(web, translated, monkeypatch):
+    mono = web.server.app.entry(translated).out / "alice.vi.pdf"
+    before = mono.read_bytes()
+    reached, gate = threading.Event(), threading.Event()
+    plain = review._splice
+
+    def splice_after_another_books_pdf_work(*args):
+        reached.set()
+        assert gate.wait(30)
+        return plain(*args)
+
+    monkeypatch.setattr(review, "_splice", splice_after_another_books_pdf_work)
+    try:
+        job = rebuild(web, translated)
+        assert reached.wait(10)
+        web.ok("POST", f"jobs/{job}/cancel")
+    finally:
+        gate.set()
+    until(lambda: state_of(web, job) == "cancelled", "the rebuild ends as stopped")
+    assert mono.read_bytes() == before
+    assert list(mono.parent.glob("*.new")) == []
+
+
+def test_a_stop_after_the_rebuilt_page_is_in_is_refused(web, translated, monkeypatch):
+    reached, gate = threading.Event(), threading.Event()
+    plain = review.find_line_defects
+
+    def measuring_the_book(pdf, translations):
+        if pdf.name == "alice.vi.pdf":
+            reached.set()
+            assert gate.wait(30)
+        return plain(pdf, translations)
+
+    monkeypatch.setattr(review, "find_line_defects", measuring_the_book)
+    try:
+        job = rebuild(web, translated)
+        assert reached.wait(10)
+        answer = web.call("POST", f"jobs/{job}/cancel")
+        assert answer.status_code == 409, answer.text
+    finally:
+        gate.set()
+    until(lambda: state_of(web, job) == "done", "the rebuild finishes")
+
+
+@pytest.mark.parametrize("end", ["stop", "close"])
+def test_a_name_extraction_waiting_for_claude_leaves_the_line_when_it_is_ended(web, alice, tmp_path, monkeypatch, end):
+    started = tmp_path / "started"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claude"
+    fake.write_text(f"#!/bin/sh\ntouch '{started}'\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    web.ok("PUT", f"books/{alice}/settings", {"model": "claude:sonnet"})
+    app = web.server.app
+    app.claude_turns = turns = Turns(1)
+    with turns.held():
+        job = web.ok("POST", f"books/{alice}/glossary-extract", {})["id"]
+        until(lambda: len(turns._waiting) == 1, "the extraction waits for Claude")
+        if end == "stop":
+            web.ok("POST", f"jobs/{job}/cancel")
+        else:
+            app.close()
+        until(lambda: app.jobs.running() == [], "the extraction ends while Claude is still taken")
+        assert turns._waiting == []
+    assert not started.exists()
+    if end == "stop":
+        assert state_of(web, job) == "cancelled"
+
+
+def test_the_web_app_opens_with_one_slot_where_memory_cannot_be_read(tmp_path, monkeypatch):
+    monkeypatch.delattr(os, "sysconf")
+    assert App(Library(tmp_path / "library")).slots.limit == 1
+
+
+def test_a_download_folder_left_by_a_killed_worker_is_cleared_and_a_running_workers_is_not(tmp_path, monkeypatch):
+    from babeldoc import const
+    from babeldoc.assets import assets
+
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    left = tmp_path / "models" / f"{booktrans_assets.STAGING}{gone.pid}-k3j2"
+    live = tmp_path / "fonts" / f"{booktrans_assets.STAGING}{os.getpid()}-p0q9"
+    for folder in (left, live):
+        folder.mkdir(parents=True)
+        (folder / "half.onnx").write_bytes(b"half a download")
+    monkeypatch.setattr(const, "CACHE_FOLDER", tmp_path)
+    monkeypatch.setattr(assets, "download_file", assets.download_file)
+
+    booktrans_assets.install()
+
+    assert not left.exists()
+    assert (live / "half.onnx").read_bytes() == b"half a download"
 
 
 # -- the Claude plan ------------------------------------------------------------------------------------

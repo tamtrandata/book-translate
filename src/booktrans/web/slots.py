@@ -23,7 +23,11 @@ def slots_for(memory_bytes: int) -> int:
 
 
 def physical_memory() -> int:
-    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    """Bytes of RAM, or 0 where this Python cannot tell (no os.sysconf on Windows), which gives one slot."""
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        return 0
 
 
 class SlottedEngine(LayoutEngine):

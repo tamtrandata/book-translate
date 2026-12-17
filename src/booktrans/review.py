@@ -201,9 +201,15 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     translations = bk.current_translations(book)
     one = book.work / "page-rebuild.pdf"
     broken, glued, passes = bk.render_with_gaps(book, engine, translations, one, str(page), control=control)
-    if control:
-        control.checkpoint()  # a pause or stop during the last build comes before the book's PDF is replaced
-    _splice(mono, one, page)
+    spliced = _splice(mono, one, page)
+    # Published outside the PyMuPDF lock: the wait for that lock can be long, and a stop during it must win.
+    try:
+        if control:
+            control.publish(lambda: spliced.replace(mono))
+        else:
+            spliced.replace(mono)
+    finally:
+        spliced.unlink(missing_ok=True)
     one.unlink(missing_ok=True)
     broken, glued = find_line_defects(mono, translations)  # the whole book's lines, not only this page's
     bk.write_layout_report(book, book.pdf, mono, translations, broken, glued, passes)
@@ -217,7 +223,8 @@ def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
 
 
 @one_at_a_time
-def _splice(mono: Path, one: Path, page: int) -> None:
+def _splice(mono: Path, one: Path, page: int) -> Path:
+    """`mono` with page `page` replaced by `one`, written beside it."""
     spliced = mono.with_name(mono.name + ".new")
     with pymupdf.open(mono) as full, pymupdf.open(one) as built:
         if len(built) != 1 or not 1 <= page <= len(full):
@@ -225,7 +232,7 @@ def _splice(mono: Path, one: Path, page: int) -> None:
         full.delete_page(page - 1)
         full.insert_pdf(built, from_page=0, to_page=0, start_at=page - 1)
         full.save(spliced, garbage=3, deflate=True)
-    spliced.replace(mono)
+    return spliced
 
 
 @one_at_a_time

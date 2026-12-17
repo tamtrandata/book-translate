@@ -36,6 +36,7 @@ class RunControl:
         self._paused = self._settled = self._stopped = self._closing = False
         self._queued = False
         self._process: subprocess.Popen | None = None
+        self._published = False
         self._idle_for = 0.0  # seconds spent paused or queued so far, without the stretch in progress
         self._idle_at = 0.0
 
@@ -109,10 +110,25 @@ class RunControl:
             self._signal(signal.SIGCONT)
             self._cond.notify_all()
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """False, changing nothing, once the run has put its result in place: it is too late to stop it."""
         with self._cond:
+            if self._published:
+                return False
             self._stopped = True  # first: a fault while signalling must not lose the press
             self._end()
+            return True
+
+    def publish(self, commit: Callable[[], None]) -> None:
+        """Put the run's result in place with `commit`, unless a stop came first; a pause is waited out first.
+
+        One step under the lock the presses take, so a stop either keeps the old result or is refused. `commit`
+        must be short, such as renaming finished files.
+        """
+        with self._cond:
+            self.checkpoint()
+            self._published = True
+            commit()
 
     def close(self) -> None:
         with self._cond:
@@ -207,20 +223,29 @@ class RunControl:
 
     @contextmanager
     def process(self, proc: subprocess.Popen) -> Iterator[None]:
-        """`proc` leads its own process group and is frozen, continued and killed with the run."""
+        """`proc` leads its own process group and is frozen, continued and killed with the run.
+
+        Unlike `waiting` it comes back while the run is paused: a process that has ended is no reason to keep
+        what was held for it, so the caller lets go and then waits out the pause at a checkpoint.
+        """
+        with self._cond:
+            self.adopt(proc)
+            self._leave()
+        try:
+            yield
+        except BaseException:
+            self._signal(signal.SIGKILL)
+            raise
+        finally:
+            with self._cond:
+                self._process = None
+                self._working += 1
+
+    def adopt(self, proc: subprocess.Popen) -> None:
+        """From now on the run's presses reach `proc`. Called inside `launch`, no press can fall before it."""
         with self._cond:
             self._process = proc
             if self._stopped or self._closing:
                 self._signal(signal.SIGKILL)
             elif self._paused:
                 self._signal(signal.SIGSTOP)
-        try:
-            with self.waiting():
-                try:
-                    yield
-                except BaseException:
-                    self._signal(signal.SIGKILL)
-                    raise
-        finally:
-            with self._cond:
-                self._process = None

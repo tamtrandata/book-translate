@@ -30,7 +30,7 @@ from ..engine.babeldoc_engine import PID_FILE, BabelDocEngine
 from ..glossary import KINDS, Entry, Glossary
 from ..languages import GENRES, SUPPORTED_PAIRS
 from ..providers import make_provider
-from ..providers.base import ProviderError
+from ..providers.base import ProviderError, ProviderInterrupted
 from ..providers.claude_cli import MODELS as CLAUDE_MODELS, ClaudePlanProvider
 from ..providers.deepseek import MODELS as DEEPSEEK_MODELS
 from ..providers.openrouter import fetch_models
@@ -348,7 +348,12 @@ class App:
 
         def work(job: Job) -> None:
             job.stage = "Trích bảng tên"
-            g, cost = bk.build_glossary(book, provider)
+            provider.holding, provider.launch = job.control.holding, job.control.launch
+            try:
+                g, cost = bk.build_glossary(book, provider)
+            except ProviderInterrupted:
+                job.control.checkpoint()  # a stop or a closing server ends the job as that, not as a failure
+                raise
             job.result = {"entries": len(g.entries), "cost_usd": cost}
 
         return self.jobs.start("glossary", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
@@ -546,7 +551,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and parts[0] == "jobs" and len(parts) == 3 and parts[2] in ("pause", "resume", "cancel"):
             job = app.jobs.get(parts[1])
             if parts[2] == "cancel":
-                job.control.stop()
+                if not job.control.stop():
+                    raise Refused(409, "Việc này đã ghi xong kết quả nên không dừng được nữa.")
             elif job.kind not in PAUSABLE or job.finished:
                 raise Refused(409, "Việc này không tạm dừng hay tiếp tục được.")
             elif parts[2] == "pause":

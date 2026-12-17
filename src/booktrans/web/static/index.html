@@ -83,7 +83,7 @@ th{background:#f0eee9}
 const TOKEN = document.querySelector('meta[name="booktrans-token"]').content;
 const TABS = [["books","Sách"],["translate","Dịch"],["trial","Dịch thử"],["glossary","Bảng tên"],["review","Duyệt"],["export","Xuất"],["keys","Khóa API"]];
 const PAIR_NAMES = {"en-vi":"Anh → Việt","zh-vi":"Trung → Việt","ja-vi":"Nhật → Việt"};
-const S = {state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), review:{page:1,data:null,sel:null}};
+const S = {state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), rebuilds:{}, review:{page:1,data:null,sel:null}};
 
 function el(tag, attrs, ...kids){
   const e = document.createElement(tag);
@@ -114,13 +114,31 @@ function applyState(state, seq){
   if (S.book && !bookById(S.book)){ S.book = null; S.tab = "books"; S.review = {page:1,data:null,sel:null}; LOG.clear(null); }
   return true;
 }
-async function refresh({preserveBook=null}={}){
+// `only` is for the answer to a request: the owner may have moved on while it was on its way, so the view is drawn
+// again only if it is still the one the request was made from. `quiet` draws nothing but the job's own box.
+async function refresh({preserveBook=null, only=null, quiet=false}={}){
   const tab = S.tab;
   const seq = ++S.seq;
   const state = await api("GET","state");
   if (!applyState(state, seq)) return;
+  if (only && (quiet || S.book!==only.book || S.tab!==only.tab || S.tab==="books")){
+    if (S.tab==="books") paintList();
+    const j = cur()?.job; if (j) showJob(j);
+    return follow();
+  }
   const b = cur();
   if (!(preserveBook && S.book===preserveBook && S.tab===tab && tab!=="books")) draw();
+}
+function paintList(){
+  // Cells are updated in place: a redraw would drop the chosen upload file and a click landing on a rebuilt button.
+  const rows = [...document.querySelectorAll("tr[data-book]")];
+  // The server orders books by last change, so a running book moves; rows keep their place until books come or go.
+  if (rows.map(r=>r.dataset.book).sort().join()!==S.state.books.map(b=>b.id).sort().join()) return draw();
+  for (const row of rows){
+    const b = bookById(row.dataset.book);
+    row.querySelector(".status").replaceChildren(...bookBadges(b));
+    row.querySelector(".spent").textContent = usd(b.spent_usd);
+  }
 }
 // The list shows every book's job, while watch() follows only the selected book's.
 let listPolling = false;
@@ -131,15 +149,7 @@ async function pollList(){
   try{
     const state = await api("GET","state");
     if (S.tab!=="books" || !applyState(state, seq)) return;
-    // Cells are updated in place: a redraw would drop the chosen upload file and a click landing on a rebuilt button.
-    const rows = [...document.querySelectorAll("tr[data-book]")];
-    // The server orders books by last change, so a running book moves; rows keep their place until books come or go.
-    if (rows.map(r=>r.dataset.book).sort().join()!==state.books.map(b=>b.id).sort().join()){ draw(); return; }
-    for (const row of rows){
-      const b = bookById(row.dataset.book);
-      row.querySelector(".status").replaceChildren(...bookBadges(b));
-      row.querySelector(".spent").textContent = usd(b.spent_usd);
-    }
+    paintList();
   }catch(e){ /* the next tick asks again */ }
   finally{ listPolling = false; }
 }
@@ -160,11 +170,16 @@ function watch(jobId){
   const stop = ()=>{ if (S.poll!==poll) return false; clearInterval(poll.timer); S.poll=null; return true; };
   // The selected book's own finished job changed what its editor shows; kept on screen, a Save would overwrite the result.
   const sync = async j=>{
-    // On the book list only its cells change: a redraw would drop the file chosen for upload.
-    if (S.tab==="books") return pollList();
-    // A pause changed nothing an editor shows, so what is typed there stays.
-    if (j?.state==="paused" && j.kind!=="translate") return refresh({preserveBook:j.book}).catch(()=>{});
-    try{ await refresh({preserveBook:j?.book!==S.book && ["glossary","review"].includes(S.tab)?S.book:null}); }
+    const only = {book:j?.book ?? S.book, tab:S.tab};
+    let quiet = false;
+    if (j?.kind==="rebuild"){
+      const asked = S.rebuilds[j.id];
+      if (j.state==="done" && asked && S.book===j.book && S.tab==="review") S.notice = asked.notice;
+      // Only a finished page changes what Duyệt shows; after a pause, a stop or a failure what is typed there stays.
+      quiet = j.state!=="done";
+      if (j.state!=="paused"){ asked?.ended(); delete S.rebuilds[j.id]; }
+    } else quiet = j?.state==="paused" && j.kind!=="translate";
+    try{ await refresh({only, quiet}); }
     catch(error){ alert("Không cập nhật được trạng thái: "+error.message); }
   };
   poll.timer = setInterval(async()=>{
@@ -238,14 +253,12 @@ function jobView(j){
 }
 // A run paused before this server started has no job id; its two buttons address the book.
 async function control(j, action){
+  const tab = S.tab;
   try{
     await api("POST", j.id ? `jobs/${j.id}/${action}` : `books/${j.book}/${action==="cancel"?"stop":"resume"}`, {});
   }catch(e){ alert(e.message); }
-  if (j.kind!=="rebuild" || S.tab!=="review") return refresh();
-  // The review page holds unsaved paragraphs, so only the job's box is drawn again.
-  await refresh({preserveBook:j.book});
-  if (S.book===j.book && cur()?.job) showJob(cur().job);
-  follow();
+  // The review page holds unsaved paragraphs, so there only the job's box is drawn again.
+  await refresh({only:{book:j.book, tab}, quiet:j.kind==="rebuild"});
 }
 
 /* ---------- Nhật ký ---------- */
@@ -361,6 +374,7 @@ function vBooks(){
       const r = await api("POST",`books?name=${encodeURIComponent(f.name)}&pair=${pair.value}`,undefined,f);
       ++S.seq;
       S.state.books = [...S.state.books.filter(b=>b.id!==r.id), r];
+      if (S.tab!=="books") return refresh({only:{book:r.id, tab:"books"}});
       S.book = r.id; S.tab="translate"; await refresh();
     }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
     open.disabled=false;
@@ -428,7 +442,7 @@ function vTranslate(){
   const b = cur(); const s = b.settings; const root = el("div");
   if (LOG.book!==b.id) LOG.clear(b.id);
   const save = async patch=>{ Object.assign(s,patch); await api("PUT",`books/${b.id}/settings`,patch); };
-  const mode = ["full","bilingual"].map(v=>el("label",{},el("input",{type:"radio",name:"mode",value:v,checked:s.mode===v,onchange:async()=>{await save({mode:v});draw();}}),
+  const mode = ["full","bilingual"].map(v=>el("label",{},el("input",{type:"radio",name:"mode",value:v,checked:s.mode===v,onchange:async()=>{await save({mode:v});if (S.book===b.id && S.tab==="translate") draw();}}),
     v==="full"?"Dịch toàn bộ cuốn sách sang ngôn ngữ mới":"Song ngữ từng trang (gốc và bản dịch)"));
   const layout = s.mode==="bilingual"?el("div",{style:"display:flex;flex-direction:column;gap:6px;margin:6px 0 0 28px"},["print","side-by-side"].map(v=>el("label",{},el("input",{type:"radio",name:"layout",value:v,checked:s.layout===v,onchange:()=>save({layout:v})}),
     v==="print"?"Sách in: mỗi trang gốc theo sau là trang dịch của nó":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
@@ -447,11 +461,11 @@ function vTranslate(){
     }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Xem báo giá");
   const go = el("button",{class:"btn primary",disabled:!b.prepared || b.job?.state==="paused" || b.job?.state==="pausing",onclick:async()=>{
-    try{ const j = await api("POST",`books/${b.id}/translate`,{}); await refresh(); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
+    try{ const j = await api("POST",`books/${b.id}/translate`,{}); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
   const reading = !!(b.job && (active(b.job) || b.job.state==="paused"));
   const reread = !b.prepared && !reading ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
-    el("button",{class:"btn",onclick:async()=>{ try{ await api("POST",`books/${b.id}/prepare`,{}); await refresh(); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
+    el("button",{class:"btn",onclick:async()=>{ try{ await api("POST",`books/${b.id}/prepare`,{}); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
   if (reread) root.append(reread);  // a native append would print a null as the text "null"
   root.append(
     el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout),
@@ -485,7 +499,7 @@ function vTrial(){
   const pages = el("input",{type:"text",value:b.pages>=3?"2-3":"1",style:"width:90px"});
   const run = el("button",{class:"btn primary",disabled:!b.prepared,onclick:async()=>{
     const models = boxes.map(l=>l.firstChild).filter(i=>i.checked).map(i=>i.value); if (extra.value.trim()) models.push(extra.value.trim());
-    try{ await api("POST",`books/${b.id}/trial`,{models,pages:pages.value.trim()}); await refresh(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
+    try{ await api("POST",`books/${b.id}/trial`,{models,pages:pages.value.trim()}); await refresh({only:{book:b.id, tab:"trial"}}); }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
   }},"Chạy dịch thử");
   root.append(el("div",{class:"card"},el("h2",{},"So sánh 2–4 model trên vài trang"),
     el("div",{class:"row"},boxes),el("div",{class:"row"},extra),
@@ -527,7 +541,7 @@ function vGlossary(){
   }
   const collect = ()=>[...table.querySelectorAll("tr")].slice(1).map(tr=>tr.read());
   const persist = async approved=>{
-    try{ await api("PUT",`books/${b.id}/glossary`,{entries:collect(),approved}); out.replaceChildren(msg(approved?"Đã lưu và duyệt bảng.":"Đã lưu; bảng chờ duyệt.","ok")); await refresh(); if (S.book===b.id && S.tab==="glossary") draw(); }
+    try{ await api("PUT",`books/${b.id}/glossary`,{entries:collect(),approved}); out.replaceChildren(msg(approved?"Đã lưu và duyệt bảng.":"Đã lưu; bảng chờ duyệt.","ok")); await refresh({only:{book:b.id, tab:"glossary"}}); }
     catch(e){ out.replaceChildren(msg(e.message,"bad")); }
   };
   api("GET",`books/${b.id}/glossary`).then(load);
@@ -539,7 +553,7 @@ function vGlossary(){
       el("button",{class:"btn",onclick:()=>persist(false)},"Lưu"),
       el("button",{class:"btn primary",onclick:()=>persist(true)},"Lưu và duyệt"),
       el("button",{class:"btn",disabled:!b.prepared,onclick:async()=>{
-        try{ await api("POST",`books/${b.id}/glossary-extract`,{replace:!!(g&&g.entries.length&&confirm("Trích lại sẽ ghi đè bảng hiện có. Tiếp tục?"))}); await refresh();}catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Nhờ model trích bảng (tốn tiền)")),
+        try{ await api("POST",`books/${b.id}/glossary-extract`,{replace:!!(g&&g.entries.length&&confirm("Trích lại sẽ ghi đè bảng hiện có. Tiếp tục?"))}); await refresh({only:{book:b.id, tab:"glossary"}});}catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Nhờ model trích bảng (tốn tiền)")),
     el("div",{id:"job-glossary"}),out));
   return root;
 }
@@ -589,10 +603,18 @@ function vReview(){
       save.disabled=true; out.replaceChildren(msg("Đang lưu và dựng lại trang "+R.data.page+"..."));
       try{
         const r = await api("PUT",`books/${b.id}/paragraph`,{source:p.source,translation:ta.value});
-        const j = await api("POST",`books/${b.id}/rebuild`,{page:R.data.page});
-        await waitJob(j.id, showJob);
-        if (S.book===b.id && S.tab==="review") S.notice = ["Đã dựng lại trang "+R.data.page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"];
-        await refresh();
+        const page = R.data.page;
+        const j = await api("POST",`books/${b.id}/rebuild`,{page});
+        const asked = S.rebuilds[j.id] = {
+          notice: ["Đã dựng lại trang "+page+(r.issues.length?" · còn "+r.issues.length+" cảnh báo: "+r.issues.map(i=>i.detail).join("; "):""), r.issues.length?"":"ok"],
+          ended: ()=>{ save.disabled=false; out.replaceChildren(); },
+        };
+        await refresh({only:{book:b.id, tab:"review"}, quiet:true});
+        const now = bookById(b.id)?.job;
+        if (now?.id===j.id && !active(now) && now.state!=="paused"){  // over before the first poll
+          delete S.rebuilds[j.id]; asked.ended();
+          if (now.state==="done" && S.book===b.id && S.tab==="review"){ S.notice = asked.notice; draw(); }
+        }
       }catch(e){ out.replaceChildren(msg(e.message,"bad")); save.disabled=false; }
     }},"Lưu và dựng lại trang này");
     return el("div",{class:"para "+level+(R.sel===p.id?" sel":""),id:"para-"+p.id,onclick:()=>{ if (R.sel!==p.id) select(p.id); }},
@@ -613,16 +635,11 @@ function vReview(){
   go(R.page);
   return root;
 }
-function waitJob(id, onRunning){
-  return new Promise((ok,bad)=>{ const t=setInterval(async()=>{ try{ const j=await api("GET","jobs/"+id);
-    if (active(j) || j.state==="paused"){ onRunning?.(j); return; } clearInterval(t); j.state==="done"?ok(j):bad(new Error(j.message||"Không dựng lại được trang.")); }catch(e){ clearInterval(t); bad(e);} },700); });
-}
-
 /* ---------- Xuất ---------- */
 function vExport(){
   const b = cur(); const out = el("div");
   const mk = (layout,label)=>el("button",{class:"btn",disabled:!b.translated,onclick:async()=>{
-    try{ await api("POST",`books/${b.id}/export`,{layout}); await refresh(); if (S.book===b.id && S.tab==="export") draw(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},label);
+    try{ await api("POST",`books/${b.id}/export`,{layout}); await refresh({only:{book:b.id, tab:"export"}}); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},label);
   const names = {};
   const files = b.files.map(f=>el("tr",{},el("td",{},f),el("td",{},el("a",{href:`/api/books/${b.id}/files/${encodeURIComponent(f)}`,download:f},"Tải về"))));
   return el("div",{},el("div",{class:"card"},el("h2",{},"Tệp đã xuất"),
@@ -644,8 +661,8 @@ function vKeys(){
     if (hasKey!==null){
       kids.push(el("p",{},el("span",{class:"badge "+(hasKey?"ok":"warn")},hasKey?"đã lưu khóa":"chưa có khóa")),
         el("div",{class:"row"},input,
-          el("button",{class:"btn primary",onclick:async()=>{ try{ await api("PUT","keys/"+id,{key:input.value}); input.value=""; await refresh(); S.tab="keys"; draw(); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Lưu khóa"),
-          el("button",{class:"btn danger",onclick:async()=>{ await api("DELETE","keys/"+id); await refresh(); S.tab="keys"; draw(); }},"Xóa khóa")));
+          el("button",{class:"btn primary",onclick:async()=>{ try{ await api("PUT","keys/"+id,{key:input.value}); input.value=""; await refresh({only:{book:S.book, tab:"keys"}}); }catch(e){ out.replaceChildren(msg(e.message,"bad")); } }},"Lưu khóa"),
+          el("button",{class:"btn danger",onclick:async()=>{ await api("DELETE","keys/"+id); await refresh({only:{book:S.book, tab:"keys"}}); }},"Xóa khóa")));
     }
     kids.push(el("div",{class:"row"},test),out);
     return el("div",{class:"card"},kids);

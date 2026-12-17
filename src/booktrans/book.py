@@ -327,9 +327,11 @@ def render_outputs(book: Book, engine: LayoutEngine, out_dir: Path, formats: lis
             outputs["side-by-side"] = book.export_path(out_dir, "side-by-side")
             export_side_by_side(original, built, stage(outputs["side-by-side"]))
             exported("side-by-side", "hai trang ngang")
-        check()
-        for final, made in staged.items():
-            made.replace(final)
+        def put_in_place() -> None:
+            for final, made in staged.items():
+                made.replace(final)
+
+        control.publish(put_in_place) if control else put_in_place()
     finally:
         for made in [*staged.values(), built.with_name(built.name + ".try")]:
             made.unlink(missing_ok=True)
