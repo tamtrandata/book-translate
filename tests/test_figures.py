@@ -335,6 +335,13 @@ def test_a_dash_set_tight_against_a_number_is_its_minus_and_one_standing_apart_i
     assert texts_of([vision.Line(1.0, [dash, number])]) == kept
 
 
+def test_a_small_minus_sign_beside_a_tall_number_stays_one_label():
+    # Intent: figure numbers reach the model unchanged, however small the sign Vision boxes is.
+    dash = vision.Word("－", (0.10, 0.45, 0.14, 0.46), 0)
+    number = vision.Word("５度以下", (0.1534, 0.40, 0.40, 0.50), 0)
+    assert texts_of([vision.Line(1.0, [dash, number])]) == ["－ ５度以下"]
+
+
 @pytest.mark.parametrize("press", ["stop", "pause"])
 def test_a_stop_or_a_pause_during_the_first_reading_ends_the_readings_of_the_strokes_after_it(chart, press):
     # Intent: a stopped or paused book starts no more Apple Vision work and keeps no other book waiting.

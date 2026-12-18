@@ -70,19 +70,21 @@ def _runs(line: Line, width: float, height: float) -> Iterable[list[Word]]:
     """The words of one line, cut at a word with no letter or digit (a legend's swatch) and at a wide gap.
     A dash set tight against a word with a digit is that word's minus sign and stays with it."""
     run: list[Word] = []
+    glued = False  # the run is a minus sign so far: the word after it is measured from the word, not the sign
     for i, word in enumerate(line.words):
         if not any(c.isalnum() for c in word.text):
             if run:
                 yield run
-            run = []
+            run, glued = [], False
             after = line.words[i + 1] if i + 1 < len(line.words) else None
             if (after is not None and all(c in SWATCH_MARKS for c in word.text) and any(c.isdigit() for c in after.text)
                     and _gap(word, after, width, height, by=after) < MIN_SWATCH_GAP):
-                run = [word]
+                run, glued = [word], True
             continue
-        if run and _gap(run[-1], word, width, height) > MAX_WORD_GAP:
+        if run and not glued and _gap(run[-1], word, width, height) > MAX_WORD_GAP:
             yield run
             run = []
+        glued = False
         run.append(word)
     if run:
         yield run
