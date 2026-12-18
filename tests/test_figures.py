@@ -326,6 +326,15 @@ def test_a_dash_before_a_number_or_a_code_stays_and_one_before_words_is_read_aga
     assert (len(calls), labels) == (readings, [kept])
 
 
+@pytest.mark.parametrize("gap, kept", [(0.05, ["－ ５度以下"]), (0.6, ["５度以下"])])
+def test_a_dash_set_tight_against_a_number_is_its_minus_and_one_standing_apart_is_a_legend_stroke(gap, kept):
+    # Intent: figure numbers reach the model unchanged; a legend's stroke does not, whether Vision joins it or not.
+    height = 0.05
+    dash = vision.Word("－", (0.10, 0.40, 0.14, 0.40 + height), 0)
+    number = vision.Word("５度以下", (0.14 + gap * height, 0.40, 0.40, 0.40 + height), 0)
+    assert texts_of([vision.Line(1.0, [dash, number])]) == kept
+
+
 @pytest.mark.parametrize("press", ["stop", "pause"])
 def test_a_stop_or_a_pause_during_the_first_reading_ends_the_readings_of_the_strokes_after_it(chart, press):
     # Intent: a stopped or paused book starts no more Apple Vision work and keeps no other book waiting.
@@ -347,14 +356,16 @@ def test_a_stop_or_a_pause_during_the_first_reading_ends_the_readings_of_the_str
         except Stopped:
             ended.append("stopped")
 
-    worker = threading.Thread(target=run)
+    worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    worker.join(0.5)
-    assert len(calls) == 1 and not vision._lock.locked()
-    if press == "pause":
-        assert worker.is_alive()
+    try:
+        worker.join(0.5)
+        assert len(calls) == 1 and not vision._lock.locked()
+        assert worker.is_alive() == (press == "pause")
+    finally:
         control.resume()
         worker.join(10)
+    if press == "pause":
         assert len(calls) == 2
     else:
         assert ended == ["stopped"]

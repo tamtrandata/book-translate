@@ -67,13 +67,18 @@ def key_text(key: str) -> str:
 
 
 def _runs(line: Line, width: float, height: float) -> Iterable[list[Word]]:
-    """The words of one line, cut at a word with no letter or digit (a legend's swatch) and at a wide gap."""
+    """The words of one line, cut at a word with no letter or digit (a legend's swatch) and at a wide gap.
+    A dash set tight against a word with a digit is that word's minus sign and stays with it."""
     run: list[Word] = []
-    for word in line.words:
+    for i, word in enumerate(line.words):
         if not any(c.isalnum() for c in word.text):
             if run:
                 yield run
             run = []
+            after = line.words[i + 1] if i + 1 < len(line.words) else None
+            if (after is not None and all(c in SWATCH_MARKS for c in word.text) and any(c.isdigit() for c in after.text)
+                    and _gap(word, after, width, height, by=after) < MIN_SWATCH_GAP):
+                run = [word]
             continue
         if run and _gap(run[-1], word, width, height) > MAX_WORD_GAP:
             yield run
@@ -83,14 +88,15 @@ def _runs(line: Line, width: float, height: float) -> Iterable[list[Word]]:
         yield run
 
 
-def _gap(a: Word, b: Word, width: float, height: float) -> float:
-    """The distance from `a` to `b` along the reading direction, in heights of `a`."""
+def _gap(a: Word, b: Word, width: float, height: float, by: Word | None = None) -> float:
+    """The distance from `a` to `b` along the reading direction, in heights of `a` (of `by`, when given)."""
+    by = by or a
     ax0, ay0, ax1, ay1 = a.box[0] * width, a.box[1] * height, a.box[2] * width, a.box[3] * height
     bx0, by0, bx1, by1 = b.box[0] * width, b.box[1] * height, b.box[2] * width, b.box[3] * height
     if a.angle in (90, 270):
-        gap, size = (ay0 - by1 if a.angle == 90 else by0 - ay1), ax1 - ax0
+        gap, size = (ay0 - by1 if a.angle == 90 else by0 - ay1), (by.box[2] - by.box[0]) * width
     else:
-        gap, size = (bx0 - ax1 if a.angle == 0 else ax0 - bx1), ay1 - ay0
+        gap, size = (bx0 - ax1 if a.angle == 0 else ax0 - bx1), (by.box[3] - by.box[1]) * height
     return gap / size if size > 0 else 0.0
 
 
@@ -158,7 +164,8 @@ def _without_swatches(lines: list[Line], reader: Reader, picture: tuple[bytes, i
                       checkpoint: Callable[[], None], holding: Callable[[], bool]) -> list[Line]:
     """`lines`, with each one that begins in a legend's stroke read again from its words alone. Vision joins
     the stroke to the label as a dash, which spoils the text and its box and can halve its confidence.
-    Each reading takes its own turn, so a stop or a pause pressed during the first one ends the rest."""
+    Each reading takes its own turn: a stop pressed during the first ends the rest, and a pause holds the rest
+    until the book goes on, with no turn held meanwhile."""
     png, width, height, src = picture
     out = []
     for line in lines:
