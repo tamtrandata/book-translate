@@ -303,6 +303,63 @@ def test_apple_vision_reads_chinese_and_japanese_legend_labels_without_their_swa
     assert labels[first][0] > swatch_end and labels[second][0] > swatch_end
 
 
+def stroke_then(text):
+    """A reader for chart_book's picture that sees its legend stroke and "Members" as one line starting with `text`'s dash;
+    the second answer is what Vision says about that line cut after the stroke."""
+    calls = []
+
+    def reader(png, width, height, src):
+        calls.append((width, height))
+        if len(calls) == 1:
+            return [vision.Line(1.0, [vision.Word(text, (0.24, 0.21, 0.42, 0.29), 0)])]
+        return [vision.Line(1.0, [vision.Word("Members", (0.2, 0.1, 0.9, 0.9), 0)])]
+
+    return reader, calls
+
+
+@pytest.mark.parametrize("text, readings, kept", [("－Members", 2, "Members"), ("－５度以下", 1, "－５度以下"),
+                                                  ("-AB12", 1, "-AB12")])
+def test_a_dash_before_a_number_or_a_code_stays_and_one_before_words_is_read_again_without_it(chart, text, readings, kept):
+    # Intent: figure numbers and codes reach the model unchanged; a legend's stroke does not.
+    reader, calls = stroke_then(text)
+    labels = [label.text for f in figs.read(chart, "en", [1], reader=reader) for label in f.labels]
+    assert (len(calls), labels) == (readings, [kept])
+
+
+@pytest.mark.parametrize("press", ["stop", "pause"])
+def test_a_stop_or_a_pause_during_the_first_reading_ends_the_readings_of_the_strokes_after_it(chart, press):
+    # Intent: a stopped or paused book starts no more Apple Vision work and keeps no other book waiting.
+    control = RunControl()
+    reader, calls = stroke_then("－Members")
+    first = reader
+
+    def pressing(*a):
+        out = first(*a)
+        if len(calls) == 1:
+            getattr(control, press)()
+        return out
+
+    ended = []
+
+    def run():
+        try:
+            figs.read(chart, "en", [1], checkpoint=control.checkpoint, holding=control.holding, reader=pressing)
+        except Stopped:
+            ended.append("stopped")
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(0.5)
+    assert len(calls) == 1 and not vision._lock.locked()
+    if press == "pause":
+        assert worker.is_alive()
+        control.resume()
+        worker.join(10)
+        assert len(calls) == 2
+    else:
+        assert ended == ["stopped"]
+
+
 # -- translating -------------------------------------------------------------------------------------
 
 def figures_of(*texts_per_figure):

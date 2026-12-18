@@ -148,23 +148,34 @@ def _past_swatch(png: bytes, line: Line, width: int, height: int) -> tuple[bytes
     return alone.tobytes("png"), frame.width, frame.height, frame.x0, frame.y0
 
 
-def _without_swatches(lines: list[Line], reader: Reader, png: bytes, width: int, height: int, src: str) -> list[Line]:
+def _signed_number(line: Line) -> bool:
+    """Whether the dash at the start of `line` is a minus or hyphen, one with a digit in the word after it."""
+    rest = " ".join(w.text for w in line.words).lstrip(SWATCH_MARKS + " ")
+    return any(c.isdigit() for c in rest.split(" ", 1)[0])
+
+
+def _without_swatches(lines: list[Line], reader: Reader, picture: tuple[bytes, int, int, str],
+                      checkpoint: Callable[[], None], holding: Callable[[], bool]) -> list[Line]:
     """`lines`, with each one that begins in a legend's stroke read again from its words alone. Vision joins
-    the stroke to the label as a dash, which spoils the text and its box and can halve its confidence."""
+    the stroke to the label as a dash, which spoils the text and its box and can halve its confidence.
+    Each reading takes its own turn, so a stop or a pause pressed during the first one ends the rest."""
+    png, width, height, src = picture
     out = []
     for line in lines:
         first = line.words[0] if line.words else None
         crop = None
-        if first is not None and first.angle == 0 and first.text[:1] in SWATCH_MARKS:
+        if first is not None and first.angle == 0 and first.text[:1] in SWATCH_MARKS and not _signed_number(line):
             crop = _past_swatch(png, line, width, height)
         again = []
         if crop is not None:
             cut, w, h, left, top = crop
+            with vision.turn(checkpoint, holding):
+                rereading = reader(cut, w, h, src)
             again = [Line(read.confidence, tuple(
                          Word(word.text, ((left + word.box[0] * w) / width, (top + word.box[1] * h) / height,
                                           (left + word.box[2] * w) / width, (top + word.box[3] * h) / height), word.angle)
                          for word in read.words))
-                     for read in reader(cut, w, h, src) if read.confidence >= MIN_CONFIDENCE]
+                     for read in rereading if read.confidence >= MIN_CONFIDENCE]
         out.extend(again or [line])
     return out
 
@@ -219,7 +230,8 @@ def read(pdf: Path, src: str, pages: list[int], *, checkpoint: Callable[[], None
         taken: list[Box] = []  # pictures can overlap, and a label in both is one label
         for box, png, width, height in pictures:
             with vision.turn(checkpoint, holding):
-                lines = _without_swatches(reader(png, width, height, src), reader, png, width, height, src)
+                lines = reader(png, width, height, src)
+            lines = _without_swatches(lines, reader, (png, width, height, src), checkpoint, holding)
             labels = []
             for label in labels_from(lines, box):
                 if _covered(label.box, words) > MAX_TEXT_SHARE or _covered(label.box, taken) > 0.5:
