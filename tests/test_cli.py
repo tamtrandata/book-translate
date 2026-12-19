@@ -61,3 +61,33 @@ def test_ceiling_below_the_quote_exits_3_and_says_the_ceiling_is_for_the_whole_b
     work, pdf = env
     assert cli.main(["translate", pdf, *work, "--max-usd", "0"]) == 3
     assert "for the whole book" in capsys.readouterr().err and standin.chat_requests() == []
+
+
+def test_pair_accepts_names_and_refuses_languages_outside_the_catalog_before_reading(env, capsys):
+    work, pdf = env
+    assert cli.main(["quote", pdf, *work, "--pair", "Pháp-Việt"]) == 0
+    assert Engine.extracted == [None]
+    capsys.readouterr()
+    for bad in ("ar-vi", "en-ru", "vi-vi"):
+        assert cli.main(["quote", pdf, *work, "--pair", bad]) == 2
+        assert "error:" in capsys.readouterr().err
+    assert Engine.extracted == [None]
+
+
+def test_pair_refuses_a_cjk_target_not_yet_print_checked_before_reading(env, capsys, monkeypatch):
+    from booktrans import languages
+
+    work, pdf = env
+    monkeypatch.setattr(languages, "PRINT_CHECKED_TARGETS", frozenset({"ja", "ko"}))
+    assert cli.main(["quote", pdf, *work, "--pair", "en-zh"]) == 2
+    assert "in thử một trang" in capsys.readouterr().err
+    assert Engine.extracted == []
+
+
+def test_command_line_refuses_ocr_for_a_cjk_target_or_latin_source_before_reading(env, capsys):
+    work, pdf = env
+    assert cli.main(["quote", pdf, *work, "--pair", "en-zh", "--ocr"]) == 2
+    assert "bộ chữ vẽ nhãn hình" in capsys.readouterr().err
+    assert cli.main(["quote", pdf, *work, "--pair", "fr-vi", "--ocr"]) == 2
+    assert "Chưa đọc được chữ trong hình" in capsys.readouterr().err
+    assert Engine.extracted == []

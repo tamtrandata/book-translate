@@ -12,7 +12,7 @@ from pathlib import Path
 from . import book as bk
 from . import vision
 from .engine.babeldoc_engine import BabelDocEngine
-from .languages import DEFAULT_PAIR, GENRES, Pair, parse_pair
+from .languages import DEFAULT_PAIR, GENRES, check_pair, resolve_pair_text
 from .providers import make_provider
 from .providers.base import ProviderError
 from .providers.deepseek import seconds_until_offpeak
@@ -22,15 +22,19 @@ from .secrets import delete_key, set_key
 
 
 def _book(args) -> bk.Book:
+    pair = resolve_pair_text(args.pair)
+    checked = check_pair(pair)
+    if checked.blocked:
+        raise ValueError(" ".join(checked.reasons))
     pdf = Path(args.pdf).resolve()
     work = Path(args.work).resolve() if args.work else Path.cwd() / "work" / pdf.stem
-    return bk.Book(pdf, work, parse_pair(args.pair))
+    return bk.Book(pdf, work, pair)
 
 
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("pdf")
     p.add_argument("--work", help="folder for this book's cache and notes (default ./work/<name>)")
-    p.add_argument("--pair", default="-".join(DEFAULT_PAIR), help="source-target, e.g. en-vi, zh-vi, ja-vi")
+    p.add_argument("--pair", default="-".join(DEFAULT_PAIR), help="source-target by code or name, e.g. en-vi, fr-vi, Pháp-Việt")
 
 
 def _model(p: argparse.ArgumentParser) -> None:
@@ -129,7 +133,7 @@ def _dispatch(args) -> int:
     book = _book(args)
     ocr = getattr(args, "ocr", False)
     if ocr:
-        reason = vision.unavailable_reason(book.pair.src)
+        reason = vision.unavailable_for_pair(book.pair.src, book.pair.dst)
         if reason:
             raise ValueError(reason)
     engine = BabelDocEngine(book.pair)

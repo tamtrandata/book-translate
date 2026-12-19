@@ -83,6 +83,46 @@ def test_chinese_left_in_vietnamese_output_is_flagged():
     assert any(i.kind == "untranslated" for i in check("他今天去了很远的地方。", "Anh ấy hôm nay đi. 他今天去了很远的地方。", zh))
 
 
+def test_a_new_latin_pair_has_no_length_warning_and_keeps_number_checks():
+    fr_vi = parse_pair("fr-vi")
+    source = "Le petit prince regarda le coucher de soleil quarante-quatre fois ce jour-là."
+    issues = check(source, "Có.", fr_vi)
+    assert [i.kind for i in issues] == []
+    # Same-script pairs have no leftover-sentence rule, so a full Vietnamese sentence is not flagged.
+    assert not any(i.kind == "untranslated" for i in check(source, "Cậu bé nhìn mặt trời lặn.", fr_vi))
+    lost = check("Il y avait 12 moutons dans la boîte.", "Có mười mấy con cừu.", fr_vi)
+    assert any(i.kind == "numbers" for i in lost)
+
+
+def test_a_korean_sentence_left_in_vietnamese_output_is_flagged():
+    ko_vi = parse_pair("ko-vi")
+    translated = "Hôm nay trời đẹp. 안녕하세요 여러분 오늘은 좋은 날입니다."
+    assert any(i.kind == "untranslated" for i in check("오늘 날씨가 좋네요.", translated, ko_vi))
+
+
+def test_latin_text_left_in_a_cjk_target_is_flagged():
+    for pair in (parse_pair("en-zh"), parse_pair("en-ko"), parse_pair("en-ja")):
+        issues = check("The rabbit ran across the field quickly.",
+                       "The rabbit ran across the field quickly.", pair)
+        assert any(i.kind == "untranslated" for i in issues), pair
+
+
+def test_han_left_in_a_korean_target_is_flagged_while_japanese_kanji_is_not_flagged_in_chinese():
+    zh_ko = parse_pair("zh-ko")
+    translated_ko = "오늘은 날씨가 좋습니다. 他今天去了很远的地方。"
+    assert any(i.kind == "untranslated" for i in check("他今天去了很远的地方。", translated_ko, zh_ko))
+    # Chinese output may keep Han characters; the old shared shape is not treated as a leftover for ja->zh.
+    ja_zh = parse_pair("ja-zh")
+    assert not any(i.kind == "untranslated" for i in check("東京大学に行きました。", "他在东京大学学习。", ja_zh))
+    assert any(i.kind == "untranslated" for i in check("東京大学に行きました。", "他在大学学习。まだ日本語です。", ja_zh))
+
+
+def test_han_left_in_a_latin_or_vietnamese_target_is_flagged():
+    for pair in (parse_pair("zh-en"), parse_pair("zh-fr"), parse_pair("zh-vi")):
+        issues = check("他今天去了很远的地方。", "He went far away today. 他今天去了很远的地方。", pair)
+        assert any(i.kind == "untranslated" for i in issues), pair
+
+
 def test_drop_cap_letter_and_its_paragraph_are_one_unit_with_the_letter_erased(standin=None):
     """Real case: Alice 1916 sets a large 'A' in its own box, then the paragraph starts 'lice was beginning'."""
     units = group(["I—DOWN THE RABBIT-HOLE", "A", "lice was beginning to get very tired of sitting by her sister on the bank,"])

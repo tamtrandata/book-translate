@@ -49,8 +49,14 @@ Or translate from the command line. Each command below is run as `uv run booktra
 
     booktrans serve            # opens http://127.0.0.1:8765 in your browser; reachable from this computer only
 
-Open a PDF with selectable text, choose a full translation or bilingual pages (print edition, or two pages side by
-side), pick a provider and model, read the quote against the ceiling for the whole book, and start. The page
+Open a PDF with selectable text, type the source and target languages by Vietnamese name, English name or two-letter
+ISO code, choose a full translation or bilingual pages (print edition, or two pages side by side), pick a provider and
+model, read the quote against the ceiling for the whole book, and start. The language catalog holds only Vietnamese,
+Latin-script languages, Chinese (Han), Japanese and Korean; anything else is refused before a book is saved or a model
+is called. The original pairs Anh → Việt, Trung → Việt and Nhật → Việt stay one-click choices. Any other allowed pair
+opens as limited: the general checks and no expected length ratio; a Chinese, Japanese or Korean target opens only
+after its one-page print check. The command line `--pair` takes the same names and codes, for example `--pair fr-vi`
+or `--pair Pháp-Việt`. The page
 shows progress with pause ("Tạm dừng") and stop ("Dừng hẳn") buttons, compares 2-4 models on a few pages, edits the names, terms and forms of address
 table, and enters API keys (stored outside the project, never shown again) with a Test button per provider.
 The review screen puts the original page beside the translated page, marks the paragraphs the checks flagged,
@@ -103,7 +109,9 @@ Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on real PDFs
 
 Off unless you turn it on: tick "Dịch cả chữ trong hình (OCR)" in section "1. Kiểu dịch" of a book, or pass `--ocr` to
 `quote` and `translate`. It needs macOS, because the reading is done by Apple Vision on your computer; elsewhere the
-checkbox is greyed out with the reason. With it off, no picture is read and Apple Vision is not loaded.
+checkbox is greyed out with the reason. It is offered only when the source is English, Chinese or Japanese and the
+target is not Chinese, Japanese or Korean; other pairs show why and refuse `--ocr` before the book is read. With it
+off, no picture is read and Apple Vision is not loaded.
 
 Pictures that cover at least 2% of a page are read in the book's source language, and what was read is kept in
 `work/ocr.json`. Each picture's labels go to the model in one request, so they are in the quote, count against the

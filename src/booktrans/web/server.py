@@ -28,7 +28,10 @@ from ..cache import Cache
 from ..control import Closing, Stopped
 from ..engine.babeldoc_engine import PID_FILE, BabelDocEngine
 from ..glossary import KINDS, Entry, Glossary
-from ..languages import GENRES, SUPPORTED_PAIRS
+from ..languages import (
+    GENRES, QUICK_PAIRS, SUPPORTED_PAIRS, Pair, catalog_json, check_pair, pair_label, parse_pair,
+    resolve_pair, resolve_pair_text,
+)
 from ..providers import make_provider
 from ..providers.base import ProviderError, ProviderInterrupted
 from ..providers.claude_cli import MODELS as CLAUDE_MODELS, ClaudePlanProvider
@@ -123,6 +126,36 @@ class App:
         engine = self.engine_factory(entry.book.pair)
         return SlottedEngine(engine, self.slots, entry.meta["name"], job) if job else engine
 
+    @staticmethod
+    def pair_of(entry) -> Pair:
+        """The book's pair even when an old meta.json holds a code outside the catalog; check_pair judges it."""
+        try:
+            return parse_pair(entry.meta["pair"])
+        except ValueError:
+            raw = str(entry.meta.get("pair", ""))
+            src, _, dst = raw.partition("-")
+            return Pair(src, dst)
+
+    def refuse_pair(self, entry) -> None:
+        checked = check_pair(self.pair_of(entry))
+        if checked.blocked:
+            raise Refused(409, "Cặp ngôn ngữ của cuốn này chưa dùng được. " + " ".join(checked.reasons))
+
+    def pair_status(self, src_text: str, dst_text: str) -> dict:
+        try:
+            pair = resolve_pair(src_text, dst_text)
+        except ValueError as exc:
+            message = str(exc)
+            return {"pair": None, "src": src_text.strip(), "dst": dst_text.strip(),
+                    "label": f"{src_text.strip() or '?'} → {dst_text.strip() or '?'}",
+                    "status": "blocked", "reasons": [message], "notes": [], "error": message,
+                    "ocr_unavailable": None}
+        checked = check_pair(pair)
+        return {"pair": str(pair), "src": pair.src, "dst": pair.dst, "label": pair_label(pair),
+                "status": checked.status, "reasons": list(checked.reasons), "notes": list(checked.reasons),
+                "error": " ".join(checked.reasons) if checked.blocked else None,
+                "ocr_unavailable": vision.unavailable_for_pair(pair.src, pair.dst)}
+
     def provider(self, spec: str):
         name = spec.partition(":")[0]
         try:
@@ -136,7 +169,9 @@ class App:
         return provider
 
     def book_json(self, entry) -> dict:
-        book = entry.book
+        pair = self.pair_of(entry)
+        checked = check_pair(pair)
+        book = bk.Book(entry.pdf, entry.dir / "work", pair)
         work = book.work
         cache = work / "cache.sqlite"
         spent = 0.0
@@ -154,6 +189,8 @@ class App:
         report = work / "layout-report.json"
         return {
             "id": entry.id, "name": entry.meta["name"], "pair": entry.meta["pair"], "pages": entry.meta["pages"],
+            "pair_label": pair_label(pair), "pair_status": checked.status, "pair_notes": list(checked.reasons),
+            "ocr_unavailable": vision.unavailable_for_pair(pair.src, pair.dst),
             "settings": entry.meta["settings"], "prepared": bk.is_prepared(book),
             "translated": (work / "translations.json").exists() and mono.exists(), "spent_usd": spent,
             "glossary": glossary, "job": self.job_json(entry),
@@ -193,7 +230,9 @@ class App:
     def state(self) -> dict:
         books = self.books_json()
         return {
-            "pairs": list(SUPPORTED_PAIRS), "genres": sorted(GENRES),
+            "pairs": list(SUPPORTED_PAIRS), "languages": catalog_json(),
+            "quick_pairs": [{"pair": p, "label": pair_label(parse_pair(p))} for p in QUICK_PAIRS],
+            "genres": sorted(GENRES),
             "models": {"deepseek": [f"deepseek:{m}" for m in DEEPSEEK_MODELS],
                        "claude": [f"claude:{m}" for m in CLAUDE_MODELS]},
             "keys": {p: bool(get_key(p)) for p in PROVIDERS_WITH_KEYS},
@@ -202,11 +241,13 @@ class App:
             "busy": [b["job"] for b in books if b["job"] and b["job"]["state"] in ("running", "pausing", "paused")],
         }
 
-    @staticmethod
-    def refuse_without_ocr(entry, settings: dict) -> None:
-        reason = vision.unavailable_reason(entry.book.pair.src) if settings.get("ocr") else None
+    def refuse_without_ocr(self, entry, settings: dict) -> None:
+        if not settings.get("ocr"):
+            return
+        pair = self.pair_of(entry)
+        reason = vision.unavailable_for_pair(pair.src, pair.dst)
         if reason:
-            raise Refused(409, f"Cuốn này đang bật dịch chữ trong hình, nhưng máy này chưa làm được. {reason} "
+            raise Refused(409, f"Cuốn này đang bật dịch chữ trong hình, nhưng chưa làm được cho cặp ngôn ngữ này. {reason} "
                                "Bỏ tích ô đó ở mục «1. Kiểu dịch» để dịch không có chữ trong hình.")
 
     @staticmethod
@@ -223,6 +264,7 @@ class App:
         lookup, figures, unread = None, None, False
         with writes.guard(book_id):
             entry = self.entry(book_id)
+            self.refuse_pair(entry)
             book, s = entry.book, dict(entry.meta["settings"])
             self.refuse_another_ocr_choice(s, body or {})
             if not bk.is_prepared(book):
@@ -274,6 +316,7 @@ class App:
 
     def start_translate(self, entry, resumed: dict | None = None) -> Job:
         """A new translation run, or with `resumed` the paused one a previous server saved."""
+        self.refuse_pair(entry)
         s = resumed["settings"] if resumed else entry.meta["settings"]
         provider = self.provider(s["model"])
         formats = ["print"] if s["mode"] == "bilingual" and s["layout"] == "print" else \
@@ -378,6 +421,7 @@ class App:
                 "lines": read_log_file(entry.book.work / "run-log.txt")}
 
     def start_glossary_extract(self, entry, replace: bool) -> Job:
+        self.refuse_pair(entry)
         book = entry.book
         if not bk.is_prepared(book):
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
@@ -398,6 +442,7 @@ class App:
         return self.jobs.start("glossary", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
 
     def start_trial(self, entry, models: list[str], pages: str) -> Job:
+        self.refuse_pair(entry)
         if not 2 <= len(models) <= 4:
             raise Refused(400, "Dịch thử so sánh từ 2 đến 4 model.")
         if not PAGES_PATTERN.fullmatch(pages):
@@ -439,9 +484,11 @@ class App:
             if clean["genre"] is not None and clean["genre"] not in GENRES:
                 raise ValueError(f"thể loại phải là một trong: {', '.join(sorted(GENRES))}")
             make_provider(clean["model"])
-            reason = vision.unavailable_reason() if data.get("ocr") is True else None
-            if reason:
-                raise ValueError(reason)
+            if data.get("ocr") is True:
+                pair = self.pair_of(entry)
+                reason = vision.unavailable_for_pair(pair.src, pair.dst)
+                if reason:
+                    raise ValueError(reason)
         except (ValueError, TypeError) as exc:
             raise Refused(400, str(exc)) from None
         entry.meta["settings"] = clean
@@ -579,6 +626,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == ("GET", "state", 1):
             return self._json(200, app.state())
+        if route == ("GET", "pair", 1):
+            return self._json(200, app.pair_status(query.get("src", [""])[0], query.get("dst", [""])[0]))
         if route == ("GET", "openrouter-models", 1):
             return self._json(200, app.openrouter_models(query.get("q", [""])[0]))
         if parts[0] == "keys" and len(parts) >= 2:
@@ -618,9 +667,17 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 < length <= MAX_PDF_BYTES:
             raise Refused(413, "Tệp PDF trống hoặc lớn hơn 400 MB.")
         name = query.get("name", ["book.pdf"])[0]
-        pair = query.get("pair", ["en-vi"])[0]
-        if pair not in SUPPORTED_PAIRS:
-            raise BookRefused(f"cặp ngôn ngữ {pair!r} chưa hỗ trợ: {', '.join(SUPPORTED_PAIRS)}")
+        try:
+            if "src" in query or "dst" in query:
+                pair = resolve_pair(query.get("src", [""])[0], query.get("dst", [""])[0])
+            else:
+                pair = resolve_pair_text(query.get("pair", ["en-vi"])[0])
+        except ValueError as exc:
+            raise BookRefused(str(exc)) from None
+        checked = check_pair(pair)
+        if checked.blocked:
+            raise BookRefused(" ".join(checked.reasons))
+        pair_text = str(pair)
         app.library.root.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=app.library.root, suffix=".upload", delete=False) as tmp:
             left = length
@@ -632,9 +689,9 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
         path = Path(tmp.name)
         try:
-            book_id = book_id_for(path, pair)
+            book_id = book_id_for(path, pair_text)
             with app.jobs.writes.guard(book_id):
-                entry = app.library.add(name, path, pair, book_id=book_id)
+                entry = app.library.add(name, path, pair_text, book_id=book_id)
                 job = app.start_prepare(entry)
                 result = {**app.book_json(entry), "job": job.to_json()}
             self._json(200, result)

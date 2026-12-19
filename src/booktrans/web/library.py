@@ -19,7 +19,7 @@ from pathlib import Path
 import pymupdf
 
 from .. import book as bk
-from ..languages import SUPPORTED_PAIRS, parse_pair
+from ..languages import check_pair, parse_pair
 from ..paths import home
 from ..pdflock import one_at_a_time
 from .trash import move_to_trash
@@ -138,8 +138,14 @@ class Library:
 
     def add(self, name: str, source: Path, pair: str, book_id: str | None = None) -> Entry:
         """Take the uploaded file `source` (it is moved) into the library as a book of language pair `pair`."""
-        if pair not in SUPPORTED_PAIRS:
-            raise BookRefused(f"cặp ngôn ngữ {pair!r} chưa hỗ trợ: {', '.join(SUPPORTED_PAIRS)}")
+        try:
+            parsed = parse_pair(pair)
+        except ValueError as exc:
+            raise BookRefused(str(exc)) from None
+        checked = check_pair(parsed)
+        if checked.blocked:
+            raise BookRefused(" ".join(checked.reasons))
+        pair = str(parsed)
         pages = check_text_layer(source)
         book_id = book_id or book_id_for(source, pair)
         target = self._path(book_id)

@@ -163,8 +163,122 @@ def test_opening_a_book_reads_its_paragraphs_and_the_same_file_is_one_book(web, 
     assert state["prepared"] and state["pages"] == 3 and state["pair"] == "en-vi"
 
 
-def test_a_pair_the_first_version_does_not_offer_is_refused(web, pdf):
-    assert web.upload(pdf, pair="fr-vi").status_code == 400
+def test_languages_outside_the_five_groups_are_refused_before_a_book_is_saved(web, pdf, standin):
+    """Captain's narrowed ask: only Vietnamese, Latin script, Han, Japanese and Korean; everything else ignored."""
+    for src, dst in (("ar", "vi"), ("en", "ru"), ("hi", "vi"), ("th", "vi")):
+        r = web.call("POST", f"books?name=x.pdf&src={src}&dst={dst}", content=pdf.read_bytes(),
+                     headers={"Content-Type": "application/pdf"})
+        assert r.status_code == 400
+        assert "chưa có trong danh mục" in r.json()["error"]
+    assert web.ok("GET", "state")["books"] == []
+    root = web.server.app.library.root
+    assert not root.exists() or list(root.iterdir()) == []
+    assert standin.chat_requests() == []
+
+
+def test_the_catalog_holds_only_the_five_supported_groups(web):
+    langs = web.ok("GET", "state")["languages"]
+    codes = {l["code"] for l in langs}
+    assert {"vi", "en", "fr", "de", "es", "zh", "ja", "ko"} <= codes
+    assert not ({"ar", "ru", "uk", "hi", "th", "el", "he"} & codes)
+    assert {l["group"] for l in langs} == {"vi", "latin", "han", "ja", "ko"}
+    assert all(len(l["code"]) == 2 for l in langs)
+
+
+def test_typed_names_and_codes_resolve_with_a_preflight_pair_status(web):
+    from urllib.parse import quote
+
+    q = web.ok("GET", f"pair?src={quote('Pháp')}&dst={quote('tiếng Việt')}")
+    assert q["pair"] == "fr-vi" and q["label"] == "Pháp → Việt" and q["status"] == "limited"
+    assert any("luật chung" in n for n in q["notes"])
+    assert any("chữ trong hình" in n for n in q["notes"])
+    old = web.ok("GET", f"pair?src=Anh&dst={quote('Việt')}")
+    assert old["pair"] == "en-vi" and old["status"] == "ok" and old["reasons"] == []
+    zh = web.ok("GET", f"pair?src={quote('Trung Quốc')}&dst=vi")
+    assert zh["pair"] == "zh-vi" and zh["status"] == "ok"
+    bad = web.ok("GET", "pair?src=ar&dst=vi")
+    assert bad["pair"] is None and bad["status"] == "blocked" and "danh mục" in bad["reasons"][0]
+    near = web.ok("GET", "pair?src=frnch&dst=vi")
+    assert near["status"] == "blocked" and "Pháp (fr)" in near["reasons"][0]
+
+
+def test_the_three_original_pairs_stay_quick_choices(web):
+    state = web.ok("GET", "state")
+    assert state["pairs"] == ["en-vi", "zh-vi", "ja-vi"]
+    assert state["quick_pairs"] == [
+        {"pair": "en-vi", "label": "Anh → Việt"},
+        {"pair": "zh-vi", "label": "Trung → Việt"},
+        {"pair": "ja-vi", "label": "Nhật → Việt"},
+    ]
+
+
+def test_a_latin_pair_opens_as_limited_and_can_be_quoted_and_translated(web, pdf, standin):
+    from urllib.parse import quote
+
+    r = web.call("POST", f"books?name={quote('Pháp.pdf')}&src={quote('Pháp')}&dst={quote('Việt')}",
+                 content=pdf.read_bytes(), headers={"Content-Type": "application/pdf"})
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert b["pair"] == "fr-vi" and b["pair_label"] == "Pháp → Việt" and b["pair_status"] == "limited"
+    assert any("luật chung" in n for n in b["pair_notes"])
+    assert "Chưa đọc được chữ trong hình" in b["ocr_unavailable"]
+    web.server.app.jobs.wait_idle()
+    assert web.ok("POST", f"books/{b['id']}/quote")["requests"] > 0
+    job = translate(web, b["id"], mode="full", max_usd=5)
+    assert job["state"] == "done"
+    files = web.ok("GET", f"books/{b['id']}")["files"]
+    assert len(files) == 1 and files[0].endswith(".vi.pdf")
+    assert standin.chat_requests() != []
+
+
+def test_ocr_is_off_for_a_cjk_target_and_refused_before_any_model_call(web, pdf, standin):
+    r = web.call("POST", "books?name=x.pdf&src=en&dst=Trung", content=pdf.read_bytes(),
+                 headers={"Content-Type": "application/pdf"})
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert b["pair"] == "en-zh" and b["pair_status"] == "limited"
+    assert "bộ chữ vẽ nhãn hình" in b["ocr_unavailable"]
+    web.server.app.jobs.wait_idle()
+    assert web.call("PUT", f"books/{b['id']}/settings", {"ocr": True}).status_code == 400
+    entry = web.server.app.library.get(b["id"])
+    entry.meta["settings"]["ocr"] = True
+    entry.save()
+    for action in ("quote", "translate"):
+        r = web.call("POST", f"books/{b['id']}/{action}")
+        assert r.status_code == 409 and "bộ chữ vẽ nhãn hình" in r.json()["error"]
+    assert standin.chat_requests() == []
+
+
+def test_ocr_is_refused_for_a_latin_source_without_ocr_support_before_any_model_call(web, pdf, standin):
+    r = web.call("POST", "books?name=x.pdf&src=Pháp&dst=Việt", content=pdf.read_bytes(),
+                 headers={"Content-Type": "application/pdf"})
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert "Chưa đọc được chữ trong hình cho ngôn ngữ nguồn Pháp" in b["ocr_unavailable"]
+    web.server.app.jobs.wait_idle()
+    assert web.call("PUT", f"books/{b['id']}/settings", {"ocr": True}).status_code == 400
+    entry = web.server.app.library.get(b["id"])
+    entry.meta["settings"]["ocr"] = True
+    entry.save()
+    r = web.call("POST", f"books/{b['id']}/translate")
+    assert r.status_code == 409 and "Chưa đọc được chữ trong hình" in r.json()["error"]
+    assert standin.chat_requests() == []
+
+
+def test_a_saved_book_with_a_blocked_pair_is_refused_before_any_model_call(web, book, standin, monkeypatch):
+    from booktrans import languages
+
+    entry = web.server.app.library.get(book)
+    entry.meta["pair"] = "en-zh"
+    entry.save()
+    monkeypatch.setattr(languages, "PRINT_CHECKED_TARGETS", frozenset({"ja", "ko"}))
+    assert web.ok("GET", f"books/{book}")["pair_status"] == "blocked"
+    for path, body in (("quote", None), ("translate", None),
+                       ("trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"], "pages": "1-2"}),
+                       ("glossary-extract", {})):
+        r = web.call("POST", f"books/{book}/{path}", body)
+        assert r.status_code == 409 and "in thử một trang" in r.json()["error"], (path, r.status_code, r.text)
+    assert standin.chat_requests() == []
 
 
 # -- quote, ceiling, translate -----------------------------------------------------------------------

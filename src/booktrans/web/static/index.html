@@ -86,7 +86,6 @@ th{background:#f0eee9}
 "use strict";
 const TOKEN = document.querySelector('meta[name="booktrans-token"]').content;
 const TABS = [["books","Sách"],["translate","Dịch"],["trial","Dịch thử"],["glossary","Bảng tên"],["review","Duyệt"],["export","Xuất"],["keys","Khóa API"]];
-const PAIR_NAMES = {"en-vi":"Anh → Việt","zh-vi":"Trung → Việt","ja-vi":"Nhật → Việt"};
 const S = {saving:{}, unsaved:{}, state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), rebuilds:{}, review:{page:1,data:null,sel:null}};
 
 function el(tag, attrs, ...kids){
@@ -330,7 +329,7 @@ function draw(){
     tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;draw();if(id==="books")pollList();}},label));
   }
   const b = cur();
-  document.getElementById("current").textContent = b ? `${b.name} · ${PAIR_NAMES[b.pair]} · ${b.pages} trang` : "Chưa chọn sách";
+  document.getElementById("current").textContent = b ? `${b.name} · ${b.pair_label||b.pair} · ${b.pages} trang` : "Chưa chọn sách";
   const main = document.getElementById("main"); main.replaceChildren();
   const views = {books:vBooks,translate:vTranslate,trial:vTrial,glossary:vGlossary,review:vReview,export:vExport,keys:vKeys};
   main.append(views[S.tab]());
@@ -376,23 +375,70 @@ function bookBadges(b){
 }
 function vBooks(){
   const file = el("input",{type:"file",accept:".pdf,application/pdf"});
-  const pair = el("select",{},Object.entries(PAIR_NAMES).map(([v,l])=>el("option",{value:v},l)));
+  const langName = code => (S.state.languages.find(l=>l.code===code)||{}).vi || code;
+  const src = el("input",{type:"text",list:"lang-list",value:"Anh",placeholder:"v.d. Anh, Pháp, en",style:"width:150px","aria-label":"Ngôn ngữ nguồn"});
+  const dst = el("input",{type:"text",list:"lang-list",value:"Việt",placeholder:"v.d. Việt, Pháp, ja",style:"width:150px","aria-label":"Ngôn ngữ đích"});
+  const datalist = el("datalist",{id:"lang-list"}, S.state.languages.flatMap(l=>[
+    el("option",{value:l.vi,label:`${l.vi} — ${l.en} (${l.code})`}),
+    el("option",{value:l.en,label:`${l.en} — ${l.vi} (${l.code})`}),
+    el("option",{value:l.code,label:`${l.code} — ${l.vi} / ${l.en}`})
+  ]));
+  const statusBox = el("div",{style:"margin:8px 0"});
   const out = el("div");
-  const open = el("button",{class:"btn primary",onclick:async()=>{
+  let pairStatus = null, checkSeq = 0, timer = null, uploading = false;
+  const open = el("button",{class:"btn primary",disabled:true,onclick:async()=>{
     if (!file.files[0]) { out.replaceChildren(msg("Chọn một tệp PDF trước.","bad")); return; }
-    open.disabled = true; out.replaceChildren(msg("Đang tải sách lên và đọc các đoạn..."));
+    uploading = true; renderStatus();
     try{
+      // The typed boxes may have changed inside the debounce delay; always validate current text before upload.
+      await checkPair();
+      if (!pairStatus || pairStatus.status==="blocked") { out.replaceChildren(msg("Ngôn ngữ nguồn và đích chưa dùng được.","bad")); return; }
+      out.replaceChildren(msg("Đang tải sách lên và đọc các đoạn..."));
       const f = file.files[0];
-      const r = await api("POST",`books?name=${encodeURIComponent(f.name)}&pair=${pair.value}`,undefined,f);
+      const r = await api("POST",`books?name=${encodeURIComponent(f.name)}&src=${encodeURIComponent(src.value.trim())}&dst=${encodeURIComponent(dst.value.trim())}`,undefined,f);
       ++S.seq;
       S.state.books = [...S.state.books.filter(b=>b.id!==r.id), r];
       if (S.tab!=="books") return refresh({only:{book:r.id, tab:"books"}});
       S.book = r.id; S.tab="translate"; await refresh();
     }catch(e){ out.replaceChildren(msg(e.message,"bad")); }
-    open.disabled=false;
+    finally{ uploading = false; renderStatus(); }
   }},"Mở sách");
+  function renderStatus(){
+    statusBox.replaceChildren();
+    if (!pairStatus){ statusBox.append(el("span",{class:"muted"},"Nhập ngôn ngữ nguồn và đích để kiểm tra cặp.")); }
+    else {
+      const cls = pairStatus.status==="ok"?"badge ok":pairStatus.status==="limited"?"badge warn":"badge bad";
+      const text = pairStatus.status==="ok"?"Dùng được":pairStatus.status==="limited"?"Mở được, có giới hạn":"Chưa dùng được";
+      statusBox.append(el("span",{class:cls},text));
+      if (pairStatus.pair) statusBox.append(" ", el("span",{class:"muted"},pairStatus.pair));
+      const notes = pairStatus.reasons || pairStatus.notes || [];
+      if (notes.length) statusBox.append(el("ul",{style:"margin:4px 0 0 18px;padding:0"}, notes.map(n=>el("li",{},n))));
+    }
+    open.disabled = uploading || !pairStatus || pairStatus.status==="blocked";
+  }
+  async function checkPair(){
+    clearTimeout(timer);
+    const my = ++checkSeq;
+    const s = src.value.trim(), d = dst.value.trim();
+    if (!s || !d){ pairStatus = {status:"blocked", pair:null, reasons:["Hãy nhập cả ngôn ngữ nguồn và ngôn ngữ đích."], notes:[]}; renderStatus(); return pairStatus; }
+    try{
+      const r = await api("GET",`pair?src=${encodeURIComponent(s)}&dst=${encodeURIComponent(d)}`);
+      if (my!==checkSeq) return pairStatus;
+      pairStatus = r;
+    }catch(e){ if (my!==checkSeq) return pairStatus; pairStatus = {status:"blocked", pair:null, reasons:[e.message], notes:[]}; }
+    renderStatus();
+    return pairStatus;
+  }
+  const onInput = ()=>{ clearTimeout(timer); timer = setTimeout(checkPair, 150); };
+  src.addEventListener("input", onInput); dst.addEventListener("input", onInput);
+  src.addEventListener("change", checkPair); dst.addEventListener("change", checkPair);
+  const quick = (S.state.quick_pairs||[]).map(q=>{
+    const [sc, dc] = q.pair.split("-");
+    return el("button",{class:"btn",type:"button",onclick:()=>{ src.value=langName(sc); dst.value=langName(dc); checkPair(); }}, q.label);
+  });
+  renderStatus(); checkPair();
   const list = S.state.books.map(b=>el("tr",{"data-book":b.id},
-    el("td",{},b.name), el("td",{},PAIR_NAMES[b.pair]), el("td",{},b.pages),
+    el("td",{},b.name), el("td",{},b.pair_label||b.pair), el("td",{},b.pages),
     el("td",{class:"status"},bookBadges(b)),
     el("td",{class:"spent"},usd(b.spent_usd)),
     el("td",{},el("button",{class:"btn",disabled:S.removing.has(b.id),onclick:()=>{S.book=b.id;S.tab="translate";draw();}},"Chọn"), " ",
@@ -415,8 +461,13 @@ function vBooks(){
       }},"Xoá"))));
   return el("div",{},
     el("div",{class:"card"},el("h2",{},"Mở sách PDF"),
-      el("p",{class:"muted"},"Chỉ nhận PDF có chữ chọn được. PDF ảnh chụp (scan) chưa hỗ trợ ở bản này."),
-      el("div",{class:"row"},file,el("label",{},"Ngôn ngữ: ",pair),open),out),
+      el("p",{class:"muted"},"Chỉ nhận PDF có chữ chọn được. PDF ảnh chụp (scan) chưa hỗ trợ ở bản này. Nhập tên Việt, tên Anh hoặc mã ISO hai chữ; chỉ nhận tiếng Việt, chữ Latin, Hán, Nhật, Hàn."),
+      el("div",{class:"row"},file),
+      el("div",{class:"row"},
+        el("label",{},"Ngôn ngữ nguồn: ",src), el("span",{},"→"),
+        el("label",{},"Ngôn ngữ đích: ",dst), open),
+      el("div",{class:"row"},el("span",{class:"muted"},"Chọn nhanh:"),quick),
+      statusBox,datalist,out),
     el("div",{class:"card"},el("h2",{},"Sách của bạn"),
       S.state.books.length?el("table",{},el("tr",{},...["Tên","Cặp","Trang","Trạng thái","Đã tốn",""].map(h=>el("th",{},h))),list)
         :el("p",{class:"muted"},"Chưa có cuốn nào.")));
@@ -467,7 +518,7 @@ function vTranslate(){
     v==="full"?"Dịch toàn bộ cuốn sách sang ngôn ngữ mới":"Song ngữ từng trang (gốc và bản dịch)"));
   const layout = s.mode==="bilingual"?el("div",{style:"display:flex;flex-direction:column;gap:6px;margin:6px 0 0 28px"},["print","side-by-side"].map(v=>el("label",{},el("input",{type:"radio",name:"layout",value:v,checked:s.layout===v,onchange:()=>save({layout:v})}),
     v==="print"?"Sách in: mỗi trang gốc theo sau là trang dịch của nó":"Hai trang ngang: gốc bên trái, dịch bên phải trên cùng một trang"))):null;
-  const ocrOff = S.state.ocr_unavailable;
+  const ocrOff = b.ocr_unavailable ?? S.state.ocr_unavailable;
   const ocrBox = el("input",{type:"checkbox",checked:!!s.ocr,disabled:!!ocrOff && !s.ocr,onchange:async e=>{
       const box = e.target;
       try{ await save({ocr:box.checked}); }catch(err){ s.ocr = box.checked = !box.checked; alert(err.message); }
@@ -501,6 +552,11 @@ function vTranslate(){
   const reread = !b.prepared && !reading ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
     el("button",{class:"btn",onclick:async()=>{ try{ await api("POST",`books/${b.id}/prepare`,{}); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;
   if (reread) root.append(reread);  // a native append would print a null as the text "null"
+  const notes = b.pair_notes || [];
+  const pairStatusText = b.pair_status==="ok"?"Dùng được":b.pair_status==="limited"?"Mở được, có giới hạn":"Chưa dùng được";
+  if (notes.length || b.pair_status!=="ok") root.append(el("div",{class:"card"},el("h2",{},"Ngôn ngữ của cuốn này"),
+    el("p",{},`${b.pair_label||b.pair} · ${pairStatusText}`),
+    el("ul",{style:"margin:4px 0 0 18px;padding:0"}, notes.map(n=>el("li",{},n)))));
   root.append(
     el("div",{class:"card"},el("h2",{},"1. Kiểu dịch"),el("div",{style:"display:flex;flex-direction:column;gap:6px"},mode),layout,ocr),
     el("div",{class:"card"},el("h2",{},"2. Model"),picker.node,

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from collections import Counter
 
 from .glossary import Glossary
-from .languages import Pair
+from .languages import LANGUAGES, QUICK_PAIRS, Pair
 from .placeholders import placeholder_counts, strip_placeholders
 
 EN_STOPWORDS = frozenset(
@@ -22,6 +22,11 @@ EN_STOPWORDS = frozenset(
 )
 VI_DIACRITICS = re.compile("[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]", re.I)
 CJK = re.compile("[぀-ヿ㐀-鿿]")
+HAN = re.compile("[㐀-鿿]")
+KANA = re.compile("[぀-ヿ]")
+HANGUL = re.compile("[가-힯ᄀ-ᇿ㄰-㆏]")
+# Latin letters including Vietnamese diacritics; used only for new cross-script pairs.
+LATIN_WORDS = re.compile("[A-Za-zÀ-ɏḀ-ỿ]+")
 NUMBER = re.compile(r"\d[\d.,]*\d|\d")
 SENTENCE = re.compile(r"(?<=[.!?。！？])\s+")
 MIN_RATIO_CHARS = 25  # shorter paragraphs (headings, one-liners) vary too much to judge by length
@@ -41,16 +46,36 @@ def _digits(text: str) -> Counter:
 
 def _sentence_untranslated(sentence: str, pair: Pair) -> bool:
     cjk = len(CJK.findall(sentence))
-    if pair.src in ("zh", "ja") and pair.dst not in ("zh", "ja"):
-        return cjk >= 4  # CJK has no spaces, so word counts do not apply
-    words = re.findall(r"[^\W\d_]+", sentence)
-    if len(words) < 5:
+    if str(pair) in QUICK_PAIRS:
+        # The three original pairs keep their tuned rules; changing them would change their behavior.
+        if pair.src in ("zh", "ja") and pair.dst not in ("zh", "ja"):
+            return cjk >= 4  # CJK has no spaces, so word counts do not apply
+        words = re.findall(r"[^\W\d_]+", sentence)
+        if len(words) < 5:
+            return False
+        if pair.src == "en" and pair.dst != "en":
+            hits = sum(1 for w in words if w.lower() in EN_STOPWORDS)
+            return hits >= 3 and hits / len(words) >= 0.25 and not (pair.dst == "vi" and VI_DIACRITICS.search(sentence))
         return False
-    if pair.src == "en" and pair.dst != "en":
-        hits = sum(1 for w in words if w.lower() in EN_STOPWORDS)
-        return hits >= 3 and hits / len(words) >= 0.25 and not (pair.dst == "vi" and VI_DIACRITICS.search(sentence))
-    if pair.dst == "en":
-        return bool(VI_DIACRITICS.search(sentence)) or cjk >= 4
+    src = LANGUAGES.get(pair.src)
+    dst = LANGUAGES.get(pair.dst)
+    if src is None or dst is None:
+        return False
+    src_group, dst_group = src.group, dst.group
+    # New pairs have no tuned per-language rule: only a different script can prove a sentence was left over.
+    if src_group in ("vi", "latin"):
+        if dst_group in ("vi", "latin"):
+            return False
+        return len(LATIN_WORDS.findall(sentence)) >= 4
+    if src_group == "han":
+        # Japanese and Chinese share Han characters, so Han text in Japanese is not proof of a leftover.
+        return dst_group not in ("han", "ja") and len(HAN.findall(sentence)) >= 4
+    if src_group == "ja":
+        kana = len(KANA.findall(sentence))
+        han = len(HAN.findall(sentence))
+        return (kana >= 4) if dst_group == "han" else (kana + han >= 4)
+    if src_group == "ko":
+        return len(HANGUL.findall(sentence)) >= 4
     return False
 
 
@@ -82,7 +107,7 @@ def check(source: str, translated: str, pair: Pair, glossary: Glossary | None = 
     if left:
         issues.append(Issue("untranslated", "error", f"{len(left)} sentence(s) still in the source language: {left[0][:60]!r}"))
     src_len = len(strip_placeholders(source).strip())
-    if src_len >= MIN_RATIO_CHARS:
+    if src_len >= MIN_RATIO_CHARS and pair.has_expected_ratio:
         ratio = len(strip_placeholders(translated).strip()) / src_len
         lo, hi = (pair.expected_ratio * f for f in RATIO_BAND)
         if not lo <= ratio <= hi:

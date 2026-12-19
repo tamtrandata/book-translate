@@ -65,6 +65,16 @@ def unavailable_reason(src: str | None = None) -> str | None:
     return None
 
 
+def unavailable_for_pair(src: str, dst: str) -> str | None:
+    """Why figure text cannot be translated for this pair: host support, source OCR language, or target font."""
+    from .languages import ocr_source_reason, ocr_target_reason
+
+    reason = unavailable_reason()
+    if reason:
+        return reason
+    return ocr_source_reason(src) or ocr_target_reason(dst)
+
+
 def read_lines(png: bytes, width: int, height: int, src: str) -> list[Line]:
     """The text lines Vision finds in a `width` x `height` PNG, each with its words and their boxes. Called in a `turn`."""
     reason = unavailable_reason(src)
