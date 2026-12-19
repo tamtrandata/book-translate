@@ -1,5 +1,5 @@
-"""Intent: the captain's approved answer on how translated pages are typeset (patched BabelDOC 0.8.2): Vietnamese in
-Crimson Pro at 1.2 line spacing, a short line's box widens right to the column edge before any shrinking, and no box
+"""Intent: how translated pages are typeset (patched BabelDOC 0.8.2): Vietnamese in Crimson Pro, each paragraph
+spaced like its source lines, a short line's box widens right to the column edge before any shrinking, and no box
 grows downwards. Real BabelDOC on page 23 of Alice (1916); run with: pytest -m e2e"""
 from importlib.metadata import version
 from pathlib import Path
@@ -70,11 +70,16 @@ def test_vietnamese_is_printed_in_crimson_pro(lines):
         assert "CrimsonPro" in next(l for l in lines if word in l[0])[1].replace(" ", "")
 
 
-def test_latin_lines_are_spaced_at_one_point_two(lines):
+def test_latin_lines_follow_the_source_line_pitch(lines):
     start = next(i for i, l in enumerate(lines) if "tự giải thích" in l[0] or "Alice đáp" in l[0])
     first, second = lines[start], lines[start + 1]
     assert first[2] == pytest.approx(SIZE, abs=0.1)
-    assert second[4] - first[4] == pytest.approx(1.2 * SIZE, abs=0.4)
+    with pymupdf.open(BOOK) as doc:
+        page = doc[22]
+        first_source = page.search_for('"I can\'t explain myself')[0]
+        next_source = page.search_for("you see—being so many")[0]
+    source_pitch = next_source.y0 - first_source.y0
+    assert second[4] - first[4] == pytest.approx(source_pitch, abs=0.4)
 
 
 def test_text_that_cannot_fit_shrinks_inside_the_column_and_does_not_grow_downwards(lines):

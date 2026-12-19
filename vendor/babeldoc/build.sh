@@ -21,7 +21,10 @@ US=$(printf '\037')
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$src=/babeldoc${US}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo${US}--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
-(cd "$src" && uvx --from maturin==1.15.0 maturin build --release --locked --strip -o "$work/dist")
+# rustc's strip leaves the macOS string table 4-byte aligned, which dyld rejects as "mis-aligned LINKEDIT string pool";
+# Cargo's release profile strips debuginfo by default, so keep stripping off and skip maturin's --strip.
+export CARGO_PROFILE_RELEASE_STRIP=none
+(cd "$src" && uvx --from maturin==1.15.0 maturin build --release --locked -o "$work/dist")
 
 cp "$work"/dist/*.whl "$here/"
 shasum -a 256 "$here"/*.whl

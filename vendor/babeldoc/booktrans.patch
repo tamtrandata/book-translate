@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..8dd27c6 100644
+index b6e1877..70fc9b1 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.1"
++version = "0.8.2+booktrans.2"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -41,10 +41,144 @@ index f2689ef..91ea819 100644
      /// Immutable data for the Type0 / Identity-H PDF writer. Ownership and
      /// mapper lifetime remain with the caller of the writer.
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
-index ccabbc6..6ed6083 100644
+index ccabbc6..8eec088 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
 +++ b/rust/pipeline_stages/src/stages/typesetting.rs
-@@ -1409,8 +1409,19 @@ impl Typesetting {
+@@ -1009,6 +1009,85 @@ struct PreparedParagraphUnits {
+     fallback_source_content: Vec<AddDebugInformationParagraphContent>,
+     missing_style_skipped: bool,
+     is_non_retryable: bool,
++    source_line_pitch: Option<f64>,
++}
++
++/// Distance between two consecutive source text lines of the paragraph, in points, or None
++/// when the paragraph does not show at least two lines. Reading the pitch from the source
++/// keeps the translated block's line spacing like the original page instead of one constant ratio.
++fn measure_source_line_pitch(
++    p: &AddDebugInformationParagraph,
++    styles: &StylePool,
++) -> Option<f64> {
++    // Translation moves the source lines into source_content(); content() then holds only the
++    // translation. Fall back to content() for paragraphs that never went through translation.
++    let source = if p
++        .source_content()
++        .iter()
++        .any(|c| matches!(c, AddDebugInformationParagraphContent::StyledSourceText { .. }))
++    {
++        p.source_content()
++    } else {
++        p.content()
++    };
++    let mut points: Vec<(f64, f64)> = Vec::new();
++    for comp in source {
++        if let AddDebugInformationParagraphContent::StyledSourceText { value } = comp {
++            for ch in value.characters() {
++                let size = styles.get(*ch.style()).font_size.unwrap_or(0.0);
++                if size <= 0.0 {
++                    continue;
++                }
++                let b = ch.bounding_box();
++                points.push(((b.y + b.y2) * 0.5, size));
++            }
++        }
++    }
++    if points.len() < 2 {
++        return None;
++    }
++    let mut sizes: Vec<f64> = points.iter().map(|(_, size)| *size).collect();
++    sizes.sort_by(f64::total_cmp);
++    let median_size = sizes[sizes.len() / 2];
++    if median_size <= 0.0 {
++        return None;
++    }
++    points.sort_by(|a, b| a.0.total_cmp(&b.0));
++    let threshold = 0.6 * median_size;
++    let mut line_centers: Vec<f64> = Vec::new();
++    let mut sum = 0.0;
++    let mut count = 0usize;
++    for (center, _) in points {
++        if count == 0 || (center - sum / count as f64).abs() <= threshold {
++            sum += center;
++            count += 1;
++        } else {
++            line_centers.push(sum / count as f64);
++            sum = center;
++            count = 1;
++        }
++    }
++    if count > 0 {
++        line_centers.push(sum / count as f64);
++    }
++    if line_centers.len() < 2 {
++        return None;
++    }
++    let mut steps: Vec<f64> = line_centers
++        .windows(2)
++        .map(|w| w[1] - w[0])
++        .filter(|d| *d > 0.0)
++        .collect();
++    if steps.is_empty() {
++        return None;
++    }
++    steps.sort_by(f64::total_cmp);
++    let pitch = steps[steps.len() / 2];
++    if pitch < median_size * 0.8 || pitch > median_size * 4.0 {
++        None
++    } else {
++        Some(pitch)
++    }
+ }
+ 
+ impl Typesetting {
+@@ -1152,6 +1231,7 @@ impl Typesetting {
+             ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
+             ParagraphOrigin::ContentFilterHint { .. } => true,
+         };
++        let source_line_pitch = measure_source_line_pitch(p, styles);
+         let mut out = Vec::new();
+         let mut missing_style_skipped = false;
+         for comp in p.content() {
+@@ -1204,6 +1284,7 @@ impl Typesetting {
+             fallback_source_content,
+             missing_style_skipped,
+             is_non_retryable,
++            source_line_pitch,
+         })
+     }
+ 
+@@ -1213,6 +1294,7 @@ impl Typesetting {
+         b: &BoundingBox,
+         scale: f64,
+         line_skip: f64,
++        source_line_pitch: Option<f64>,
+         first_line_indent: bool,
+         english: bool,
+     ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
+@@ -1315,9 +1397,12 @@ impl Typesetting {
+                     .copied()
+                     .fold(f64::NEG_INFINITY, f64::max);
+                 let modeh = mode(&line_heights)?;
+-                y -= (dominant * scale * line_skip)
+-                    .max(modeh * line_skip)
+-                    .max(maxh * 1.05);
++                y -= match source_line_pitch {
++                    Some(pitch) => pitch.max(maxh * 1.05),
++                    None => (dominant * scale * line_skip)
++                        .max(modeh * line_skip)
++                        .max(maxh * 1.05),
++                };
+                 line_height = 0.;
+                 line_heights.clear();
+                 if y < by {
+@@ -1401,6 +1486,7 @@ impl Typesetting {
+         units: &mut [TypesettingUnit],
+         initial: f64,
+         english: bool,
++        source_line_pitch: Option<f64>,
+         apply: bool,
+         expanded_box: &mut bool,
+         ever_failed_render: &mut bool,
+@@ -1409,11 +1495,22 @@ impl Typesetting {
              return Ok((initial, Vec::new(), false));
          };
          let mut scale = initial;
@@ -65,8 +199,12 @@ index ccabbc6..6ed6083 100644
 +        };
          while scale >= 0.1 {
              if let Ok((placed, fit)) =
-                 self.layout(units, &b, scale, skip, first_line_indent, english)
-@@ -1460,33 +1471,20 @@ impl Typesetting {
+-                self.layout(units, &b, scale, skip, first_line_indent, english)
++                self.layout(units, &b, scale, skip, source_line_pitch, first_line_indent, english)
+             {
+                 if fit {
+                     let mut failed = false;
+@@ -1460,33 +1557,20 @@ impl Typesetting {
              if is_non_retryable {
                  return Ok((scale, Vec::new(), false));
              }
@@ -111,3 +249,43 @@ index ccabbc6..6ed6083 100644
          }
          if english {
              // Retry non-English wrapping from the locally expanded trial box without
+@@ -1501,6 +1585,7 @@ impl Typesetting {
+                 units,
+                 initial,
+                 false,
++                source_line_pitch,
+                 apply,
+                 expanded_box,
+                 ever_failed_render,
+@@ -1574,6 +1659,7 @@ impl Typesetting {
+             &mut prepared.units,
+             initial,
+             true,
++            prepared.source_line_pitch,
+             true,
+             &mut expanded_box,
+             &mut ever_failed_render,
+@@ -1665,6 +1751,7 @@ impl Typesetting {
+             &mut units,
+             initial_scale,
+             true,
++            None,
+             true,
+             &mut expanded_box,
+             &mut ever_failed_render,
+@@ -1726,6 +1813,7 @@ impl Typesetting {
+                             &mut prepared.units,
+                             1.,
+                             true,
++                            prepared.source_line_pitch,
+                             false,
+                             &mut dummy_expanded,
+                             &mut dummy_failed,
+@@ -1785,6 +1873,7 @@ impl Typesetting {
+                             &mut units,
+                             1.,
+                             true,
++                            None,
+                             false,
+                             &mut dummy_expanded,
+                             &mut dummy_failed,
