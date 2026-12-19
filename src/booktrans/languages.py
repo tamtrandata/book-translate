@@ -141,7 +141,8 @@ OCR_SOURCE_CODES = ("en", "zh", "ja")
 # CJK targets open only after one printed page proved the font and shaping work.
 PRINT_CHECKED_TARGETS = frozenset({"zh", "ja", "ko"})
 
-GENERAL_CHECK_NOTE = "Kiểm tra câu sót dùng luật chung, chưa có luật riêng cho cặp này; cặp mới chưa đo tỉ lệ độ dài."
+GENERAL_CHECK_NOTE = "Kiểm tra câu sót dùng luật chung, chưa có luật riêng cho cặp này."
+NO_RATIO_NOTE = "Cặp này chưa đo tỉ lệ độ dài."
 
 
 def _fold(text: str) -> str:
@@ -151,6 +152,14 @@ def _fold(text: str) -> str:
     s = s.replace("đ", "d")
     s = re.sub(r"\s+", " ", s).strip(" .,;:!?\"'()[]{}")
     s = re.sub(r"^tieng\s+", "", s)
+    return s
+
+
+def _exact(text: str) -> str:
+    """Like _fold but keeps Vietnamese diacritics, so «Hán» and «Hàn» stay distinct."""
+    s = unicodedata.normalize("NFC", text.strip().lower())
+    s = re.sub(r"\s+", " ", s).strip(" .,;:!?\"'()[]{}")
+    s = re.sub(r"^tiếng\s+", "", s)
     return s
 
 
@@ -164,7 +173,18 @@ def _name_index() -> dict[str, set[str]]:
     return index
 
 
+def _exact_name_index() -> dict[str, set[str]]:
+    index: dict[str, set[str]] = {}
+    for code, lang in LANGUAGES.items():
+        for name in (code, lang.vi, lang.en, *_ALIASES.get(code, ())):
+            key = _exact(name)
+            if key:
+                index.setdefault(key, set()).add(code)
+    return index
+
+
 _INDEX = _name_index()
+_EXACT_INDEX = _exact_name_index()
 
 
 @dataclass(frozen=True)
@@ -199,17 +219,18 @@ def resolve_language(text: str) -> str | None:
     raw = text.strip()
     if not raw:
         return None
+    exact_matches = _EXACT_INDEX.get(_exact(raw), set())
+    if len(exact_matches) == 1:
+        return next(iter(exact_matches))
+    if len(exact_matches) > 1:
+        return None
     key = _fold(raw)
     if len(key) == 2 and key in LANGUAGES and key == raw.strip().lower():
         return key
     matches = _INDEX.get(key, set())
     if len(matches) == 1:
         return next(iter(matches))
-    if len(matches) > 1:
-        # Prefer an exact code match over a name shared by two entries.
-        if key in LANGUAGES:
-            return key
-        return sorted(matches)[0]
+    # A folded key shared by two entries (for example unaccented «han») is refused, not guessed.
     return None
 
 
@@ -327,6 +348,8 @@ def check_pair(pair: Pair) -> PairCheck:
     if str(pair) in QUICK_PAIRS:
         return PairCheck(pair, "ok", ())
     notes = [GENERAL_CHECK_NOTE]
+    if not pair.has_expected_ratio:
+        notes.append(NO_RATIO_NOTE)
     source_reason = ocr_source_reason(pair.src)
     if source_reason:
         notes.append(source_reason)

@@ -22,8 +22,9 @@ def test_catalog_contains_exactly_the_five_supported_groups():
     ("en", "en"), ("EN", "en"), ("Anh", "en"), ("tiếng Anh", "en"), ("English", "en"), ("England", None),
     ("Pháp", "fr"), ("phap", "fr"), ("French", "fr"), ("Tiếng Pháp", "fr"),
     ("Trung", "zh"), ("Trung Quốc", "zh"), ("Chinese", "zh"), ("zh", "zh"),
+    ("Hán", "zh"), ("tiếng Hán", "zh"),
     ("Nhật", "ja"), ("Nhật Bản", "ja"), ("Japanese", "ja"),
-    ("Hàn", "ko"), ("Hàn Quốc", "ko"), ("Korean", "ko"),
+    ("Hàn", "ko"), ("Hàn Quốc", "ko"), ("tiếng Hàn", "ko"), ("Korean", "ko"),
     ("Việt", "vi"), ("tiếng Việt", "vi"), ("Viet Nam", "vi"), ("vietnamese", "vi"),
     ("Tây Ban Nha", "es"), ("español", None),
 ])
@@ -34,10 +35,19 @@ def test_typed_language_resolves_by_code_vietnamese_name_or_english_name(typed, 
 def test_unknown_language_suggests_a_close_catalog_name():
     assert resolve_language("ar") is None
     assert resolve_language("Klingon") is None
-    pair = None
     with pytest.raises(ValueError) as exc:
-        pair = resolve_pair("frnch", "Việt")
-    assert pair is None and "chưa có trong danh mục" in str(exc.value) and "Pháp (fr)" in str(exc.value)
+        resolve_pair("frnch", "Việt")
+    assert "chưa có trong danh mục" in str(exc.value) and "Pháp (fr)" in str(exc.value)
+
+
+def test_accented_han_and_han_resolve_distinctly_and_unaccented_tie_is_refused():
+    assert resolve_language("Hán") == "zh" and resolve_pair("Hán", "Việt") == Pair("zh", "vi")
+    assert resolve_language("Hàn") == "ko" and resolve_pair("Hàn", "Việt") == Pair("ko", "vi")
+    assert resolve_language("HAN") is None
+    with pytest.raises(ValueError) as exc:
+        resolve_pair("han", "vi")
+    message = str(exc.value)
+    assert "chưa có trong danh mục" in message and "Hàn (ko)" in message and "Trung (zh)" in message
 
 
 def test_resolve_pair_accepts_names_and_codes_and_refuses_the_same_language():
@@ -65,7 +75,11 @@ def test_the_old_three_pairs_remain_ok_and_new_open_pairs_are_limited():
         assert chk.status == "ok" and chk.reasons == ()
     fr = check_pair(parse_pair("fr-vi"))
     assert fr.status == "limited"
-    assert languages.GENERAL_CHECK_NOTE in fr.reasons and ocr_source_reason("fr") in fr.reasons
+    assert (languages.GENERAL_CHECK_NOTE in fr.reasons and languages.NO_RATIO_NOTE in fr.reasons
+            and ocr_source_reason("fr") in fr.reasons)
+    vi_en = check_pair(parse_pair("vi-en"))
+    assert vi_en.status == "limited" and languages.GENERAL_CHECK_NOTE in vi_en.reasons
+    assert not any("chưa đo tỉ lệ" in note for note in vi_en.reasons)
     en_zh = check_pair(parse_pair("en-zh"))
     assert en_zh.status == "limited" and ocr_target_reason("zh") in en_zh.reasons
     assert check_pair(parse_pair("en-ko")).status == "limited"

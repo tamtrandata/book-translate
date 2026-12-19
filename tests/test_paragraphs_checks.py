@@ -94,6 +94,24 @@ def test_a_new_latin_pair_has_no_length_warning_and_keeps_number_checks():
     assert any(i.kind == "numbers" for i in lost)
 
 
+def test_vietnamese_left_in_english_output_is_flagged():
+    vi_en = parse_pair("vi-en")
+    source = "Alice bắt đầu thấy rất chán khi phải ngồi bên chị trên bờ sông."
+    left = check(source, "Alice began to feel very tired. Cô ấy ngồi bên chị trên bờ sông.", vi_en)
+    assert any(i.kind == "untranslated" for i in left)
+    clean = check(source, "Alice began to feel very tired of sitting by her sister on the bank.", vi_en)
+    assert not any(i.kind == "untranslated" for i in clean)
+
+
+def test_english_left_in_french_output_is_flagged():
+    en_fr = parse_pair("en-fr")
+    source = "The rabbit was late and she was very upset."
+    left = check(source, "Le lapin était en retard. " + source, en_fr)
+    assert any(i.kind == "untranslated" for i in left)
+    clean = check(source, "Le lapin était en retard et elle était très contrariée.", en_fr)
+    assert not any(i.kind == "untranslated" for i in clean)
+
+
 def test_a_korean_sentence_left_in_vietnamese_output_is_flagged():
     ko_vi = parse_pair("ko-vi")
     translated = "Hôm nay trời đẹp. 안녕하세요 여러분 오늘은 좋은 날입니다."

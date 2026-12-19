@@ -54,9 +54,9 @@ ISO code, choose a full translation or bilingual pages (print edition, or two pa
 model, read the quote against the ceiling for the whole book, and start. The language catalog holds only Vietnamese,
 Latin-script languages, Chinese (Han), Japanese and Korean; anything else is refused before a book is saved or a model
 is called. The original pairs Anh → Việt, Trung → Việt and Nhật → Việt stay one-click choices. Any other allowed pair
-opens as limited: the general checks and no expected length ratio; a Chinese, Japanese or Korean target opens only
-after its one-page print check. The command line `--pair` takes the same names and codes, for example `--pair fr-vi`
-or `--pair Pháp-Việt`. The page
+opens as limited with the general checks; the length-ratio warning runs only for pairs with a stored ratio (such as
+Việt → Anh), and a Chinese, Japanese or Korean target opens only after its one-page print check. The command line
+`--pair` takes the same names and codes, for example `--pair fr-vi` or `--pair Pháp-Việt`. The page
 shows progress with pause ("Tạm dừng") and stop ("Dừng hẳn") buttons, compares 2-4 models on a few pages, edits the names, terms and forms of address
 table, and enters API keys (stored outside the project, never shown again) with a Test button per provider.
 The review screen puts the original page beside the translated page, marks the paragraphs the checks flagged,

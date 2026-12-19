@@ -61,6 +61,15 @@ def _sentence_untranslated(sentence: str, pair: Pair) -> bool:
     dst = LANGUAGES.get(pair.dst)
     if src is None or dst is None:
         return False
+    words = re.findall(r"[^\W\d_]+", sentence)
+    # The original English rules still apply to every other Latin-direction pair they used to cover.
+    if len(words) >= 5:
+        if pair.src == "en" and pair.dst != "en":
+            hits = sum(1 for w in words if w.lower() in EN_STOPWORDS)
+            if hits >= 3 and hits / len(words) >= 0.25 and not (pair.dst == "vi" and VI_DIACRITICS.search(sentence)):
+                return True
+        if pair.dst == "en" and (VI_DIACRITICS.search(sentence) or cjk >= 4):
+            return True
     src_group, dst_group = src.group, dst.group
     # New pairs have no tuned per-language rule: only a different script can prove a sentence was left over.
     if src_group in ("vi", "latin"):
