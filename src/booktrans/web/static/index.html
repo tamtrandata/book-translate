@@ -552,6 +552,7 @@ function vTranslate(){
   }},"Xem báo giá");
   // -- Bản thử: dịch N trang đầu rồi chờ chủ sách xem và chấp nhận mới mở dịch toàn bộ --
   const sm = b.sample || {status:"none",done:false,valid:false,accepted:false,pages:null,cost_usd:0,flagged:0,pdf:false,rev:0,reason:""};
+  const sampleLocked = b.sample_locked ?? (!b.translated && !sm.accepted);
   const sampleOut = el("div"); const sampleCard = el("div",{class:"card"});
   const sampleBusy = !!(b.job && (active(b.job) || b.job.state==="paused"));
   const samplePages = el("input",{type:"number",min:1,max:b.pages,step:1,value:sm.pages||Math.min(5,b.pages),style:"width:80px","aria-label":"Số trang mẫu"});
@@ -586,7 +587,7 @@ function vTranslate(){
     if (sm.valid && !sm.accepted) btns.push(acceptSampleBtn);
     if (btns.length) sampleRows.push(el("div",{class:"row"},btns));
   }
-  if (!sm.accepted && sm.reason) sampleRows.push(el("p",{class:"muted"},sm.reason));
+  if (sampleLocked && sm.reason) sampleRows.push(el("p",{class:"muted"},sm.reason));
   if (sm.accepted && sm.pages===b.pages) sampleRows.push(el("p",{class:"muted"},"Bản thử là cả cuốn này, nên bước dịch toàn bộ chỉ dựng và xuất lại mà không gửi thêm yêu cầu nào tới nhà cung cấp."));
   if (sm.accepted && sm.pages!==b.pages) sampleRows.push(el("p",{class:"muted"},"Các đoạn đã dịch trong bản thử đã nằm trong bộ nhớ đệm của cuốn, nên dịch toàn bộ không trả tiền lại cho chúng (tối đa một câu vắt qua trang "+sm.pages+"/"+(sm.pages+1)+" có thể dịch lại)."));
   sampleCard.append(el("h2",{},"Bản thử trước khi dịch toàn bộ"),
@@ -594,11 +595,11 @@ function vTranslate(){
     b.pages<5?el("p",{class:"muted"},`Sách chỉ có ${b.pages} trang (dưới 5 trang), nên bản thử là cả cuốn.`):null,
     el("div",{class:"row"},el("label",{},"Số trang mẫu: ",samplePages),runSample),
     ...sampleRows, sampleOut, el("div",{id:"job-sample"}));
-  const go = el("button",{class:"btn primary",disabled:!b.prepared || sampleBusy || (!b.translated && !sm.accepted),onclick:async()=>{
+  const go = el("button",{class:"btn primary",disabled:!b.prepared || sampleBusy || sampleLocked,onclick:async()=>{
     const shown = {ocr:ocrBox.checked};
     try{ await S.saving[b.id]; const j = await api("POST",`books/${b.id}/translate`,shown); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ if (!otherChoice(e)) quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
-  const lockNote = (!b.translated && !sm.accepted) ? el("p",{class:"muted"},"Chưa mở dịch toàn bộ: "+(sm.reason||"hãy dịch mẫu rồi bấm Chấp nhận bản thử trước.")) : null;
+  const lockNote = sampleLocked ? el("p",{class:"muted"},"Chưa mở dịch toàn bộ: "+(sm.reason||"hãy dịch mẫu rồi bấm Chấp nhận bản thử trước.")) : null;
   const reading = !!(b.job && (active(b.job) || b.job.state==="paused"));
   const reread = !b.prepared && !reading ? el("div",{class:"card"},msg("Sách chưa đọc xong."),
     el("button",{class:"btn",onclick:async()=>{ try{ await api("POST",`books/${b.id}/prepare`,{}); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ quoteBox.replaceChildren(msg(e.message,"bad")); }}},"Đọc lại sách")) : null;

@@ -80,14 +80,17 @@ def pdf_fingerprint(book: bk.Book) -> str:
     return bk.fingerprint(book.pdf)
 
 
-def glossary_digest(book: bk.Book) -> str | None:
-    if not book.glossary_file.exists():
-        return None
-    glossary = Glossary.load(book.glossary_file)
-    if not glossary.approved:
+def _glossary_digest(glossary: Glossary | None) -> str | None:
+    if glossary is None or not glossary.approved:
         return None
     payload = json.dumps([asdict(e) for e in glossary.entries], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def glossary_digest(book: bk.Book) -> str | None:
+    if not book.glossary_file.exists():
+        return None
+    return _glossary_digest(Glossary.load(book.glossary_file))
 
 
 def model_identity(spec: str) -> str:
@@ -97,15 +100,22 @@ def model_identity(spec: str) -> str:
     return f"{name}:{model}" if model else str(spec)
 
 
-def fingerprint(book: bk.Book, settings: dict, pages: int) -> str:
+_CURRENT_GLOSSARY = object()
+
+
+def fingerprint(book: bk.Book, settings: dict, pages: int, glossary=_CURRENT_GLOSSARY) -> str:
     """What must stay the same for an accepted sample to keep its word: model, language pair, genre,
-    OCR, the approved glossary's content, the PDF and the sample size."""
+    OCR, the approved glossary's content, the PDF and the sample size.
+
+    A sample run passes the glossary snapshot it translated with, so approving or editing the glossary
+    while the run is in flight cannot stamp the result with a glossary it never used.
+    """
     payload = {
         "model": model_identity(settings.get("model", "")),
         "pair": str(book.pair),
         "genre": settings.get("genre"),
         "ocr": bool(settings.get("ocr")),
-        "glossary": glossary_digest(book),
+        "glossary": glossary_digest(book) if glossary is _CURRENT_GLOSSARY else _glossary_digest(glossary),
         "pdf": pdf_fingerprint(book),
         "pages": int(pages),
     }
@@ -115,6 +125,12 @@ def fingerprint(book: bk.Book, settings: dict, pages: int) -> str:
 
 def _state_path(book: bk.Book) -> Path:
     return work_dir(book) / STATE_FILE
+
+
+def has_record(book: bk.Book) -> bool:
+    """Whether the book has a sample state file, corrupt included; only a book with no record at all
+    keeps the old exemption for books translated before the sample flow existed."""
+    return _state_path(book).exists()
 
 
 def read_state(book: bk.Book) -> dict | None:
@@ -160,9 +176,10 @@ def status(book: bk.Book, settings: dict, out: Path) -> dict:
                 "cost_usd": 0.0, "flagged": 0, "pdf": has_pdf, "rev": rev, "reason": reason}
     pages = state.get("pages") if isinstance(state.get("pages"), int) and not isinstance(state.get("pages"), bool) else None
     done = bool(state.get("done")) and state.get("status") == "done"
-    valid = done and pages is not None and state.get("fingerprint") == fingerprint(book, settings, pages)
+    current = fingerprint(book, settings, pages) if pages is not None else None
+    valid = done and pages is not None and state.get("fingerprint") == current
     accepted = (valid and bool(state.get("accepted"))
-                and state.get("accepted_fingerprint") == fingerprint(book, settings, pages)
+                and state.get("accepted_fingerprint") == state.get("fingerprint")
                 and has_pdf)
     st = state.get("status") if isinstance(state.get("status"), str) else "none"
     if accepted:
@@ -193,9 +210,8 @@ def accept(book: bk.Book, settings: dict, out: Path) -> dict:
         raise CannotAccept("Cài đặt đã đổi kể từ bản thử. Hãy dịch mẫu lại rồi chấp nhận.")
     if not current["pdf"]:
         raise CannotAccept("Thiếu PDF bản thử. Hãy dịch mẫu lại rồi chấp nhận.")
-    pages = state["pages"]
-    fp = fingerprint(book, settings, pages)
-    state.update(accepted=True, accepted_fingerprint=fp, accepted_at=time.strftime("%Y-%m-%d %H:%M"))
+    state.update(accepted=True, accepted_fingerprint=state["fingerprint"],
+                 accepted_at=time.strftime("%Y-%m-%d %H:%M"))
     write_state(book, state)
     return status(book, settings, out)
 
@@ -256,6 +272,7 @@ def run(book: bk.Book, engine, settings: dict, pages: int, provider: Provider, g
     work = work_dir(book)
     work.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
+    fp = fingerprint(book, settings, pages, glossary=glossary)
     base = {"pages": pages, "done": False, "accepted": False,
             "started_at": time.strftime("%Y-%m-%d %H:%M")}
     write_state(book, {**base, "status": "running"})
@@ -310,7 +327,7 @@ def run(book: bk.Book, engine, settings: dict, pages: int, provider: Provider, g
             log.step(None)
         flagged = len([f for f in result.flags if not figs.is_label_key(f.source)])
         state = {**base, "status": "done", "done": True,
-                 "fingerprint": fingerprint(book, settings, pages),
+                 "fingerprint": fp,
                  "model": model_identity(settings.get("model", "")),
                  "cost_usd": result.cost_usd, "spent_usd": result.book_cost_usd,
                  "requests": result.requests, "cache_hits": result.cache_hits,

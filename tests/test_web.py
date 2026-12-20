@@ -434,7 +434,11 @@ def test_an_unapproved_glossary_blocks_quote_sample_and_translation_until_approv
     assert web.call("POST", f"books/{book}/quote").status_code == 409
     r = web.call("POST", f"books/{book}/sample", {})
     assert r.status_code == 409 and "chờ duyệt" in r.json()["error"]
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    seed_accepted_sample(web, book)
+    job = web.ok("POST", f"books/{book}/translate")
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "error" and "chờ duyệt" in done["message"]
     assert standin.chat_requests() == []
     web.ok("PUT", f"books/{book}/glossary", {"approved": True, "entries": [
         {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"},

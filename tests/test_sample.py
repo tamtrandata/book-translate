@@ -8,9 +8,11 @@ import json
 import pymupdf
 import pytest
 
-from booktrans import languages, sample
+from booktrans import languages, sample, vision
+from standin import pseudo_vi
 from test_web import book, pdf, translate, web  # noqa: F401  (fixtures)
 from test_pause import held, restart, state_of, until  # noqa: F401  (fixtures)
+from test_figures import chart_book, chart_reader
 from webfixtures import FakeEngine, make_pdf, sample_and_accept, seed_accepted_sample
 
 
@@ -32,6 +34,12 @@ def sample_job(web, book, pages=None):
 def six_page_pdf(tmp_path):
     return make_pdf(tmp_path / "six.pdf", [[f"Lesson {n}. This is a paragraph on page {n} of the sample book."]
                                             for n in range(1, 7)])
+
+
+@pytest.fixture
+def ocr_reader(monkeypatch):
+    monkeypatch.setattr(vision, "read_lines", chart_reader)
+    monkeypatch.setattr(vision, "unavailable_reason", lambda src=None: None)
 
 
 # -- the sample itself --------------------------------------------------------------------------------
@@ -133,6 +141,67 @@ def test_the_sample_review_edits_and_rebuilds_only_inside_the_sample(web, book):
     assert not (entry.out / "alice.vi.pdf").exists() and not (entry.book.work / "translations.json").exists()
 
 
+def test_the_sample_reads_edits_rebuilds_and_reuses_figure_labels(web, tmp_path, standin, ocr_reader):
+    b = open_book(web, chart_book(tmp_path / "visits.pdf"))
+    entry = web.server.app.library.get(b)
+    web.ok("PUT", f"books/{b}/settings", {"ocr": True, "mode": "full", "max_usd": 5})
+    job = sample_job(web, b)
+    assert job["state"] == "done", job
+    assert (job["result"]["pages"], job["result"]["whole_book"], job["result"]["requests"]) == (1, True, 2)
+
+    work = sample.work_dir(entry.book)
+    assert (work / "ocr.json").exists()
+    labels = json.loads((work / "figure-translations.json").read_text())["labels"]
+    assert len(labels) == 2
+    sample_pdf = sample.pdf_path(entry.book, sample.out_dir(entry.dir))
+    with pymupdf.open(sample_pdf) as d:
+        printed = " ".join(" ".join(p.get_text().split()) for p in d)
+    assert pseudo_vi("Members") in printed
+    assert not (entry.book.work / "ocr.json").exists()
+    assert not (entry.book.work / "translations.json").exists()
+    assert not (entry.out / "visits.vi.pdf").exists()
+
+    page = web.ok("GET", f"books/{b}/sample/review/1")
+    by_source = {label["source"]: label for label in page["labels"]}
+    assert set(by_source) == {"Members", "Library visits by month"}
+    members = by_source["Members"]
+    assert members["translation"] == pseudo_vi("Members")
+    web.ok("PUT", f"books/{b}/paragraph", {"source": members["key"], "translation": "Hội viên"})
+    edited = {label["source"]: label for label in web.ok("GET", f"books/{b}/sample/review/1")["labels"]}
+    assert edited["Members"]["translation"] == "Hội viên" and edited["Members"]["edited"]
+
+    rebuilt = web.ok("POST", f"books/{b}/sample/rebuild", {"page": 1})
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{rebuilt['id']}")["state"] == "done"
+    with pymupdf.open(sample_pdf) as d:
+        changed = " ".join(" ".join(p.get_text().split()) for p in d)
+    assert "Hội viên" in changed and pseudo_vi("Members") not in changed
+
+    web.ok("POST", f"books/{b}/sample/accept", {})
+    sent = len(standin.chat_requests())
+    full = web.ok("POST", f"books/{b}/translate")
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{full['id']}")
+    assert done["state"] == "done", done
+    assert (done["result"]["requests"], done["result"]["cache_hits"]) == (0, 2)
+    assert len(standin.chat_requests()) == sent
+    with pymupdf.open(entry.out / "visits.vi.pdf") as d:
+        exported = " ".join(" ".join(p.get_text().split()) for p in d)
+    assert "Hội viên" in exported
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved-on", "saved-off"])
+def test_a_sample_asked_for_with_the_other_ocr_choice_does_nothing(web, book, standin, ocr_reader, saved):
+    web.ok("PUT", f"books/{book}/settings", {"ocr": saved})
+    r = web.call("POST", f"books/{book}/sample", {"ocr": not saved})
+    web.server.app.jobs.wait_idle()
+    assert r.status_code == 412, r.text
+    assert not standin.chat_requests()
+    entry = web.server.app.library.get(book)
+    assert not (entry.book.work / "ocr.json").exists()
+    assert not (sample.work_dir(entry.book) / "ocr.json").exists()
+
+
 # -- the gate -----------------------------------------------------------------------------------------
 
 def test_full_translation_is_locked_until_the_sample_is_explicitly_accepted(web, book, standin):
@@ -199,6 +268,28 @@ def test_changing_any_input_that_changes_the_sample_invalidates_the_acceptance(w
     st = web.ok("GET", f"books/{book}")["sample"]
     assert not st["valid"] and not st["accepted"]
     assert web.call("POST", f"books/{book}/translate").status_code == 409
+
+
+def test_a_glossary_change_during_the_sample_run_invalidates_it(web, tmp_path, held):
+    b = open_book(web, six_page_pdf(tmp_path))
+    entry = web.server.app.library.get(b)
+    first = [{"kind": "name", "source": "Alice", "target": "Alice"}]
+    web.ok("PUT", f"books/{b}/glossary", {"approved": True, "entries": first})
+    web.ok("PUT", f"books/{b}/settings", {"max_usd": 5})
+    old_fp = sample.fingerprint(entry.book, dict(entry.meta["settings"]), 5)
+    job = web.ok("POST", f"books/{b}/sample", {})["id"]
+    until(lambda: held.arrived >= 1, "a sample request in flight")
+    web.ok("PUT", f"books/{b}/glossary", {"approved": True, "entries": first + [
+        {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"}]})
+    held.open()
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job}")["state"] == "done"
+    state = sample.read_state(entry.book)
+    assert state["fingerprint"] == old_fp
+    st = web.ok("GET", f"books/{b}")["sample"]
+    assert st["done"] and not st["valid"] and not st["accepted"]
+    assert web.call("POST", f"books/{b}/translate").status_code == 409
+    assert web.call("POST", f"books/{b}/sample/accept", {}).status_code == 409
 
 
 def test_the_sample_fingerprint_covers_every_input_that_matters(web, book):
@@ -308,10 +399,34 @@ def test_an_already_translated_book_is_not_gated(web, book):
     entry.out.mkdir(parents=True, exist_ok=True)
     entry.book.mono_path(entry.out).write_bytes(entry.book.pdf.read_bytes())
     (entry.book.work / "translations.json").write_text("{}")
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is False
+    data = web.ok("GET", f"books/{book}")
+    assert data["sample"]["accepted"] is False and data["sample_locked"] is False
     job = web.ok("POST", f"books/{book}/translate")
     web.server.app.jobs.wait_idle()
     assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+
+
+def test_a_translated_book_with_a_sample_record_still_needs_a_current_accepted_sample(web, book):
+    entry = web.server.app.library.get(book)
+    entry.out.mkdir(parents=True, exist_ok=True)
+    entry.book.mono_path(entry.out).write_bytes(entry.book.pdf.read_bytes())
+    (entry.book.work / "translations.json").write_text("{}")
+    seed_accepted_sample(web, book)
+    web.ok("PUT", f"books/{book}/settings", {"model": "deepseek:deepseek-v4-pro"})
+    data = web.ok("GET", f"books/{book}")
+    assert not data["sample"]["accepted"] and data["sample_locked"] is True
+    assert web.call("POST", f"books/{book}/translate").status_code == 409
+
+    seed_accepted_sample(web, book)
+    data = web.ok("GET", f"books/{book}")
+    assert data["sample"]["accepted"] and data["sample_locked"] is False
+    job = web.ok("POST", f"books/{book}/translate")
+    web.server.app.jobs.wait_idle()
+    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
+
+    (sample.work_dir(entry.book) / sample.STATE_FILE).write_text("{bad")
+    assert web.ok("GET", f"books/{book}")["sample_locked"] is True
+    assert web.call("POST", f"books/{book}/translate").status_code == 409
 
 
 def test_a_paused_run_resumes_after_a_restart_even_when_the_sample_setting_changed(web, book, held, restart):
