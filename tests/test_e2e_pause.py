@@ -15,6 +15,8 @@ import httpx
 import pymupdf
 import pytest
 
+from booktrans import book as bk
+from booktrans import sample
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
 
@@ -80,6 +82,17 @@ class Booktrans:
         return pid
 
 
+def seed_accepted_sample(entry) -> None:
+    """Marks one page as an already accepted sample so these BabelDOC tests start the full run directly."""
+    out = sample.out_dir(entry.dir)
+    out.mkdir(parents=True, exist_ok=True)
+    bk._slice(entry.book, "1", sample.pdf_path(entry.book, out))
+    fp = sample.fingerprint(entry.book, entry.meta["settings"], 1)
+    sample.write_state(entry.book, {
+        "pages": 1, "status": "done", "done": True, "accepted": True,
+        "fingerprint": fp, "accepted_fingerprint": fp, "cost_usd": 0.0, "flagged": 0})
+
+
 @pytest.fixture
 def served(tmp_path, standin, monkeypatch):
     monkeypatch.setenv("BOOKTRANS_DEEPSEEK_URL", standin.url)
@@ -89,6 +102,7 @@ def served(tmp_path, standin, monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     client = Booktrans(server.url)
     client.open_book()
+    seed_accepted_sample(server.app.library.get(client.book))
     entry = server.app.library.get(client.book)
     yield client, entry
     server.app.close()
@@ -171,6 +185,8 @@ def test_a_server_that_exits_leaves_no_frozen_build_and_stays_paused(tmp_path, s
         until(up, "the server answers", seconds=30)
         client = Booktrans(url)
         client.open_book()
+        library = Library(tmp_path / "home" / "library")
+        seed_accepted_sample(library.get(client.book))
         work = tmp_path / "home" / "library" / client.book.split("~")[0] / "work"  # a book id is its folder name, ~, its generation
         if stage == "building":
             pid = client.freeze_the_build(client.start(), work)

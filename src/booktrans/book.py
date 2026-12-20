@@ -462,12 +462,12 @@ def page_numbers(pages: str | None, total: int) -> list[int]:
 
 
 @one_at_a_time
-def _slice(book: Book, pages: str) -> Path:
+def _slice(book: Book, pages: str, dest: Path | None = None) -> Path:
     """Original restricted to `pages`, so it lines up with a partial render."""
     import pymupdf
 
     with pymupdf.open(book.pdf) as src:
-        out = book.work / "original-slice.pdf"
+        out = dest or book.work / "original-slice.pdf"
         with pymupdf.open() as doc:
             for p in page_numbers(pages, len(src)):
                 doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
@@ -477,7 +477,8 @@ def _slice(book: Book, pages: str) -> Path:
 
 def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
                         broken: list[BrokenWord], glued: list[Gap], nudge_passes: int,
-                        dest: Path | None = None, figure_text: list[dict] | None = None) -> dict:
+                        dest: Path | None = None, figure_text: list[dict] | None = None,
+                        flags_file: Path | None = None) -> dict:
     """Measure the rendered book: text over text, drawn brackets over text, text cut off, words cut or glued at a line end, wide holes
     in a line, font shrink above 15%, source left behind.
 
@@ -485,8 +486,8 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
     paragraphs beyond it are listed for the owner, never silently accepted. `original` holds exactly the
     rendered pages (the page slice), so page numbers in the report count from the first rendered page.
     """
-    flags_file = book.work / "flags.json"
-    flags = json.loads(flags_file.read_text()) if flags_file.exists() else []
+    flags_path = flags_file or book.work / "flags.json"
+    flags = json.loads(flags_path.read_text()) if flags_path.exists() else []
     report = {
         "blanked_lone_letters": [f["source"] for f in flags if any(i["kind"] == "blanked" for i in f["issues"])],
         "overlaps": [vars(o) for o in find_overlaps(translated)],

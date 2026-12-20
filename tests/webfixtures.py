@@ -9,6 +9,8 @@ from __future__ import annotations
 import pymupdf
 
 from alice_text import P1, P2
+from booktrans import book as bk
+from booktrans import sample
 from booktrans.engine.base import LayoutEngine
 from booktrans.pdflock import one_at_a_time
 
@@ -50,6 +52,12 @@ def _blocks(pdf):
     with pymupdf.open(pdf) as doc:
         return [(number, tuple(b[:4]), " ".join(b[4].split()))
                 for number, page in enumerate(doc, 1) for b in page.get_text("blocks") if b[6] == 0]
+
+
+def _wanted(pages):
+    if pages is None:
+        return None
+    return {n for part in str(pages).split(",") for n in range(int(part.split("-")[0]), int(part.split("-")[-1]) + 1)}
 
 
 @one_at_a_time
@@ -95,4 +103,34 @@ class FakeEngine(LayoutEngine):
     def render(self, pdf, translations, out_pdf, work, pages=None, progress=None):
         _emit(progress, FakeEngine.render_stages)
         FakeEngine.renders.append(pages)
-        _draw(pdf, translations, out_pdf, None if pages is None else {int(pages)})
+        _draw(pdf, translations, out_pdf, _wanted(pages))
+
+
+def seed_accepted_sample(web, book):
+    """Marks one page as an already accepted sample without a model call or cache entry.
+
+    For tests of later flows (pause, stop, run log, several books at once) that need the gate open
+    and must see the full run send every paragraph; the sample's own flow is covered in test_sample.py.
+    """
+    entry = web.server.app.library.get(book)
+    pages = 1
+    out = sample.out_dir(entry.dir)
+    out.mkdir(parents=True, exist_ok=True)
+    bk._slice(entry.book, str(pages), sample.pdf_path(entry.book, out))
+    fp = sample.fingerprint(entry.book, entry.meta["settings"], pages)
+    sample.write_state(entry.book, {
+        "pages": pages, "status": "done", "done": True, "accepted": True,
+        "fingerprint": fp, "accepted_fingerprint": fp, "cost_usd": 0.0, "flagged": 0,
+    })
+
+
+def sample_and_accept(web, book, pages=None, accept=True):
+    """Runs the sample on the stand-in engine, asserts it finished cleanly, and optionally accepts it."""
+    body = {} if pages is None else {"pages": pages}
+    job = web.ok("POST", f"books/{book}/sample", body)
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "done", done
+    if accept:
+        web.ok("POST", f"books/{book}/sample/accept", {})
+    return done

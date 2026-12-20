@@ -14,7 +14,7 @@ import pytest
 from booktrans import secrets
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
-from webfixtures import FakeEngine, make_pdf, make_scan_pdf
+from webfixtures import FakeEngine, make_pdf, make_scan_pdf, seed_accepted_sample
 
 
 class Client:
@@ -71,6 +71,8 @@ def book(web, pdf):
 
 def translate(web, book, **settings):
     web.ok("PUT", f"books/{book}/settings", settings)
+    if not web.ok("GET", f"books/{book}")["sample"]["accepted"]:
+        seed_accepted_sample(web, book)
     job = web.ok("POST", f"books/{book}/translate")
     web.server.app.jobs.wait_idle()
     return web.ok("GET", f"jobs/{job['id']}")
@@ -325,10 +327,15 @@ def test_a_model_list_the_service_cannot_give_shows_its_http_failure_and_then_re
     assert [m["id"] for m in web.ok("GET", "openrouter-models")] == ["vendor/alpha"]
 
 
-def test_a_ceiling_below_the_quote_stops_the_job_before_anything_is_sent(web, book, standin):
-    job = translate(web, book, max_usd=0.0001)
-    assert job["state"] == "stopped" and "vượt trần $0.0001 cho cả cuốn" in job["message"]
+def test_a_ceiling_below_the_quote_stops_the_sample_before_anything_is_sent(web, book, standin):
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 0.0001})
+    job = web.ok("POST", f"books/{book}/sample", {})
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "stopped" and "vượt trần $0.0001 cho cả cuốn" in done["message"]
     assert standin.chat_requests() == []
+    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is False
+    assert web.call("POST", f"books/{book}/translate").status_code == 409
 
 
 def test_full_mode_exports_only_the_translated_book_with_the_same_pages(web, book, pdf):
@@ -374,6 +381,7 @@ def test_stopping_a_run_sends_nothing_more_and_the_next_run_continues_from_the_c
     provider.complete = stop_after_three
     stopped = bk.translate(entry.book, provider, genre=None, workers=1, max_usd=None, control=control)
     assert stopped.cancelled and stopped.skipped > 0 and len(standin.chat_requests()) == 3
+    seed_accepted_sample(web, book)
     done = translate(web, book, max_usd=5)
     assert done["state"] == "done" and done["result"]["cache_hits"] == 3
     assert web.ok("GET", f"books/{book}")["files"] == ["alice.en-vi.print.pdf", "alice.vi.pdf"]
@@ -390,8 +398,13 @@ def test_the_stop_button_reaches_the_running_job(web, book):
 
 def test_a_provider_failure_is_shown_with_its_reason_and_the_key_is_not_in_it(web, book, standin):
     standin.fail_next = [401] * 10
-    job = translate(web, book, max_usd=5)
-    assert job["state"] == "error" and "rejected" in job["message"] and "sk-test" not in job["message"]
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 5})
+    job = web.ok("POST", f"books/{book}/sample", {})
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "error" and "rejected" in done["message"] and "sk-test" not in done["message"]
+    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is False
+    assert web.call("POST", f"books/{book}/translate").status_code == 409
 
 
 def test_a_second_job_while_one_runs_is_refused(web, book):
@@ -415,12 +428,14 @@ def test_model_without_a_stored_key_is_refused_before_any_job_starts(web, book):
 
 # -- glossary -----------------------------------------------------------------------------------------
 
-def test_an_unapproved_glossary_blocks_quote_and_translation_until_approved(web, book, standin):
+def test_an_unapproved_glossary_blocks_quote_sample_and_translation_until_approved(web, book, standin):
     web.ok("PUT", f"books/{book}/glossary", {"approved": False, "entries": [
         {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"}]})
     assert web.call("POST", f"books/{book}/quote").status_code == 409
-    job = translate(web, book, max_usd=5)
-    assert job["state"] == "error" and "chờ duyệt" in job["message"] and standin.chat_requests() == []
+    r = web.call("POST", f"books/{book}/sample", {})
+    assert r.status_code == 409 and "chờ duyệt" in r.json()["error"]
+    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    assert standin.chat_requests() == []
     web.ok("PUT", f"books/{book}/glossary", {"approved": True, "entries": [
         {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"},
         {"kind": "address", "source": "Alice to the Rabbit", "target": "cô / bác", "note": "polite"}]})

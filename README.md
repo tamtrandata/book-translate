@@ -51,7 +51,11 @@ Or translate from the command line. Each command below is run as `uv run booktra
 
 Open a PDF with selectable text, type the source and target languages by Vietnamese name, English name or two-letter
 ISO code, choose a full translation or bilingual pages (print edition, or two pages side by side), pick a provider and
-model, read the quote against the ceiling for the whole book, and start. The language catalog holds only Vietnamese,
+model, read the quote against the ceiling for the whole book, and start. Before the whole book can be translated, the web app
+first translates a sample of the first 5 pages (or the whole book when it has fewer pages); you can change that page count,
+view, edit and download the sample, and press "Chấp nhận bản thử" to unlock "Bắt đầu dịch". The sample uses the book's
+cache and ceiling, so the full run does not pay for those paragraphs again (a sentence split across the sample's last page
+may be sent once more). The command line is not gated this way. The language catalog holds only Vietnamese,
 Latin-script languages, Chinese (Han), Japanese and Korean; anything else is refused before a book is saved or a model
 is called. The original pairs Anh → Việt, Trung → Việt and Nhật → Việt stay one-click choices. Any other allowed pair
 opens as limited with the general checks; the length-ratio warning runs only for pairs with a stored ratio (such as

@@ -25,7 +25,7 @@ from booktrans.translate import BookTranslator
 from booktrans.web.library import DEFAULT_SETTINGS
 from standin import pseudo_vi
 from test_web import book, translate, web  # noqa: F401  (fixtures)
-from webfixtures import make_pdf
+from webfixtures import make_pdf, seed_accepted_sample
 
 PROSE = ("The town library counted its visitors for one year and drew the result as a chart, "
          "so that the librarians could decide when to keep the reading room open late.")
@@ -119,6 +119,7 @@ def test_a_book_saved_before_the_switch_existed_is_off(web, book, nobody_reads):
     saved["settings"]["mode"] = "full"
     meta.write_text(json.dumps(saved))
     assert "ocr" not in library.get(book).meta["settings"]
+    seed_accepted_sample(web, book)
     job = web.ok("POST", f"books/{book}/translate")
     web.server.app.jobs.wait_idle()
     assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
