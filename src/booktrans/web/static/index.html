@@ -592,7 +592,7 @@ function vTranslate(){
   if (sm.accepted && sm.pages!==b.pages) sampleRows.push(el("p",{class:"muted"},"Các đoạn đã dịch trong bản thử đã nằm trong bộ nhớ đệm của cuốn, nên dịch toàn bộ không trả tiền lại cho chúng (tối đa một câu vắt qua trang "+sm.pages+"/"+(sm.pages+1)+" có thể dịch lại)."));
   sampleCard.append(el("h2",{},"Bản thử trước khi dịch toàn bộ"),
     el("p",{class:"muted"},"Dịch thử các trang đầu bằng đúng model, thể loại, bảng tên và OCR của cuốn. Bản thử không ghi đè bản dịch hay tệp xuất của cả cuốn."),
-    b.pages<5?el("p",{class:"muted"},`Sách chỉ có ${b.pages} trang (dưới 5 trang), nên bản thử là cả cuốn.`):null,
+    ...(b.pages<5?[el("p",{class:"muted"},`Sách chỉ có ${b.pages} trang (dưới 5 trang), nên bản thử là cả cuốn.`)]:[]),
     el("div",{class:"row"},el("label",{},"Số trang mẫu: ",samplePages),runSample),
     ...sampleRows, sampleOut, el("div",{id:"job-sample"}));
   const go = el("button",{class:"btn primary",disabled:!b.prepared || sampleBusy || sampleLocked,onclick:async()=>{
