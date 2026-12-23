@@ -9,23 +9,17 @@ from dataclasses import replace
 
 import pytest
 
-from head_fragment_fixture import ROWS
+from head_fragment_fixture import ROWS, pieces
 from booktrans.cache import Cache
 from booktrans.glossary import Entry, Glossary
 from booktrans.languages import Pair
-from booktrans.paragraphs import Piece, group, occurrence_key
+from booktrans.paragraphs import group, occurrence_key
 from booktrans.providers.base import Completion, Price, Provider
 from booktrans.translate import BookTranslator
 
 PAIR = Pair("zh", "vi")
 # (page, the fragment's index on its page, the index of the paragraph whose first line it starts), read off the page.
 PAIRS = [(1, 16, 18), (1, 17, 19), (2, 2, 7), (2, 3, 8), (2, 4, 9), (2, 5, 10), (2, 6, 11)]
-
-
-def pieces(rows):
-    return [Piece(page=r["page"], box=r["box"], order=r["order"], occurrence=r["index"], glyph_text=r["glyph_text"],
-                  page_height=r["page_height"], start_anchor=r["start_anchor"], end_anchor=r["end_anchor"])
-            for r in rows]
 
 
 def row(page, index):

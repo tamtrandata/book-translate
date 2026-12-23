@@ -25,7 +25,7 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary
 from .linebreaks import find_line_defects
-from .paragraphs import key_source, keep_as_is, piece_key
+from .paragraphs import group, key_source, keep_as_is, piece_key
 from .pdflock import one_at_a_time
 from .placeholders import strip_placeholders
 from .translate import FATAL_KINDS, check_label
@@ -194,6 +194,13 @@ def _highlights(translated: pymupdf.Page, text: str) -> list[list[float]]:
     return []
 
 
+def _blanked_fragments(paragraphs: list[str], pieces) -> set[str]:
+    """Keys of fragments cut from a paragraph's first line: translated with that paragraph, printed blank."""
+    if not pieces or len(pieces) != len(paragraphs):
+        return set()
+    return {unit.keys[0] for unit in group(paragraphs, pieces) if unit.dropcap and unit.keys}
+
+
 @one_at_a_time
 def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
               store: Store | None = None) -> dict:
@@ -201,7 +208,9 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     store = store or Store.main(book, out_dir)
     rows, pages_of = _rows(book, engine)
     pieces = bk.load_pieces(book)
-    edits = hand_edits.load(book, [text for _, text, _, _ in rows], pieces)
+    sources = [text for _, text, _, _ in rows]
+    edits = hand_edits.load(book, sources, pieces)
+    blanked = _blanked_fragments(sources, pieces)
     translations = _current_translations(book, store, edits)
     marks = _marks(book, store, edits)
     mono = store.mono
@@ -218,6 +227,9 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
             if at != page or keep_as_is(text):
                 continue
             key = piece_key(text, pieces[i] if pieces else None)
+            # An edit still prints over the paragraph's first line, so its owner keeps seeing the row.
+            if key in blanked and key not in edits:
+                continue
             flag = _mark(marks, edits, key, text)
             translation = translations.get(key, translations.get(text))
             out.append({

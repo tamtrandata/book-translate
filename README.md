@@ -190,6 +190,8 @@ as the start of that paragraph. The model receives both as one paragraph, the pa
 and the fragment is printed as nothing, the way a drop cap is. Numbers and glossary names in the fragment are checked
 against the joined translation. A paragraph that gains a fragment and the three after it are asked again; every other
 translation stays in the cache.
+The review screen lists no row for such a fragment, since it prints nothing and has no translation to read; the paragraph it
+starts keeps its row. A fragment that already has a hand edit stays listed, because that edit would still print.
 
 BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
 compares the printed lines with the translations to find cut words and two words printed as one. One

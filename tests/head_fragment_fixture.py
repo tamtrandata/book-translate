@@ -2,6 +2,15 @@
 
 The long paragraphs are cut to their first characters: where a paragraph's box lies is all a test of grouping needs."""
 
+from booktrans.paragraphs import Piece
+
+
+def pieces(rows):
+    return [Piece(page=r["page"], box=r["box"], order=r["order"], occurrence=r["index"], glyph_text=r["glyph_text"],
+                  page_height=r["page_height"], start_anchor=r["start_anchor"], end_anchor=r["end_anchor"])
+            for r in rows]
+
+
 ROWS = [
     {'index': 5, 'page': 1, 'text': '一、', 'order': 84, 'box': (73.8, 293.9, 99.6, 300.4), 'page_height': 842.0, 'glyph_text': '一、', 'start_anchor': (7, 0, 0), 'end_anchor': (7, 0, 1)},
     {'index': 6, 'page': 1, 'text': '必讀理由', 'order': 86, 'box': (105.8, 288.6, 161.4, 300.9), 'page_height': 842.0, 'glyph_text': None, 'start_anchor': None, 'end_anchor': None},
