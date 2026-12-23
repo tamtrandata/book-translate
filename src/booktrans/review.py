@@ -1,8 +1,9 @@
 """What the review screen needs: paragraphs by page with the checks' marks, hand edits, and one page rebuilt.
 
-An edit is stored by source text, like every translation, so a paragraph printed on several pages
-(a running title) changes on all of them the next time each is built; rebuilding a page builds only
-that page, and `also_on` names the other pages that print the same text.
+An edit is stored under the key of its paragraph, like every translation (see `edits`). A Chinese book keys by
+place, so an edit changes only the paragraph it was typed for. Any other book keys by source text, so a paragraph
+printed on several pages (a running title) changes on all of them the next time each is built; rebuilding a page
+builds only that page, and `also_on` names the other pages that print the same text.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Callable
 import pymupdf
 
 from . import book as bk
+from . import edits as hand_edits
 from . import figures as figs
 from .checks import check
 from .control import RunControl
@@ -23,7 +25,7 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary
 from .linebreaks import find_line_defects
-from .paragraphs import keep_as_is, piece_key
+from .paragraphs import key_source, keep_as_is, piece_key
 from .pdflock import one_at_a_time
 from .placeholders import strip_placeholders
 from .translate import FATAL_KINDS, check_label
@@ -55,12 +57,11 @@ class Store:
                    book.pdf, None, True)
 
 
-def _current_translations(book: bk.Book, store: Store) -> dict[str, str]:
+def _current_translations(book: bk.Book, store: Store, edits: dict[str, str] | None = None) -> dict[str, str]:
     """The stored translations with the owner's hand edits laid over them, as the review screen reads them."""
     translations = json.loads(store.translations.read_text()) if store.translations.exists() else {}
-    if book.edits_file.exists():
-        edits = json.loads(book.edits_file.read_text())
-        translations.update({k: v for k, v in edits.items() if not figs.is_label_key(k)})
+    edits = hand_edits.load(book) if edits is None else edits
+    translations.update({k: v for k, v in edits.items() if not figs.is_label_key(k)})
     return translations
 
 
@@ -92,28 +93,38 @@ def _flags(book: bk.Book, store: Store) -> dict[str, dict]:
 
 
 def _formulas_of(book: bk.Book) -> dict[str, tuple[str, ...]]:
-    """The formulas printed in each paragraph, which an edited translation must still repeat."""
+    """The formulas printed in each paragraph by its key, which an edited translation must still repeat."""
     pieces = bk.load_pieces(book) or []
-    return {text: piece.formulas for text, piece in zip(bk.load_paragraphs(book), pieces) if piece.formulas}
+    return {piece_key(text, piece): piece.formulas for text, piece in zip(bk.load_paragraphs(book), pieces)
+            if piece.formulas}
 
 
-def _marks(book: bk.Book, store: Store | None = None) -> dict[str, dict]:
-    """The checks' marks per source text. A paragraph the owner edited is checked again on its edited text,
-    so its marks always describe what is printed, whatever the last translation run flagged."""
+def _marks(book: bk.Book, store: Store | None = None, edits: dict[str, str] | None = None) -> dict[str, dict]:
+    """The checks' marks: flags by source text, and by the key of the paragraph for each one the owner edited.
+    An edited paragraph is checked again on its edited text, so its marks always describe what is printed,
+    whatever the last translation run flagged; read them with `_mark`."""
     store = store or Store.main(book, book.work)
     marks = _flags(book, store)
-    if book.edits_file.exists():
+    edits = hand_edits.load(book) if edits is None else edits
+    if edits:
         glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
         formulas = _formulas_of(book)
-        for source, text in json.loads(book.edits_file.read_text()).items():
-            if figs.is_label_key(source):
-                issues = check_label(figs.key_text(source), text, book.pair, glossary)
+        for key, text in edits.items():
+            source = key_source(key)
+            if figs.is_label_key(key):
+                issues = check_label(figs.key_text(key), text, book.pair, glossary)
             else:
-                issues = check(source, text, book.pair, glossary, formulas.get(source, ()))
-            marks.pop(source, None)
+                issues = check(source, text, book.pair, glossary, formulas.get(key, ()))
+            marks.pop(key, None)
             if issues:
-                marks[source] = {"source": source, "kept_source": False, "issues": [asdict(i) for i in issues]}
+                marks[key] = {"source": source, "kept_source": False, "issues": [asdict(i) for i in issues]}
     return marks
+
+
+def _mark(marks: dict[str, dict], edits: dict[str, str], key: str, text: str) -> dict | None:
+    """The mark of one paragraph. Its edit was checked under its own key; the flag of its source text describes
+    the model's translation, which the edit replaced."""
+    return marks.get(key) if key in edits else marks.get(text)
 
 
 def _rows(book: bk.Book, engine: LayoutEngine):
@@ -189,10 +200,10 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     """Everything the review screen draws for one page."""
     store = store or Store.main(book, out_dir)
     rows, pages_of = _rows(book, engine)
-    translations = _current_translations(book, store)
     pieces = bk.load_pieces(book)
-    edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
-    marks = _marks(book, store)
+    edits = hand_edits.load(book, [text for _, text, _, _ in rows], pieces)
+    translations = _current_translations(book, store, edits)
+    marks = _marks(book, store, edits)
     mono = store.mono
     with pymupdf.open(book.pdf) as orig:
         total = len(orig)
@@ -206,14 +217,15 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
         for i, text, at, box in rows:
             if at != page or keep_as_is(text):
                 continue
-            flag = marks.get(text)
             key = piece_key(text, pieces[i] if pieces else None)
-            translation = translations.get(text, translations.get(key))
+            flag = _mark(marks, edits, key, text)
+            translation = translations.get(key, translations.get(text))
             out.append({
-                "id": i, "source": text, "translation": translation, "edited": text in edits,
+                "id": i, "source": text, "translation": translation, "edited": key in edits,
                 "box": box, "kept_source": bool(flag and flag["kept_source"]),
                 "issues": flag["issues"] if flag else [],
-                "also_on": sorted(pages_of[text] - {page}),
+                # A keyed-by-place edit changes this paragraph only; the other pages keep what they print.
+                "also_on": sorted(pages_of[text] - {page}) if key == text else [],
                 "found_on_translation": (_highlights(translated_page[page - 1], translation)
                                          if translated_page is not None and translation and page <= len(translated_page) else []),
             })
@@ -230,18 +242,20 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
 def flagged_pages(book: bk.Book, engine: LayoutEngine, store: Store | None = None) -> list[dict]:
     """Pages with a paragraph the checks marked or a fault measured in the built PDF, worst level first on each page."""
     store = store or Store.main(book, book.work)
-    marks = _marks(book, store)
     rows, pages_of = _rows(book, engine)
+    pieces = bk.load_pieces(book)
+    edits = hand_edits.load(book, [text for _, text, _, _ in rows], pieces)
+    marks = _marks(book, store, edits)
     worst: dict[int, str] = {}
 
     def note(page: int, level: str) -> None:
         worst[page] = "error" if "error" in (level, worst.get(page)) else "warn"
 
     limit = store.page_limit
-    for _, text, page, _ in rows:
+    for i, text, page, _ in rows:
         if limit is not None and page > limit:
             continue
-        flag = marks.get(text)
+        flag = _mark(marks, edits, piece_key(text, pieces[i] if pieces else None), text)
         if flag and (flag["issues"] or flag["kept_source"]):
             note(page, "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn")
     labels = bk.current_labels(book, store.labels) or {}
@@ -251,20 +265,25 @@ def flagged_pages(book: bk.Book, engine: LayoutEngine, store: Store | None = Non
             if limit is not None and page > limit:
                 continue
             note(page, "error" if flag["kept_source"] or any(x["severity"] == "error" for x in flag["issues"]) else "warn")
-    translations = _current_translations(book, store)
+    translations = _current_translations(book, store, edits)
     for m in _layout_marks(book, store, pages_of, translations):
         if limit is None or m["page"] <= limit:
             note(m["page"], "warn")
     return [{"page": p, "level": lv} for p, lv in sorted(worst.items())]
 
 
-def save_edit(book: bk.Book, source: str, text: str, labels: dict[str, str] | None = None) -> list[dict]:
+def save_edit(book: bk.Book, source: str, text: str, labels: dict[str, str] | None = None,
+              paragraph: int | None = None) -> list[dict]:
     """Store the owner's translation of `source` and re-run the checks on it; returns the issues left.
+
+    `paragraph` is the number the review screen gave the paragraph. A book that keeps its edits by place needs
+    it when `source` prints in more than one place; without it the edit would change them all.
 
     Placeholders must survive and the text must not be empty, or the page could not be built. Every
     other finding is kept as a mark on the paragraph: the owner has the last word on wording.
     """
     glossary = Glossary.load(book.glossary_file) if book.glossary_file.exists() else None
+    paragraphs = pieces = None
     if figs.is_label_key(source):
         known = dict(bk.current_labels(book) or {})
         if labels:
@@ -272,17 +291,35 @@ def save_edit(book: bk.Book, source: str, text: str, labels: dict[str, str] | No
         if source not in known:
             raise EditRefused("this figure label is not in the book")
         issues = check_label(figs.key_text(source), text, book.pair, glossary)
+        key = source
     else:
-        if source not in set(bk.load_paragraphs(book)):
-            raise EditRefused("this paragraph is not in the book")
-        issues = check(source, text, book.pair, glossary, _formulas_of(book).get(source, ()))
+        paragraphs, pieces = bk.load_paragraphs(book), bk.load_pieces(book)
+        if pieces is not None and len(pieces) != len(paragraphs):
+            pieces = None  # a file that was changed by hand: nothing says where its paragraphs sit
+        at = _paragraph_at(paragraphs, pieces, source, paragraph)
+        issues = check(source, text, book.pair, glossary, pieces[at].formulas if pieces else ())
+        key = hand_edits.paragraph_key(paragraphs, pieces, at)
     fatal = [i for i in issues if i.severity == "error" and i.kind in FATAL_KINDS]
     if fatal:
         raise EditRefused("; ".join(i.detail for i in fatal))
-    edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
-    edits[source] = text
-    book.edits_file.write_text(json.dumps(edits, ensure_ascii=False))
+    edits = hand_edits.load(book, paragraphs, pieces)
+    edits[key] = text
+    hand_edits.write(book, edits)
     return [asdict(i) for i in issues]
+
+
+def _paragraph_at(paragraphs: list[str], pieces: list | None, source: str, number: int | None) -> int:
+    """The paragraph an edit is for. A paragraph that prints in several places is named by its number."""
+    if number is not None:
+        if not 0 <= number < len(paragraphs) or paragraphs[number] != source:
+            raise EditRefused("this paragraph is not in the book")
+        return number
+    same = [i for i, text in enumerate(paragraphs) if text == source]
+    if not same:
+        raise EditRefused("this paragraph is not in the book")
+    if len({hand_edits.paragraph_key(paragraphs, pieces, i) for i in same}) > 1:
+        raise EditRefused("this paragraph prints in several places; say which one")
+    return same[0]
 
 
 def rebuild_page(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,

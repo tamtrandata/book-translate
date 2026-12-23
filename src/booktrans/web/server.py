@@ -858,8 +858,9 @@ class Handler(BaseHTTPRequestHandler):
             sample_labels = sample.work_dir(entry.book) / "figure-translations.json"
             if sample_labels.exists():
                 labels = json.loads(sample_labels.read_text()).get("labels") or {}
+            number = body.get("id")
             issues = review.save_edit(entry.book, str(body.get("source", "")), str(body.get("translation", "")),
-                                      labels=labels)
+                                      labels=labels, paragraph=number if type(number) is int else None)
             return self._json_response(200, {"issues": issues})
         if key == ("POST", "sample", 1):
             app.refuse_another_ocr_choice(entry.meta["settings"], body)

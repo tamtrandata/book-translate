@@ -106,6 +106,11 @@ You may sell a translation only of books out of copyright, under a licence that 
 translation rights you hold. This tool cannot check that for you.
 
 Hand edits from the review screen are kept in `edits.json` of the work folder and win over the model's text in every later render.
+In a Chinese book an edit belongs to the one paragraph it was typed for (page, number and words), so a running title
+printed on forty pages is edited one page at a time. In a book of another language an edit is kept by the paragraph's
+words and changes every paragraph with those words, because its translations are matched by words too. An edit file
+from before this keeps working: its entry for some words is read as one edit for each paragraph with those words, and
+the next edit saved writes them out by place.
 
 Tests: `uv run pytest` (fast); `uv run pytest -m e2e` runs BabelDOC on real PDFs (about 1.5 GB RAM per book; one test builds two books at once).
 
@@ -146,8 +151,12 @@ BabelDOC puts in one line varies with the other pages read in the same run. With
 overlap and the whole translation was squeezed into the height of one line (12 pt text printed at 4.8 pt). Paragraph
 numbers change where this joins, so a Chinese book read by an earlier build shows as not read and is read again. A
 joined paragraph and the three after it (each request carries the three paragraphs before it) are asked again; every other
-translation already paid for stays in the cache, and a hand edit of a joined paragraph is not carried over. A book in
-another language keeps its stored read, as its translations are matched by text.
+translation already paid for stays in the cache. A hand edit is carried to the paragraph that sits where it was typed:
+it follows the new numbers, and an edit of a joined line's longer piece becomes the edit of the joined paragraph (the run
+log says how many of these now cover more words than the edit was made for, and how many edits found no paragraph at their
+place and stay unused in `edits.json`). The edit of a small piece joined to a larger one is not carried, as it would
+replace the whole joined paragraph. A book in another language keeps its stored read, as its translations are matched
+by text.
 
 booktrans prints Vietnamese serif text in Crimson Pro (OFL, in
 `src/booktrans/fonts/crimson-pro`).

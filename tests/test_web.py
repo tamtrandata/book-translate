@@ -6,12 +6,14 @@ import json
 import os
 import stat
 import threading
+from dataclasses import asdict
 
 import httpx
 import pymupdf
 import pytest
 
 from booktrans import secrets
+from booktrans.paragraphs import Piece, occurrence_key
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
 from webfixtures import FakeEngine, make_pdf, make_scan_pdf, seed_accepted_sample
@@ -524,6 +526,30 @@ def test_an_edit_that_loses_a_placeholder_is_refused_and_not_stored(web, book):
 
 def test_an_edit_for_text_that_is_not_in_the_book_is_refused(web, book):
     assert web.call("PUT", f"books/{book}/paragraph", {"source": "never printed", "translation": "x"}).status_code == 400
+
+
+def test_an_edit_sent_with_the_paragraph_number_changes_only_that_paragraph_of_two_with_the_same_words(web, book):
+    """DISS-84: a running title that prints on two pages is edited on one of them."""
+    translate(web, book, mode="full", max_usd=5)
+    lib = web.server.app.library.get(book)
+    shown = {n: web.ok("GET", f"books/{book}/review/{n}")["paragraphs"] for n in (1, 2, 3)}
+    where = {p["id"]: (n, tuple(p["box"])) for n, paragraphs in shown.items() for p in paragraphs}
+    stored = json.loads(lib.book.paragraphs_file.read_text())
+    assert sorted(where) == list(range(len(stored["paragraphs"])))
+    title = shown[1][0]["source"]
+    stored["paragraphs"].append(title)  # the same title again, printed on page 3
+    again = len(stored["paragraphs"]) - 1
+    places = [where[i] for i in range(again)] + [(3, where[shown[3][0]["id"]][1])]
+    stored["pieces"] = [asdict(Piece(page=page, box=box, occurrence=i)) for i, (page, box) in enumerate(places)]
+    lib.book.paragraphs_file.write_text(json.dumps(stored))
+    refused = web.call("PUT", f"books/{book}/paragraph", {"source": title, "translation": "TITLE"})
+    assert refused.status_code == 400 and "which one" in refused.json()["error"]
+    web.ok("PUT", f"books/{book}/paragraph", {"id": again, "source": title, "translation": "TITLE"})
+    assert json.loads(lib.book.edits_file.read_text()) == {occurrence_key(3, again, title): "TITLE"}
+    first = web.ok("GET", f"books/{book}/review/1")["paragraphs"][0]
+    last = next(p for p in web.ok("GET", f"books/{book}/review/3")["paragraphs"] if p["id"] == again)
+    assert (first["edited"], first["translation"] != "TITLE") == (False, True)
+    assert (last["edited"], last["translation"]) == (True, "TITLE")
 
 
 def test_editing_one_paragraph_rebuilds_that_page_and_leaves_the_others_as_they_were(web, book):

@@ -6,7 +6,7 @@ from importlib.metadata import version
 
 import pytest
 
-from chinese_reader_fixture import PROSE_GLYPHS, ROWS
+from chinese_reader_fixture import PROSE_GLYPHS, ROWS, pieces
 from booktrans import book as bk, formulas, sample
 from booktrans.engine import ordering
 from booktrans.engine.babeldoc_engine import BabelDocEngine, EngineError
@@ -14,12 +14,6 @@ from booktrans.engine.occurrences import verify_render
 from booktrans.languages import Pair
 from booktrans.paragraphs import Piece, _geometry_join, group, occurrence_key, piece_key
 from booktrans.translate import BookTranslator
-
-
-def pieces(rows):
-    return [Piece(page=r['page'], box=tuple(r['box']), order=r['order'], occurrence=r['index'],
-                  glyph_text=r['shown'], page_height=r['page_height'], start_anchor=r['start_anchor'],
-                  end_anchor=r['end_anchor']) for r in rows]
 
 
 def test_pdf_compatibility_glyphs_match_real_aquarium_text(monkeypatch):
@@ -133,15 +127,14 @@ def test_three_identical_characters_need_separate_answers_and_positions():
     assert [r['text'] for r in rows] == ['這', '這', '這']
     translations = {piece_key(r['text'], p): answer for r, p, answer in zip(rows, pieces(rows),
                                                                            ['này', 'thế', 'đó'])}
-    verify_render(_expected(rows), _observed(rows), [7], translations, {})
+    verify_render(_expected(rows), _observed(rows), [7], translations)
     missing = dict(translations)
     del missing[piece_key(rows[1]['text'], pieces(rows)[1])]
     with pytest.raises(ValueError, match='trang 7, vùng'):
-        verify_render(_expected(rows), _observed(rows), [7], missing, {})
-    verify_render(_expected(rows), _observed(rows), [7], {}, {'這': 'bản sửa'})  # a hand edit answers every identical source
+        verify_render(_expected(rows), _observed(rows), [7], missing)
     duplicate = _observed(rows) + _observed(rows[:1])
     with pytest.raises(ValueError, match='trang 7, vùng'):
-        verify_render(_expected(rows), duplicate, [7], translations, {})
+        verify_render(_expected(rows), duplicate, [7], translations)
 
 
 def test_three_to_one_resegmentation_is_refused_not_reassigned():
@@ -150,7 +143,7 @@ def test_three_to_one_resegmentation_is_refused_not_reassigned():
     changed = _observed(rows[:1])
     changed[0]['text'] = '鄉 是 一 個 人 童 年 的 搖 籃 , 壯年 的 撲 滿 , 晚 年 的'
     with pytest.raises(ValueError, match='trang 7, vùng'):
-        verify_render(_expected(rows), changed, [7], translations, {})
+        verify_render(_expected(rows), changed, [7], translations)
 
 
 def test_a_chinese_book_read_by_an_earlier_babeldoc_build_is_read_again(tmp_path):

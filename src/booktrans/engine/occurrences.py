@@ -9,11 +9,7 @@ from pathlib import Path
 import pymupdf
 
 from ..pdflock import one_at_a_time
-from ..paragraphs import occurrence_key
-
-
-def _compact(text: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFKC", text) if not c.isspace())
+from ..paragraphs import compact, occurrence_key
 
 
 @dataclass(frozen=True)
@@ -30,8 +26,10 @@ class Occurrence:
 
 
 def verify_render(expected: list[dict], observed: list[dict], pages: list[int],
-                  translations: dict[str, str], edits: dict[str, str]) -> None:
-    """Refuse publication unless each selected source region and its answer is unique and unchanged."""
+                  translations: dict[str, str]) -> None:
+    """Refuse publication unless each selected source region and its answer is unique and unchanged.
+
+    `translations` already holds the owner's hand edits, each under the key of the one paragraph it changes."""
     wanted = set(pages)
     actual: dict[tuple[int, int], list[dict]] = {}
     for row in observed:
@@ -60,7 +58,7 @@ def verify_render(expected: list[dict], observed: list[dict], pages: list[int],
             mismatch = (found["text"] != row["text"] or meta.get("booktrans_source_order") != row["order"]
                         or box is None or any(abs(a - b) > 0.001 for a, b in zip(box, row["box"])))
         answer = occurrence_key(page, index, row["text"])
-        if mismatch or (answer not in translations and row["text"] not in edits):
+        if mismatch or answer not in translations:
             issues.append(f"trang {page}, vùng {row['box']}")
     if any(len(rows) != 1 or key not in expected_ids for key, rows in actual.items()):
         issues.append("có mảnh mới hoặc trùng")
@@ -104,7 +102,7 @@ def read_occurrences(pdf: Path, rows: list[dict]) -> list[Occurrence]:
             for bi, li, ci, _ in hits:
                 owners.setdefault((page, bi, li, ci), []).append(len(out))
             shown = unicodedata.normalize("NFKC", "".join(c["c"] for _, _, _, c in hits))
-            if _compact(shown) != _compact(row["text"]):
+            if compact(shown) != compact(row["text"]):
                 shown = None
             start = tuple(hits[0][:3]) if shown and hits else None
             end = tuple(hits[-1][:3]) if shown and hits else None

@@ -164,13 +164,11 @@ class BabelDocEngine(LayoutEngine):
         if self.pair.src == "zh" and expected is None:
             raise EngineError("Thiếu vị trí mảnh tiếng Trung; hãy đọc lại sách trước khi dựng.")
         selected = page_numbers(pages, page_count(pdf)) if expected is not None else []
-        edits_file = work / "edits.json"
-        edits = json.loads(edits_file.read_text()) if edits_file.exists() and expected is not None else {}
         if erase:
             pdf = self._erased_copy(pdf, work, erase)
         extra = {"translations": translations}
         if expected is not None:
-            extra.update(expected_occurrences=expected, selected_pages=selected, occurrence_edits=edits)
+            extra.update(expected_occurrences=expected, selected_pages=selected)
         out = self._job("render", pdf, work, None if expected is not None else pages, extra, progress)
         mono = out["mono"]
         if not mono or not Path(mono).exists():

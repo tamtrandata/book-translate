@@ -1,5 +1,14 @@
 """Real excerpt geometry captured from the DISS-76 seven-page PDF."""
 
+from booktrans.paragraphs import Piece
+
+
+def pieces(rows):
+    return [Piece(page=r['page'], box=tuple(r['box']), order=r['order'], occurrence=r['index'],
+                  glyph_text=r['shown'], page_height=r['page_height'], start_anchor=r['start_anchor'],
+                  end_anchor=r['end_anchor']) for r in rows]
+
+
 ROWS = [{'text': '城南舊事',
   'page': 1,
   'box': (241.68, 70.81634062500007, 339.657534, 96.01792265625),

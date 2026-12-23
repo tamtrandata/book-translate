@@ -12,7 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Callable
 
-from . import figure_paint, figures as figs
+from . import edits as hand_edits, figure_paint, figures as figs
 from .cache import Cache
 from .control import RunControl
 from .engine.base import LayoutEngine
@@ -90,12 +90,33 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: Run
     log.line(f"Đọc xong · {len(paragraphs)} đoạn · {run.summary}")
     pieces = engine.read_pieces(book.pdf, paragraphs)
     book.work.mkdir(parents=True, exist_ok=True)
+    carry_edits(book, paragraphs, pieces, log)
     (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
     book.paragraphs_file.write_text(json.dumps(
         {"pages": pages, "pdf": fingerprint(book.pdf), "reader": version("babeldoc"), "paragraphs": paragraphs,
          "pieces": [asdict(p) for p in pieces]},
         ensure_ascii=False))
     return paragraphs
+
+
+def carry_edits(book: Book, paragraphs: list[str], pieces: list[Piece], log: RunLog) -> None:
+    """Before a new read replaces the paragraphs, put the hand edits under the keys of the new ones: an edit is
+    stored by the place of its paragraph, and a read that cuts or joins paragraphs differently numbers them anew.
+    Written before the paragraphs are, so a stop between the two leaves edits that the next read still places."""
+    if not book.edits_file.exists() or not book.paragraphs_file.exists():
+        return
+    try:
+        old = json.loads(book.paragraphs_file.read_text())
+    except ValueError:
+        return  # a half-written file has no places to go by
+    carried = hand_edits.carry(hand_edits.read(book), old, paragraphs, pieces)
+    if carried.edits != hand_edits.read(book):
+        hand_edits.write(book, carried.edits)
+    if carried.moved or carried.lost:
+        log.line(f"Giữ sửa tay theo chỗ in · {carried.moved} đoạn"
+                 + (f" · {carried.longer} đoạn nay dài hơn đoạn đã sửa, nên xem lại" if carried.longer else "")
+                 + (f" · {carried.lost} sửa tay không còn đoạn nào ở chỗ cũ" if carried.lost else ""),
+                 "warn" if carried.longer or carried.lost else "info")
 
 
 @one_at_a_time
@@ -154,12 +175,7 @@ def load_pieces(book: Book) -> list[Piece] | None:
     stored = json.loads(book.paragraphs_file.read_text()).get("pieces") if book.paragraphs_file.exists() else None
     if stored is None:
         return None
-    return [Piece(p["located"], p["shown"], tuple(p["formulas"]), p["standalone"],
-                  tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"],
-                  p.get("page"), tuple(p["box"]) if p.get("box") is not None else None,
-                  p.get("order"), p.get("occurrence"), p.get("glyph_text"), p.get("page_height"),
-                  tuple(p["start_anchor"]) if p.get("start_anchor") else None,
-                  tuple(p["end_anchor"]) if p.get("end_anchor") else None) for p in stored]
+    return [Piece.from_stored(p) for p in stored]
 
 
 def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list[tuple[float, float, float, float]]]:
@@ -306,9 +322,7 @@ def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre:
 def current_translations(book: Book) -> dict[str, str]:
     """What the render uses: the model's translations, with the owner's hand edits over them."""
     translations = json.loads((book.work / "translations.json").read_text())
-    if book.edits_file.exists():
-        edits = json.loads(book.edits_file.read_text())
-        translations.update({k: v for k, v in edits.items() if not figs.is_label_key(k)})
+    translations.update({k: v for k, v in hand_edits.load(book).items() if not figs.is_label_key(k)})
     return translations
 
 
@@ -321,9 +335,7 @@ def current_labels(book: Book, stored: Path | None = None) -> dict[str, str] | N
     if not stored.exists():
         return None
     labels = json.loads(stored.read_text())["labels"]
-    if book.edits_file.exists():
-        edits = json.loads(book.edits_file.read_text())
-        labels.update({k: v for k, v in edits.items() if k in labels})
+    labels.update({k: v for k, v in hand_edits.read(book).items() if k in labels})
     return labels
 
 

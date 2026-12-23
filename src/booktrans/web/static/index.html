@@ -783,7 +783,7 @@ function vReview(){
     const level = p.kept_source||p.issues.some(i=>i.severity==="error")?"error":(p.issues.length?"warn":"");
     const ta = el("textarea",{}); ta.value = p.translation ?? "";
     const save = el("button",{class:"btn primary",disabled:p.translation==null,
-      onclick:()=>saveAndRebuild(save, [{source:p.source,translation:ta.value}])},"Lưu và dựng lại trang này");
+      onclick:()=>saveAndRebuild(save, [{id:p.id,source:p.source,translation:ta.value}])},"Lưu và dựng lại trang này");
     return el("div",{class:"para "+level+(R.sel===p.id?" sel":""),id:"para-"+p.id,onclick:()=>{ if (R.sel!==p.id) select(p.id); }},
       el("div",{class:"src"},p.source),
       p.kept_source?el("span",{class:"badge bad"},"giữ nguyên tiếng gốc"):null, p.edited?el("span",{class:"badge ok"},"đã sửa tay"):null,

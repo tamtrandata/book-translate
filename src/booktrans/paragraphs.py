@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .placeholders import is_balanced, placeholder_counts, strip_placeholders
@@ -38,15 +39,38 @@ class Piece:
     start_anchor: tuple[int, int, int] | None = None
     end_anchor: tuple[int, int, int] | None = None
 
+    @classmethod
+    def from_stored(cls, p: dict) -> "Piece":
+        """The piece as `paragraphs.json` keeps it (`dataclasses.asdict`, with tuples read back as lists)."""
+        return cls(p["located"], p["shown"], tuple(p["formulas"]), p["standalone"],
+                   tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"],
+                   p.get("page"), tuple(p["box"]) if p.get("box") is not None else None,
+                   p.get("order"), p.get("occurrence"), p.get("glyph_text"), p.get("page_height"),
+                   tuple(p["start_anchor"]) if p.get("start_anchor") else None,
+                   tuple(p["end_anchor"]) if p.get("end_anchor") else None)
+
+
+def compact(text: str) -> str:
+    """The text as the page spells it, without the spaces the readers add or drop."""
+    return "".join(c for c in unicodedata.normalize("NFKC", text) if not c.isspace())
+
+
+OCCURRENCE_MARK = "@booktrans-occurrence:"
+
 
 def occurrence_key(page: int, index: int, source: str) -> str:
-    return "@booktrans-occurrence:" + json.dumps([page, index, source], ensure_ascii=False, separators=(",", ":"))
+    return OCCURRENCE_MARK + json.dumps([page, index, source], ensure_ascii=False, separators=(",", ":"))
 
 
 def piece_key(source: str, piece: Piece | None) -> str:
     if piece is None or piece.page is None or piece.occurrence is None:
         return source
     return occurrence_key(piece.page, piece.occurrence, source)
+
+
+def key_source(key: str) -> str:
+    """The source text a translation key stands for: the text itself, or the one inside an occurrence key."""
+    return json.loads(key[len(OCCURRENCE_MARK):])[2] if key.startswith(OCCURRENCE_MARK) else key
 
 
 @dataclass(frozen=True)

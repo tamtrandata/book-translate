@@ -71,7 +71,6 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
     collect = job["mode"] == "collect"
     expected = job.get("expected_occurrences")
     selected_pages = set(job.get("selected_pages", []))
-    edits = job.get("occurrence_edits", {})
 
     class MapTranslator(BaseTranslator):
         name = "booktrans"
@@ -95,7 +94,7 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
                 index = meta.get("booktrans_paragraph_index")
                 if page is None or index is None or page + 1 not in selected_pages:
                     return text
-                return edits.get(text, mapping.get(occurrence_key(page + 1, index, text), text))
+                return mapping.get(occurrence_key(page + 1, index, text), text)
             if text in mapping:
                 return mapping[text]
             return text
@@ -153,7 +152,7 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
 
     asyncio.run(go())
     if expected is not None:
-        verify_render(expected, occurrences, list(selected_pages), mapping, edits)
+        verify_render(expected, occurrences, list(selected_pages), mapping)
     return {"collected": collected, "occurrences": occurrences, "mono": result.get("mono")}
 
 
