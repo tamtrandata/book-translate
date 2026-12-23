@@ -16,7 +16,7 @@ from .control import RunControl
 from .figures import Figure, is_label_key, key_text, label_key
 from .glossary import Glossary
 from .languages import Pair
-from .paragraphs import Piece, Unit, group, keep_as_is, split_translation
+from .paragraphs import Piece, Unit, group, keep_as_is, piece_key, split_translation
 from .placeholders import strip_placeholders
 from .providers.base import Provider, ProviderError, ProviderInterrupted, ProviderRefused, ProviderRejected
 from .quote import OUTPUT_TOKEN_FACTOR, OverCeiling, Quote, count_tokens
@@ -192,8 +192,9 @@ class BookTranslator:
             if i < len(units) and self._answered_by_itself(units[i]):
                 with self._lock:
                     source = units[i].parts[0]
+                    key = units[i].keys[0] if units[i].keys else source
                     if source not in dropcap_letters:
-                        result.translations[source] = source
+                        result.translations[key] = source
                     else:
                         self._flag(result, Flag(source, "", [Issue(
                             "blanked", "warn", "a lone letter that is a drop cap elsewhere in the book: "
@@ -295,13 +296,14 @@ class BookTranslator:
             # A bracket that had to move past a placeholder: the model copied the formula as shown, which is
             # not exactly as printed, so no formulas check can see it.
             source = paragraphs[i]
-            if piece is not None and piece.inexact and result.translations.get(source, source) != source:
+            key = piece_key(source, piece)
+            if piece is not None and piece.inexact and result.translations.get(key, source) != source:
                 warning = Issue("formulas", "warn", "a bracket was placed beside a placeholder: check "
                                 + ", ".join(piece.formulas))
                 # One flag per source: the review screen keeps only the last one it reads.
                 flag = next((f for f in result.flags if f.source == source), None)
                 if flag is None:
-                    self._flag(result, Flag(source, result.translations[source], [warning], False))
+                    self._flag(result, Flag(source, result.translations[key], [warning], False))
                 elif warning not in flag.issues:
                     flag.issues.append(warning)
 
@@ -373,15 +375,15 @@ class BookTranslator:
             # All answers before the first is recorded: a unit interrupted halfway is run again from its start.
             answers = [self._translate_text(seen, self._request(units, i, seen, fs), result, fs)
                        for seen, fs in zip(shown, formulas)]
-            for part, (sub, sub_issues) in zip(unit.parts, answers):
-                self._record(part, sub, sub_issues, result)
+            for part, key, (sub, sub_issues) in zip(unit.parts, unit.keys or unit.parts, answers):
+                self._record(part, sub, sub_issues, result, key)
             return
         body_kept = False
         for k, (part, piece) in enumerate(zip(unit.parts, pieces)):
             if unit.dropcap and k == 0:
                 continue
             part_issues = check(shown[k], piece, self.pair, self.glossary, formulas[k]) if len(unit.parts) > 1 else issues
-            body_kept = self._record(part, piece, part_issues, result)
+            body_kept = self._record(part, piece, part_issues, result, unit.keys[k] if unit.keys else part)
         if unit.dropcap:
             letter, blank = unit.parts[0], pieces[0]
             with self._lock:  # the big first letter is not a paragraph of its own
@@ -439,15 +441,16 @@ class BookTranslator:
                 if issues:
                     self._flag(result, Flag(key, answer, issues, keep_source))
 
-    def _record(self, source: str, translated: str, issues: list[Issue], result: Result) -> bool:
+    def _record(self, source: str, translated: str, issues: list[Issue], result: Result, key: str | None = None) -> bool:
         """Store one paragraph's answer; True when the source text was kept instead."""
         errors = [i for i in issues if i.severity == "error"]
         keep_source = any(i.kind in FATAL_KINDS for i in errors)
+        key = key if key is not None else source
         with self._lock:
             if keep_source:
-                result.translations[source] = source
+                result.translations[key] = source
             else:
-                result.translations[source] = translated
+                result.translations[key] = translated
                 result.replaced += 1
             if issues:
                 self._flag(result, Flag(source, translated, issues, keep_source))

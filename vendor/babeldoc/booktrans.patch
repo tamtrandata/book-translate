@@ -6,7 +6,7 @@ index b6e1877..70fc9b1 100644
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.2"
++version = "0.8.2+booktrans.3"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -289,3 +289,65 @@ index ccabbc6..8eec088 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
+--- a/rust/py_bridge/src/translation/ordinary.rs
++++ b/rust/py_bridge/src/translation/ordinary.rs
+@@ -861,6 +861,9 @@
+ pub(crate) struct Job {
+     pub(crate) page: usize,
+     pub(crate) paragraph: usize,
++    pub(crate) original_page: i64,
++    pub(crate) bounds: Option<(f64,f64,f64,f64)>,
++    pub(crate) source_order: Option<i64>,
+     pub(crate) debug_id: Option<String>,
+     pub(crate) text: String,
+     pub(crate) tracker_unicode: String,
+@@ -1126,6 +1129,8 @@
+             let vertical = *paragraph.vertical();
+             let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin());
+             let box_y2 = paragraph.bounding_box().map(|b| b.y2);
++            let bounds = paragraph.bounding_box().map(|b| (b.x,b.y,b.x2,b.y2));
++            let source_order = *paragraph.render_order();
+             let invisible_metadata = *paragraph.ocr_state()
+                 == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip;
+             let mut cid_count = 0usize;
+@@ -1158,6 +1163,9 @@
+                 jobs.push(Job {
+                     page: page_index,
+                     paragraph: paragraph_index,
++                    original_page: page.page_number().0 as i64,
++                    bounds,
++                    source_order,
+                     debug_id,
+                     token_count: 0,
+                     unicode_present: unicode.is_some(),
+@@ -1278,6 +1286,9 @@
+                 jobs.push(Job {
+                     page: page_index,
+                     paragraph: paragraph_index,
++                    original_page: page.page_number().0 as i64,
++                    bounds,
++                    source_order,
+                     debug_id,
+                     token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text),
+                     unicode_present: true,
+@@ -1304,6 +1315,9 @@
+                 jobs.push(Job {
+                     page: page_index,
+                     paragraph: paragraph_index,
++                    original_page: page.page_number().0 as i64,
++                    bounds,
++                    source_order,
+                     debug_id,
+                     token_count: 0,
+                     unicode_present: false,
+@@ -1873,6 +1887,10 @@
+             let args = PyTuple::new(py, [input.clone()])?.unbind();
+             let params = PyDict::new(py);
+             params.set_item("paragraph_token_count", job.token_count)?;
++            params.set_item("booktrans_page_index", job.original_page)?;
++            params.set_item("booktrans_bounds", job.bounds)?;
++            params.set_item("booktrans_source_order", job.source_order)?;
++            params.set_item("booktrans_paragraph_index", job.paragraph)?;
+             let kwargs = PyDict::new(py);
+             kwargs.set_item("rate_limit_params", params)?;
+             Ok((args, kwargs.unbind()))

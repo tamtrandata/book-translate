@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -24,7 +25,7 @@ PREFIX = 24  # alphanumeric characters used to find a paragraph
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"[\W_]+", "", strip_placeholders(text).lower())
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", strip_placeholders(text)).lower())
 
 
 class _Block:

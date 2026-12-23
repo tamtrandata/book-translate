@@ -23,7 +23,7 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary
 from .linebreaks import find_line_defects
-from .paragraphs import keep_as_is
+from .paragraphs import keep_as_is, piece_key
 from .pdflock import one_at_a_time
 from .placeholders import strip_placeholders
 from .translate import FATAL_KINDS, check_label
@@ -73,7 +73,11 @@ def locations(book: bk.Book, engine: LayoutEngine) -> list[tuple[int, tuple[floa
         stored = json.loads(cache.read_text())
         if stored["pdf"] == fingerprint and len(stored["locations"]) == len(paragraphs):
             return [tuple(x) if x else None for x in stored["locations"]]
-    found = engine.locate(book.pdf, paragraphs)
+    pieces = bk.load_pieces(book)
+    if pieces and len(pieces) == len(paragraphs) and all(p.page is not None and p.box is not None for p in pieces):
+        found = [(p.page, p.box) for p in pieces]
+    else:
+        found = engine.locate(book.pdf, paragraphs)
     cache.write_text(json.dumps({"pdf": fingerprint, "locations": found}))
     return found
 
@@ -186,6 +190,7 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
     store = store or Store.main(book, out_dir)
     rows, pages_of = _rows(book, engine)
     translations = _current_translations(book, store)
+    pieces = bk.load_pieces(book)
     edits = json.loads(book.edits_file.read_text()) if book.edits_file.exists() else {}
     marks = _marks(book, store)
     mono = store.mono
@@ -202,7 +207,8 @@ def page_view(book: bk.Book, engine: LayoutEngine, out_dir: Path, page: int,
             if at != page or keep_as_is(text):
                 continue
             flag = marks.get(text)
-            translation = translations.get(text)
+            key = piece_key(text, pieces[i] if pieces else None)
+            translation = translations.get(text, translations.get(key))
             out.append({
                 "id": i, "source": text, "translation": translation, "edited": text in edits,
                 "box": box, "kept_source": bool(flag and flag["kept_source"]),

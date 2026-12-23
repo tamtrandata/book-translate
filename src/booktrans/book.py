@@ -18,7 +18,7 @@ from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
-from .paragraphs import Piece
+from .paragraphs import Piece, piece_key
 from .pdflock import one_at_a_time
 from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudge
 from .providers import make_provider
@@ -121,7 +121,12 @@ def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: Ru
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
         # A file written before pieces were read has none, and its paragraphs know nothing of drawn formulas.
-        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored:
+        saved_pieces = stored.get("pieces", [])
+        has_occurrences = book.pair.src != "zh" or (
+            len(saved_pieces) == len(stored.get("paragraphs", [])) and all(
+                p.get("page") is not None and p.get("box") is not None and p.get("occurrence") is not None
+                for p in saved_pieces))
+        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored and has_occurrences:
             log.line(f"Sách đã đọc từ trước · {len(stored['paragraphs'])} đoạn")
             return stored["paragraphs"]
     return prepare(book, engine, pages, log, clock)
@@ -137,7 +142,11 @@ def load_pieces(book: Book) -> list[Piece] | None:
     if stored is None:
         return None
     return [Piece(p["located"], p["shown"], tuple(p["formulas"]), p["standalone"],
-                  tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"]) for p in stored]
+                  tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"],
+                  p.get("page"), tuple(p["box"]) if p.get("box") is not None else None,
+                  p.get("order"), p.get("occurrence"), p.get("glyph_text"), p.get("page_height"),
+                  tuple(p["start_anchor"]) if p.get("start_anchor") else None,
+                  tuple(p["end_anchor"]) if p.get("end_anchor") else None) for p in stored]
 
 
 def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list[tuple[float, float, float, float]]]:
@@ -150,7 +159,7 @@ def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list
         return {}
     out: dict[int, list[tuple[float, float, float, float]]] = {}
     for source, piece in zip(load_paragraphs(book), pieces):
-        if piece.strokes and translations.get(source, source) != source:
+        if piece.strokes and translations.get(source, translations.get(piece_key(source, piece), source)) != source:
             for page, *box in piece.strokes:
                 out.setdefault(page, []).append(tuple(box))
     return out

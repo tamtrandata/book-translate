@@ -220,6 +220,9 @@ def selected(book: bk.Book, engine, pages: int) -> tuple[list[str], list | None,
     """The paragraphs that sit on pages 1..`pages`, with their pieces, chosen from the read book."""
     paragraphs = bk.load_paragraphs(book)
     pieces = bk.load_pieces(book)
+    if book.pair.src == "zh" and (not pieces or len(pieces) != len(paragraphs)
+                                   or any(p.page is None or p.box is None or p.occurrence is None for p in pieces)):
+        raise ValueError("Thiếu nguồn trang từng mảnh; hãy đọc lại sách trước khi chọn mẫu.")
     places = review.locations(book, engine)
     chosen: list[int] = []
     pages_of: dict[int, int] = {}

@@ -131,14 +131,16 @@ are not read, and OCR can misread a label.
 
 Released BabelDOC 0.8.2 prints Vietnamese in Noto Serif, about a fifth wider than usual book faces, and shrinks a
 paragraph to 70% before it makes the box any larger, so body text comes out in many sizes. `vendor/babeldoc/booktrans.patch`
-changes three things in its Rust code: it accepts fonts BabelDOC does not ship, it widens a box to the column edge before
-shrinking (and no longer grows boxes downwards), and it sets each paragraph's line pitch from the same paragraph in the
-source page (falling back to 1.2 for Latin and 1.5 for CJK when the source paragraph has fewer than two lines). booktrans
-then prints Vietnamese serif text in Crimson Pro (OFL, in `src/booktrans/fonts/crimson-pro`).
+accepts fonts BabelDOC does not ship, widens a box to the column edge before shrinking (and no longer grows boxes
+downwards), and sets each paragraph's line pitch from the same paragraph in the source page (falling back to 1.2 for Latin
+and 1.5 for CJK when the source paragraph has fewer than two lines). It also supplies source positions to booktrans so
+Chinese fragments can be matched safely when rendering. booktrans prints Vietnamese serif text in Crimson Pro (OFL, in
+`src/booktrans/fonts/crimson-pro`).
 
 The patched build is committed as a wheel in `vendor/babeldoc` and pinned by hash in `uv.lock`, so `uv sync` needs no Rust.
 It exists for macOS 11+ on Apple Silicon only; on other machines `uv sync` installs BabelDOC 0.8.2 from PyPI and pages are
-typeset as before, in Noto Serif. To change the patch, edit `booktrans.patch`, raise the `+booktrans.N` version in it, run
+typeset as before, in Noto Serif. Chinese-source books require the patched wheel and are refused without it rather than
+being rendered with uncertain positions. To change the patch, edit `booktrans.patch`, raise the `+booktrans.N` version in it, run
 `vendor/babeldoc/build.sh` (needs Rust), point `[tool.uv.sources]` at the new wheel and run `uv lock`.
 
 ## Text that does not fit

@@ -9,6 +9,7 @@ back at a point that keeps every placeholder with the fragment that owned it.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -28,6 +29,24 @@ class Piece:
     strokes: tuple[tuple[int, float, float, float, float], ...] = ()  # (page from 0, box) of the strokes in `shown`
     inexact: bool = False  # a drawn bracket had to go after a placeholder: a formula may not print as it was
     interrupted: bool = False  # something printed that no paragraph holds lies between it and the next paragraph
+    page: int | None = None
+    box: tuple[float, float, float, float] | None = None
+    order: int | None = None
+    occurrence: int | None = None
+    glyph_text: str | None = None
+    page_height: float | None = None
+    start_anchor: tuple[int, int, int] | None = None
+    end_anchor: tuple[int, int, int] | None = None
+
+
+def occurrence_key(page: int, index: int, source: str) -> str:
+    return "@booktrans-occurrence:" + json.dumps([page, index, source], ensure_ascii=False, separators=(",", ":"))
+
+
+def piece_key(source: str, piece: Piece | None) -> str:
+    if piece is None or piece.page is None or piece.occurrence is None:
+        return source
+    return occurrence_key(piece.page, piece.occurrence, source)
 
 
 @dataclass(frozen=True)
@@ -38,6 +57,8 @@ class Unit:
     seams: tuple[str | None, ...] | None = None  # between parts: a cut marker, or None for a plain join
     formulas: tuple[tuple[str, ...], ...] | None = None  # the formulas of each part
     verbatim: bool = False  # a formula or code on a line of its own: never sent, answered with itself
+    joins: tuple[str, ...] | None = None
+    keys: tuple[str, ...] | None = None
 
     @property
     def shown_parts(self) -> tuple[str, ...]:
@@ -53,8 +74,10 @@ class Unit:
         if self.dropcap:
             return "".join(parts)
         out = parts[0]
-        for seam, part in zip(self.seams or (None,) * (len(parts) - 1), parts[1:]):
-            out += (f" {seam} " if seam else " ") + part
+        seams = self.seams or (None,) * (len(parts) - 1)
+        joins = self.joins or (" ",) * (len(parts) - 1)
+        for seam, join, part in zip(seams, joins, parts[1:]):
+            out += (f" {seam} " if seam else join) + part
         return out
 
 
@@ -116,6 +139,64 @@ def _seam(n: int) -> str:
     return "{cut%d}" % n
 
 
+def _geometry_join(a: Piece, b: Piece, before: str, after: str) -> bool:
+    if not (a.box and b.box and a.page and b.page and a.glyph_text is not None and b.glyph_text is not None):
+        return False
+    if not _can_join(before, after, len(before)) or re.match(r"\s*(?:\d+[.、]|[一二三四五六七八九十]+[.、])", after):
+        return False
+    ax, ay, aX, aY = a.box
+    bx, by, bX, bY = b.box
+    if a.page == b.page:
+        overlap = min(aY, bY) - max(ay, by)
+        adjacent = (a.end_anchor is not None and b.start_anchor is not None
+                    and a.end_anchor[:2] == b.start_anchor[:2]
+                    and a.end_anchor[2] + 1 == b.start_anchor[2])
+        return adjacent and 0 <= bx - aX <= 5 and overlap >= 0.45 * min(aY - ay, bY - by)
+    return bool(b.page == a.page + 1 and a.page_height and b.page_height
+                and aY >= 0.85 * a.page_height and by <= 0.15 * b.page_height
+                and abs(ax - bx) <= 15 and abs(aX - bX) <= 15)
+
+
+def _group_located(paragraphs: list[str], pieces: list[Piece]) -> list[Unit]:
+    pages: dict[str, set[int]] = {}
+    for text, pc in zip(paragraphs, pieces):
+        pages.setdefault("".join(text.split()), set()).add(pc.page)
+
+    def footer(i: int) -> bool:
+        pc, text = pieces[i], paragraphs[i]
+        return bool(pc.box and pc.page_height and pc.box[1] >= 0.91 * pc.page_height
+                    and (len(pages["".join(text.split())]) > 1 or re.fullmatch(r"\s*-?\s*\d+\s*-?\s*", text)))
+
+    groups: list[list[int]] = []
+    active: int | None = None
+    for i, pc in enumerate(pieces):
+        if footer(i):
+            groups.append([i])
+            continue
+        prev = groups[active][-1] if active is not None else None
+        if (prev is not None and not pc.standalone and not pieces[prev].standalone
+                and _geometry_join(pieces[prev], pc, pieces[prev].glyph_text or "", pc.glyph_text or "")
+                and sum(len(paragraphs[k]) for k in groups[active]) + len(paragraphs[i]) <= MAX_UNIT_CHARS):
+            groups[active].append(i)
+        else:
+            groups.append([i])
+            active = len(groups) - 1
+
+    result = []
+    for indexes in groups:
+        parts = tuple(paragraphs[i] for i in indexes)
+        shown = tuple(pieces[i].shown or pieces[i].glyph_text or paragraphs[i] for i in indexes)
+        formulas = tuple(pieces[i].formulas for i in indexes)
+        joins = tuple("" if left and right and _cjk(left[-1]) and _cjk(right[0]) else " "
+                      for left, right in zip(shown, shown[1:]))
+        result.append(Unit(parts, shown=shown if shown != parts else None,
+                           formulas=formulas if any(formulas) else None,
+                           verbatim=len(indexes) == 1 and pieces[indexes[0]].standalone == "formula",
+                           joins=joins if joins and any(join != " " for join in joins) else None,
+                           keys=tuple(piece_key(paragraphs[i], pieces[i]) for i in indexes)))
+    return result
+
+
 def group(paragraphs: list[str], pieces: list[Piece | None] | None = None) -> list[Unit]:
     """Units to translate, in reading order.
 
@@ -126,6 +207,9 @@ def group(paragraphs: list[str], pieces: list[Piece | None] | None = None) -> li
     sentence before it.
     """
     pieces = pieces if pieces is not None else [None] * len(paragraphs)
+    if (pieces and len(pieces) == len(paragraphs) and all(pc is not None and pc.page is not None for pc in pieces)
+            and any(_cjk(text) for text in paragraphs)):
+        return _group_located(paragraphs, pieces)
     shown = [pc.shown if pc is not None and pc.shown else p for p, pc in zip(paragraphs, pieces)]
     units: list[dict] = []
     open_unit: int | None = None  # the unit whose sentence may still go on, after the pieces between

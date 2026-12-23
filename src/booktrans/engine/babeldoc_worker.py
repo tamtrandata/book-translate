@@ -60,12 +60,18 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
     from babeldoc.translator.translator import BaseTranslator
 
     from booktrans.engine import assets, fonts
+    from booktrans.engine.occurrences import verify_render
+    from booktrans.paragraphs import occurrence_key
 
     assets.install()
     fonts.install(job["lang_out"])
     collected: list[str] = []
+    occurrences: list[dict] = []
     mapping: dict[str, str] = job.get("translations", {})
     collect = job["mode"] == "collect"
+    expected = job.get("expected_occurrences")
+    selected_pages = set(job.get("selected_pages", []))
+    edits = job.get("occurrence_edits", {})
 
     class MapTranslator(BaseTranslator):
         name = "booktrans"
@@ -75,9 +81,21 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
             self.model = "booktrans"
 
         def do_translate(self, text, rate_limit_params=None):
-            if collect:
-                collected.append(text)
-                return text
+            if collect or expected is not None:
+                if rate_limit_params and "booktrans_page_index" in rate_limit_params:
+                    occurrences.append({"text": text, "occurrence": rate_limit_params})
+                elif expected is not None:
+                    occurrences.append({"text": text, "occurrence": rate_limit_params})
+                if collect:
+                    collected.append(text)
+                    return text
+            if expected is not None:
+                meta = rate_limit_params or {}
+                page = meta.get("booktrans_page_index")
+                index = meta.get("booktrans_paragraph_index")
+                if page is None or index is None or page + 1 not in selected_pages:
+                    return text
+                return edits.get(text, mapping.get(occurrence_key(page + 1, index, text), text))
             if text in mapping:
                 return mapping[text]
             return text
@@ -134,7 +152,9 @@ def run(job: dict, emit: Callable[[dict], None]) -> dict:
                 result["mono"] = str(r.mono_pdf_path) if r.mono_pdf_path else None
 
     asyncio.run(go())
-    return {"collected": collected, "mono": result.get("mono")}
+    if expected is not None:
+        verify_render(expected, occurrences, list(selected_pages), mapping, edits)
+    return {"collected": collected, "occurrences": occurrences, "mono": result.get("mono")}
 
 
 def main() -> None:
