@@ -7,9 +7,6 @@ the way the model drew the real page. Item 2's last half line sits 4 pt lower, a
 did on the real page, so its characters cross the item's box and fall to the page-wide box. The source text is
 the Daodejing, in the public domain; the Vietnamese is written for this test. Run with: pytest -m e2e"""
 import json
-import os
-import subprocess
-import sys
 from importlib.metadata import version
 from pathlib import Path
 
@@ -17,10 +14,11 @@ import pymupdf
 import pytest
 
 from booktrans.book import Book, prepare
-from booktrans.engine.babeldoc_engine import BabelDocEngine
 from booktrans.engine.fonts import is_patched
 from booktrans.languages import Pair
 from booktrans.paragraphs import occurrence_key
+
+from replay_engine import ReplayEngine
 
 try:
     from babeldoc.const import get_cache_file_path
@@ -74,19 +72,6 @@ def page_with_list(pdf: Path) -> list[list[float]]:
     return boxes
 
 
-class ReplayEngine(BabelDocEngine):
-    """BabelDocEngine whose worker takes the layout model's answer from `layout` instead of running the model."""
-
-    layout: Path
-
-    def _run_worker(self, job_file, errors, progress):
-        script = Path(__file__).with_name("layout_replay_worker.py")
-        env = {**os.environ, "BOOKTRANS_LAYOUT_REPLAY": str(self.layout)}
-        with errors.open("wb") as err:
-            return subprocess.run([sys.executable, str(script), str(job_file)], env=env,
-                                  stdout=subprocess.DEVNULL, stderr=err).returncode
-
-
 def answer_for(text: str) -> str:
     for number, answer in enumerate(ANSWERS, 1):
         if text.startswith(f"{number}."):
@@ -136,6 +121,7 @@ def test_the_translation_of_such_a_paragraph_keeps_its_size(printed):
         return [(text, size) for text, size in lines if text.strip() and text.strip() in ANSWERS[number]]
 
     own = printed_of(LOWERED)
-    assert " ".join(text for text, _ in own).split() == ANSWERS[LOWERED].split()
+    # BabelDOC may end a line inside a word that has an accented letter ("là" / "m"), so compare the letters.
+    assert "".join(text for text, _ in own).replace(" ", "") == ANSWERS[LOWERED].replace(" ", "")
     neighbours = [size for number in range(len(ANSWERS)) if number != LOWERED for _, size in printed_of(number)]
     assert min(size for _, size in own) >= min(neighbours) - 1.0

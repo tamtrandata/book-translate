@@ -139,8 +139,11 @@ paragraph to 70% before it makes the box any larger, so body text comes out in m
 accepts fonts BabelDOC does not ship, widens a box to the column edge before shrinking (and no longer grows boxes
 downwards), lets a paragraph whose source shows one line (a footer, a short fragment) also grow to the left, as far as
 its text needs, and sets each paragraph's line pitch from the same paragraph in the source page (falling back to 1.2 for Latin
-and 1.5 for CJK when the source paragraph has fewer than two lines). It also supplies source positions to booktrans so
-Chinese fragments can be matched safely when rendering.
+and 1.5 for CJK when the source paragraph has fewer than two lines). When a paragraph with several source lines does not fit
+at full size, the patch moves its lines closer together before it shrinks the text, from the source's pitch down to the usual
+one for the size, taking the widest spacing that lets the text fit. Without that, a paragraph that the source spread over a
+small box (three lines 18 pt apart in a box 55 pt high) was held to those three lines and printed at 6 pt. It also supplies
+source positions to booktrans so Chinese fragments can be matched safely when rendering.
 
 The layout model sometimes ends a region in the middle of a printed line, and BabelDOC then makes the rest of that line a
 paragraph of its own, with a box lying over the line above. The patch rejoins such a rest with the paragraph it continues
@@ -170,7 +173,8 @@ being rendered with uncertain positions. To change the patch, edit `booktrans.pa
 ## Text that does not fit
 
 BabelDOC chooses type sizes in its compiled typesetter. The patched one first widens a paragraph's box to the
-right edge of the text column and only then shrinks the text, and never grows a box downwards. A footer or a short
+right edge of the text column (it stops short of a picture beside the box), then (for a paragraph whose source shows
+several lines) tries its lines closer together, and only then shrinks the text, and never grows a box downwards. A footer or a short
 fragment, whose source shows one line, may also grow to the left up to its nearest neighbour or the column edge,
 and a symbol lying inside its box does not stop it growing to the right. A Vietnamese footer can run two to three
 times longer than the Chinese one; with a box as wide as the source it was printed at 3 to 5 pt. The patch sets no
@@ -211,8 +215,8 @@ other paragraph stays in the cache.
 
 BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
 compares the printed lines with the translations to find cut words and two words printed as one. One
-translated paragraph can print as several text blocks, because BabelDOC keeps the source's line pitch
-when it sets the text smaller, so a line is compared with the next block's first line when that block
+translated paragraph can print as several text blocks, because BabelDOC keeps as much of the source's
+line pitch as the text allows, so a line is compared with the next block's first line when that block
 carries on from it (below it, starting left of where the line ends). A line that ends after a full-width
 closing mark or stop (】 」 ） 。 ，) is never a cut, even though the translation runs the next word on after
 the mark ("dung】Đây"); a line that ends on an opening mark (【) still is. For each cut word it widens the

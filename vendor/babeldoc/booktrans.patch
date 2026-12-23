@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..be20817 100644
+index b6e1877..0217697 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.5"
++version = "0.8.2+booktrans.6"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -136,10 +136,10 @@ index 94771d5..81d1665 100644
          add_spaces_to_lines(&mut p.lines)?;
          p.spacing()?;
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
-index ccabbc6..2ca07dc 100644
+index ccabbc6..1946105 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
 +++ b/rust/pipeline_stages/src/stages/typesetting.rs
-@@ -24,6 +24,10 @@ use std::{
+@@ -24,6 +24,15 @@ use std::{
  
  const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.typesetting";
  
@@ -147,10 +147,15 @@ index ccabbc6..2ca07dc 100644
 +/// so the text keeps as much of the right edge as it can.
 +const LEFT_GROWTH_STEPS: usize = 16;
 +
++/// A paragraph that would shrink is first tried with its lines this many pitches closer together,
++/// from the source pitch down to the usual one for its size, so it keeps as much of the source
++/// spacing as its text allows.
++const PITCH_TIGHTENING_STEPS: usize = 8;
++
  fn need<T>(v: Option<T>, s: &str) -> Result<T, StageError> {
      v.ok_or_else(|| StageError::failed(s))
  }
-@@ -1009,6 +1013,85 @@ struct PreparedParagraphUnits {
+@@ -1009,6 +1018,85 @@ struct PreparedParagraphUnits {
      fallback_source_content: Vec<AddDebugInformationParagraphContent>,
      missing_style_skipped: bool,
      is_non_retryable: bool,
@@ -236,7 +241,7 @@ index ccabbc6..2ca07dc 100644
  }
  
  impl Typesetting {
-@@ -1152,6 +1235,7 @@ impl Typesetting {
+@@ -1152,6 +1240,7 @@ impl Typesetting {
              ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
              ParagraphOrigin::ContentFilterHint { .. } => true,
          };
@@ -244,7 +249,7 @@ index ccabbc6..2ca07dc 100644
          let mut out = Vec::new();
          let mut missing_style_skipped = false;
          for comp in p.content() {
-@@ -1204,6 +1288,7 @@ impl Typesetting {
+@@ -1204,6 +1293,7 @@ impl Typesetting {
              fallback_source_content,
              missing_style_skipped,
              is_non_retryable,
@@ -252,31 +257,37 @@ index ccabbc6..2ca07dc 100644
          })
      }
  
-@@ -1213,6 +1298,7 @@ impl Typesetting {
+@@ -1213,6 +1303,8 @@ impl Typesetting {
          b: &BoundingBox,
          scale: f64,
          line_skip: f64,
 +        source_line_pitch: Option<f64>,
++        pitch_mix: f64,
          first_line_indent: bool,
          english: bool,
      ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
-@@ -1315,9 +1401,12 @@ impl Typesetting {
+@@ -1315,9 +1407,17 @@ impl Typesetting {
                      .copied()
                      .fold(f64::NEG_INFINITY, f64::max);
                  let modeh = mode(&line_heights)?;
 -                y -= (dominant * scale * line_skip)
 -                    .max(modeh * line_skip)
 -                    .max(maxh * 1.05);
-+                y -= match source_line_pitch {
-+                    Some(pitch) => pitch.max(maxh * 1.05),
-+                    None => (dominant * scale * line_skip)
-+                        .max(modeh * line_skip)
-+                        .max(maxh * 1.05),
++                // `pitch_mix` 1 keeps the source pitch, 0 is the usual pitch for the size, which a
++                // source with lines closer than that keeps as it is.
++                let usual = (dominant * scale * line_skip).max(modeh * line_skip);
++                let pitch = match source_line_pitch {
++                    Some(source) => {
++                        let tight = source.min(usual);
++                        tight + (source - tight) * pitch_mix
++                    }
++                    None => usual,
 +                };
++                y -= pitch.max(maxh * 1.05);
                  line_height = 0.;
                  line_heights.clear();
                  if y < by {
-@@ -1344,9 +1433,13 @@ impl Typesetting {
+@@ -1344,9 +1444,13 @@ impl Typesetting {
          Ok((out, fit))
      }
  
@@ -293,7 +304,7 @@ index ccabbc6..2ca07dc 100644
          let mut boxes = Vec::new();
          for (i, p) in page.paragraphs().iter().enumerate() {
              if i == exclude_para_idx {
-@@ -1376,13 +1469,32 @@ impl Typesetting {
+@@ -1376,17 +1480,66 @@ impl Typesetting {
                  boxes.push(*c.bounding_box());
              }
          }
@@ -327,10 +338,20 @@ index ccabbc6..2ca07dc 100644
              } else if x > cx && y < cy2 && y2 > cy {
                  limit = limit.min(x);
              }
-@@ -1390,6 +1502,20 @@ impl Typesetting {
-         limit
-     }
- 
+         }
++        if !bottom {
++            // The text of a widened box would print over a picture that lies to its right. A picture
++            // that already overlaps the box (a pencil over a footer line) stops no widening.
++            for form in page.forms() {
++                let c = form.bounding_box();
++                if c.x >= cx2 && c.y < cy2 && c.y2 > cy {
++                    limit = limit.min(c.x);
++                }
++            }
++        }
++        limit
++    }
++
 +    /// The leftmost x the box may grow to: the nearest neighbour on its left, or the page edge.
 +    fn conflict_left(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize) -> f64 {
 +        let mut limit = page.cropbox().x;
@@ -342,13 +363,16 @@ index ccabbc6..2ca07dc 100644
 +                limit = limit.max(candidate.x2);
 +            }
 +        }
-+        limit
-+    }
-+
-     #[allow(clippy::too_many_arguments)]
-     fn optimal_on_box(
-         &self,
-@@ -1401,6 +1527,7 @@ impl Typesetting {
++        for form in page.forms() {
++            let c = form.bounding_box();
++            if c.x2 <= b.x && c.y < b.y2 && c.y2 > b.y {
++                limit = limit.max(c.x2);
++            }
++        }
+         limit
+     }
+ 
+@@ -1401,6 +1554,7 @@ impl Typesetting {
          units: &mut [TypesettingUnit],
          initial: f64,
          english: bool,
@@ -356,7 +380,7 @@ index ccabbc6..2ca07dc 100644
          apply: bool,
          expanded_box: &mut bool,
          ever_failed_render: &mut bool,
-@@ -1409,11 +1536,24 @@ impl Typesetting {
+@@ -1409,11 +1563,26 @@ impl Typesetting {
              return Ok((initial, Vec::new(), false));
          };
          let mut scale = initial;
@@ -365,6 +389,8 @@ index ccabbc6..2ca07dc 100644
 +        let skip = if self.is_cjk { 1.5 } else { 1.2 };
 +        let mut widened = false;
 +        let mut widened_left = false;
++        let mut tightened = false;
++        let mut pitch_mix = 1.;
 +        // Edges of the page's text column. A page with no paragraph wider than half of it has no
 +        // known column, and the infinities then keep every box at its source width.
 +        let (column_left, column_right) = {
@@ -380,11 +406,11 @@ index ccabbc6..2ca07dc 100644
          while scale >= 0.1 {
              if let Ok((placed, fit)) =
 -                self.layout(units, &b, scale, skip, first_line_indent, english)
-+                self.layout(units, &b, scale, skip, source_line_pitch, first_line_indent, english)
++                self.layout(units, &b, scale, skip, source_line_pitch, pitch_mix, first_line_indent, english)
              {
                  if fit {
                      let mut failed = false;
-@@ -1460,33 +1600,56 @@ impl Typesetting {
+@@ -1460,33 +1629,83 @@ impl Typesetting {
              if is_non_retryable {
                  return Ok((scale, Vec::new(), false));
              }
@@ -407,8 +433,6 @@ index ccabbc6..2ca07dc 100644
 -                        expanded = true;
 -                    }
 -                    expand = 2;
--                }
--                if expanded {
 +            // A short source line has a short box: the column space to its right is used up
 +            // before any shrinking, and the wider box is tried again at the full size.
 +            // Boxes never grow downwards, so paragraphs keep their place on the page.
@@ -423,10 +447,9 @@ index ccabbc6..2ca07dc 100644
 +                    b.x2 = x;
 +                    *expanded_box = true;
 +                    scale = initial;
-                     continue;
++                    continue;
                  }
--                if expand < 2 {
--                    scale = 1.;
+-                if expanded {
 +            }
 +            // A paragraph whose source shows one line only (a footer, a short fragment) is as wide
 +            // as its source text, and has room on its left as well. The box grows only as far as
@@ -447,6 +470,7 @@ index ccabbc6..2ca07dc 100644
 +                            initial,
 +                            skip,
 +                            source_line_pitch,
++                            pitch_mix,
 +                            first_line_indent,
 +                            english,
 +                        ) {
@@ -457,14 +481,42 @@ index ccabbc6..2ca07dc 100644
 +                    b.x = grown;
 +                    *expanded_box = true;
 +                    scale = initial;
-+                    continue;
+                     continue;
                  }
+-                if expand < 2 {
+-                    scale = 1.;
++            }
++            // A paragraph that shows several source lines keeps their pitch, which can be much wider
++            // than the usual one for its size (three lines 18 pt apart in a 55 pt box). Before
++            // its text shrinks, the lines move closer, as far as the text needs and no closer than
++            // the usual pitch; if it still does not fit at full size, it shrinks with lines at that pitch.
++            if !tightened && source_line_pitch.is_some() {
++                tightened = true;
++                pitch_mix = 0.;
++                for step in 1..=PITCH_TIGHTENING_STEPS {
++                    let mix = 1. - step as f64 / PITCH_TIGHTENING_STEPS as f64;
++                    if let Ok((_, true)) = self.layout(
++                        units,
++                        &b,
++                        initial,
++                        skip,
++                        source_line_pitch,
++                        mix,
++                        first_line_indent,
++                        english,
++                    ) {
++                        pitch_mix = mix;
++                        break;
++                    }
+                 }
++                scale = initial;
++                continue;
              }
 +            scale -= if scale > 0.6 { 0.05 } else { 0.1 };
          }
          if english {
              // Retry non-English wrapping from the locally expanded trial box without
-@@ -1501,6 +1664,7 @@ impl Typesetting {
+@@ -1501,6 +1720,7 @@ impl Typesetting {
                  units,
                  initial,
                  false,
@@ -472,7 +524,7 @@ index ccabbc6..2ca07dc 100644
                  apply,
                  expanded_box,
                  ever_failed_render,
-@@ -1574,6 +1738,7 @@ impl Typesetting {
+@@ -1574,6 +1794,7 @@ impl Typesetting {
              &mut prepared.units,
              initial,
              true,
@@ -480,7 +532,7 @@ index ccabbc6..2ca07dc 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1665,6 +1830,7 @@ impl Typesetting {
+@@ -1665,6 +1886,7 @@ impl Typesetting {
              &mut units,
              initial_scale,
              true,
@@ -488,7 +540,7 @@ index ccabbc6..2ca07dc 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1726,6 +1892,7 @@ impl Typesetting {
+@@ -1726,6 +1948,7 @@ impl Typesetting {
                              &mut prepared.units,
                              1.,
                              true,
@@ -496,7 +548,7 @@ index ccabbc6..2ca07dc 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
-@@ -1785,6 +1952,7 @@ impl Typesetting {
+@@ -1785,6 +2008,7 @@ impl Typesetting {
                              &mut units,
                              1.,
                              true,
