@@ -1,5 +1,6 @@
 """Intent: the captain chose to find words cut at a line end, re-lay the page and list what is left
-(review of DISS-4, 'từ tiếng Việt bị cắt đôi ở cuối dòng')."""
+(review of DISS-4, 'từ tiếng Việt bị cắt đôi ở cuối dòng'), including a word cut between two text blocks of
+the page (DISS-82, 'chữ tuổi hay lập ở trang 7 không còn in thành t|uổi, lậ|p')."""
 import json
 import re
 from pathlib import Path
@@ -8,19 +9,28 @@ import pymupdf
 import pytest
 
 from booktrans import book as bk
+from booktrans.engine.fonts import FONT_DIR
 from booktrans.languages import parse_pair
 from booktrans.linebreaks import BrokenWord, NUDGE, find_line_defects, find_wide_gaps, nudge
 
 
-def pdf_with_lines(path, *lines, footer=""):
+def pdf_with_lines(path, *lines, footer="", pitch=14, size=11, vietnamese=False):
     doc = pymupdf.open()
     page = doc.new_page(width=420, height=595)
+    font = {}
+    if vietnamese:
+        page.insert_font(fontname="crimson", fontfile=str(FONT_DIR / "CrimsonPro-Regular.ttf"))
+        font = {"fontname": "crimson"}
     for i, line in enumerate(lines):
-        page.insert_text((50, 100 + 14 * i), line, fontsize=11)
+        page.insert_text((50, 100 + pitch * i), line, fontsize=size, **font)
     if footer:
         page.insert_text((50, 500), footer, fontsize=11)
     doc.save(path)
     return path
+
+
+def text_blocks(path):
+    return [b for b in pymupdf.open(path)[0].get_text("blocks") if b[6] == 0]
 
 
 def defects(tmp_path, lines, *translations):
@@ -64,6 +74,42 @@ def test_ordinary_line_ends_are_not_found(tmp_path):
 def test_a_line_end_is_not_a_cut_when_the_spaced_words_are_in_the_translation(tmp_path):
     cut, _ = defects(tmp_path, ["Co hai con", "tho"], "Co hai con tho", "contho la mot ten rieng")
     assert cut == []
+
+
+# Page 7 of the Chinese test book: BabelDOC sets the text smaller but keeps the source's 18 pt line pitch, which
+# PyMuPDF reads as two text blocks at 10.8 pt.
+PAGE_7_LINES = ["Phong Hoa” của Đại học Quốc lậ", "p Thành Công http://www.lib.ncku.edu.tw/service/ex"]
+PAGE_7_TRANSLATION = ("Thêm thông tin: Triển lãm đặc biệt tưởng niệm bà Lâm Hải Âm “Hải Âm Phong Hoa” "
+                      "của Đại học Quốc lập Thành Công http://www.lib.ncku.edu.tw/service/ex")
+
+
+def test_a_word_cut_between_two_text_blocks_is_found(tmp_path):
+    pdf = pdf_with_lines(tmp_path / "p7.pdf", *PAGE_7_LINES, pitch=18, size=10.8, vietnamese=True)
+    assert len(text_blocks(pdf)) == 2  # the fixture really puts the two pieces in different blocks
+    cut, glued = find_line_defects(pdf, {"p": PAGE_7_TRANSLATION})
+    assert [(b.page, b.before.split()[-1], b.after.split()[0]) for b in cut] == [(1, "lậ", "p")] and glued == []
+
+
+def pdf_with_text_at(path, *placed):
+    doc = pymupdf.open()
+    page = doc.new_page(width=420, height=595)
+    page.insert_font(fontname="crimson", fontfile=str(FONT_DIR / "CrimsonPro-Regular.ttf"))
+    for x, y, text in placed:
+        page.insert_text((x, y), text, fontsize=10.8, fontname="crimson")
+    doc.save(path)
+    return path
+
+
+@pytest.mark.parametrize("first, second", [
+    pytest.param((50, 500), (100, 100), id="a block above the line, listed after it in the page's order"),
+    pytest.param((50, 100), (50, 300), id="a block far below"),
+    pytest.param((50, 100), (230, 118), id="a block below that starts to the right of where the line ends"),
+])
+def test_lines_in_two_text_blocks_that_do_not_run_on_from_each_other_are_not_one_word(tmp_path, first, second):
+    pdf = pdf_with_text_at(tmp_path / "c.pdf", (*first, "của Đại học Quốc lậ"), (*second, "p Thành Công và"))
+    assert len(text_blocks(pdf)) == 2
+    cut, glued = find_line_defects(pdf, {"p": PAGE_7_TRANSLATION})
+    assert cut == [] and glued == []
 
 
 def test_two_words_printed_as_one_are_found(tmp_path):
@@ -118,8 +164,8 @@ class LayoutEngine:
     'thay' is cut after its first letter unless a wider gap precedes it; with `glues`, the first wider gap
     prints its word glued to the one before; 'quen' is always cut. The page footer says how many wider
     gaps the text it was rendered from holds."""
-    def __init__(self, obeys=True, glues=False):
-        self.obeys, self.glues = obeys, glues
+    def __init__(self, obeys=True, glues=False, pitch=14):
+        self.obeys, self.glues, self.pitch = obeys, glues, pitch
         self.texts = []
 
     def render(self, pdf, translations, out_pdf, work, pages=None):
@@ -137,7 +183,8 @@ class LayoutEngine:
 
         laid = re.sub(r"\s*\n\s*", "", text).replace("quen", "q\0uen")
         laid = re.sub(f"(?:{re.escape(NUDGE)})?thay", place, laid)
-        pdf_with_lines(out_pdf, *[ln.strip(" \u00a0") for ln in laid.split("\0")], footer=f"gaps={text.count(NUDGE)}")
+        pdf_with_lines(out_pdf, *[ln.strip(" \u00a0") for ln in laid.split("\0")], footer=f"gaps={text.count(NUDGE)}",
+                       pitch=self.pitch)
 
 
 def render(tmp_path, engine, text="mot hai ba thay bon nam"):
@@ -177,6 +224,15 @@ def test_a_cut_word_is_re_laid_and_the_report_is_clean(tmp_path):
     assert len(engine.texts) == 2 and "\n" not in engine.texts[1] and NUDGE in engine.texts[1]
     assert report["broken_words"] == [] and report["glued_words"] == [] and report["broken_word_render_passes"] == 1
     assert report["wide_gaps"] == []
+    assert "mot hai ba" in pymupdf.open(full)[0].get_text()
+
+
+def test_a_word_cut_between_two_text_blocks_is_re_laid(tmp_path):
+    engine = LayoutEngine(pitch=18)
+    report, full = render(tmp_path, engine)
+    assert len(text_blocks(full)) == 3  # two lines in two blocks, and the footer
+    assert len(engine.texts) == 2 and NUDGE in engine.texts[1]
+    assert report["broken_words"] == [] and report["broken_word_render_passes"] == 1
     assert "mot hai ba" in pymupdf.open(full)[0].get_text()
 
 
