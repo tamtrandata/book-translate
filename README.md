@@ -181,6 +181,16 @@ more than 15% smaller than the original, text over text, text cut off, source-la
 and lone letters erased because they look like a drop cap elsewhere. Review that list; nothing is
 cut from the meaning.
 
+The layout model also cuts the first few characters of a paragraph's first printed line (the 林海 of 林海音原名…) into
+a small box of its own, while the paragraph's box still spans the whole line. Translated apart, the fragment was either
+left in Chinese (a short one is never sent to the model) or printed as a name over the paragraph's first line.
+booktrans therefore reads a short Chinese box that lies at the very start of another box on the same page (its left
+edge within a few points of the other's, its top within a few points of the other's, and no wider than a third of it)
+as the start of that paragraph. The model receives both as one paragraph, the paragraph carries the fragment's words,
+and the fragment is printed as nothing, the way a drop cap is. Numbers and glossary names in the fragment are checked
+against the joined translation. A paragraph that gains a fragment and the three after it are asked again; every other
+translation stays in the cache.
+
 BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
 compares the printed lines with the translations to find cut words and two words printed as one. One
 translated paragraph can print as several text blocks, because BabelDOC keeps the source's line pitch

@@ -76,7 +76,7 @@ def key_source(key: str) -> str:
 @dataclass(frozen=True)
 class Unit:
     parts: tuple[str, ...]  # the paragraphs as BabelDOC asks for them: the keys of the translations
-    dropcap: bool = False  # parts == (capital letter, rest of the first word onward)
+    dropcap: bool = False  # parts == (what is printed apart from the paragraph's start, the paragraph): the first is blanked
     shown: tuple[str, ...] | None = None  # what the translator reads for each part; the parts when None
     seams: tuple[str | None, ...] | None = None  # between parts: a cut marker, or None for a plain join
     formulas: tuple[tuple[str, ...], ...] | None = None  # the formulas of each part
@@ -181,6 +181,44 @@ def _geometry_join(a: Piece, b: Piece, before: str, after: str) -> bool:
                 and abs(ax - bx) <= 15 and abs(aX - bX) <= 15)
 
 
+def _starts_inside(fragment: Piece, body: Piece) -> bool:
+    """The layout model cut `fragment` from the start of the first line of `body`, whose box still spans the line.
+
+    Measured on the sample book: a fragment is 25 pt wide and 11 to 15 pt high; its left edge is 1 to 5 pt right
+    of the body's, its top 0 to 3 pt below it. The margins leave room for the next book's rounding."""
+    if not (fragment.box and body.box and fragment.page == body.page):
+        return False
+    fx, fy, fX, fY = fragment.box
+    bx, by, bX, bY = body.box
+    return (bx - 3 <= fx <= bx + 8 and by - 3 <= fy <= by + 5 and fX <= bX and fY <= bY + 3
+            and fX - fx <= 0.3 * (bX - bx))
+
+
+def _head_fragments(paragraphs: list[str], pieces: list[Piece], skip: set[int]) -> dict[int, int]:
+    """body index -> index of the few characters the layout model cut from the start of its first line.
+
+    BabelDOC prints each as a paragraph of its own, so the fragment stays in Chinese over the translated line,
+    or is translated alone ("Lâm Hải" over the Vietnamese). Geometry finds the pair: the fragments are not
+    next to their bodies in the list, and the page's glyphs do not say which paragraph holds them."""
+    by_page: dict[int | None, list[int]] = {}
+    for i, pc in enumerate(pieces):
+        if i not in skip and not pc.standalone and pc.occurrence is not None:
+            by_page.setdefault(pc.page, []).append(i)
+    heads: dict[int, int] = {}
+    taken: set[int] = set()
+    for f, fragment in enumerate(pieces):
+        if (f in skip or f in heads or fragment.standalone or fragment.occurrence is None
+                or not _cjk(paragraphs[f]) or len("".join(paragraphs[f].split())) > 8):
+            continue
+        found = [b for b in by_page.get(fragment.page, ()) if b != f and b not in heads and b not in taken
+                 and _starts_inside(fragment, pieces[b])]
+        if found:
+            body = min(found, key=lambda b: (pieces[b].box[2] - pieces[b].box[0]) * (pieces[b].box[3] - pieces[b].box[1]))
+            heads[body] = f
+            taken.add(f)
+    return heads
+
+
 def _group_located(paragraphs: list[str], pieces: list[Piece]) -> list[Unit]:
     pages: dict[str, set[int]] = {}
     for text, pc in zip(paragraphs, pieces):
@@ -191,11 +229,18 @@ def _group_located(paragraphs: list[str], pieces: list[Piece]) -> list[Unit]:
         return bool(pc.box and pc.page_height and pc.box[1] >= 0.91 * pc.page_height
                     and (len(pages["".join(text.split())]) > 1 or re.fullmatch(r"\s*-?\s*\d+\s*-?\s*", text)))
 
+    head_of = _head_fragments(paragraphs, pieces, {i for i in range(len(pieces)) if footer(i)})
+    fragments = set(head_of.values())
     groups: list[list[int]] = []
     active: int | None = None
     for i, pc in enumerate(pieces):
+        if i in fragments:
+            continue  # grouped with the body it starts, where that comes
         if footer(i):
             groups.append([i])
+            continue
+        if i in head_of:
+            groups.append([head_of[i], i])  # `active` stays: the sentence before may still go on after it
             continue
         prev = groups[active][-1] if active is not None else None
         if (prev is not None and not pc.standalone and not pieces[prev].standalone
@@ -213,7 +258,8 @@ def _group_located(paragraphs: list[str], pieces: list[Piece]) -> list[Unit]:
         formulas = tuple(pieces[i].formulas for i in indexes)
         joins = tuple("" if left and right and _cjk(left[-1]) and _cjk(right[0]) else " "
                       for left, right in zip(shown, shown[1:]))
-        result.append(Unit(parts, shown=shown if shown != parts else None,
+        result.append(Unit(parts, dropcap=len(indexes) == 2 and indexes[1] in head_of,
+                           shown=shown if shown != parts else None,
                            formulas=formulas if any(formulas) else None,
                            verbatim=len(indexes) == 1 and pieces[indexes[0]].standalone == "formula",
                            joins=joins if joins and any(join != " " for join in joins) else None,
@@ -296,7 +342,8 @@ def split_translation(translated: str, parts: tuple[str, ...], dropcap: bool = F
         return [translated.strip()]
     if dropcap:
         # BabelDOC would draw the translated paragraph over the printed big letter (its lines beside
-        # the letter start at the margin), so the big letter is blanked and the body carries the word.
+        # the letter start at the margin), or over the fragment cut from its first line, so that part
+        # is blanked and the body carries its words.
         # BabelDOC treats an empty or ordinary-space translation as "no translation" and keeps the
         # letter; a zero-width space is accepted and draws nothing.
         return ["\u200b", translated.strip()]

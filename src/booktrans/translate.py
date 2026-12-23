@@ -186,7 +186,8 @@ class BookTranslator:
 
         # BabelDOC asks for a translation by source text only, so every lone "A" gets one answer.
         # When any "A" is a drop cap the answer must be the blank, or it would be drawn over its paragraph.
-        dropcap_letters = {u.parts[0] for u in units if u.dropcap}
+        # A unit with keys is answered by occurrence, so its blank reaches no other paragraph.
+        dropcap_letters = {u.parts[0] for u in units if u.dropcap and not u.keys}
 
         def work(i: int) -> None:
             if i < len(units) and self._answered_by_itself(units[i]):
@@ -382,17 +383,20 @@ class BookTranslator:
         for k, (part, piece) in enumerate(zip(unit.parts, pieces)):
             if unit.dropcap and k == 0:
                 continue
-            part_issues = check(shown[k], piece, self.pair, self.glossary, formulas[k]) if len(unit.parts) > 1 else issues
+            # A blanked first part hands its words to the body: only the whole unit says what the body must hold.
+            part_issues = (check(shown[k], piece, self.pair, self.glossary, formulas[k])
+                           if len(unit.parts) > 1 and not unit.dropcap else issues)
             body_kept = self._record(part, piece, part_issues, result, unit.keys[k] if unit.keys else part)
         if unit.dropcap:
             letter, blank = unit.parts[0], pieces[0]
+            key = unit.keys[0] if unit.keys else letter
             with self._lock:  # the big first letter is not a paragraph of its own
                 if body_kept:
                     # The body stays in the source language and still starts mid-word: keep its letter,
                     # unless another drop cap of the same letter already asked for the blank.
-                    result.translations.setdefault(letter, letter)
+                    result.translations.setdefault(key, letter)
                 else:
-                    result.translations[letter] = blank
+                    result.translations[key] = blank
                 result.total -= 1
 
     @staticmethod
