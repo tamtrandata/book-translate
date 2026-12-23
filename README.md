@@ -213,6 +213,18 @@ paragraph, as above: the model translates the number with the title ("I. Lý do 
 box is printed as nothing. A book translated earlier asks for that heading again the next time it is translated; every
 other paragraph stays in the cache.
 
+A printed line can also be cut into several boxes, and the reader may match none of the glyphs to a box: the layout model
+draws it a few points off the glyphs (the box of 智 in 人類的智慧 lies 2 pt below them) or ends it exactly on the edge of its
+last glyph (the box of 在「快樂」). Such a box could not join the boxes beside it, so it stood alone; spaced as the reader
+spaces Chinese characters ("在 「 快 樂 」"), it also passed for a few lone letters, and it was printed in Chinese. Now two
+neighbouring boxes of which at least one has no glyphs of its own join when the second starts between 3 pt before and
+8 pt after the first one's right edge and at least 45% of its height lies in the band the unit's boxes cover on the page.
+The usual joining checks still apply, except that a closing 」 or 』 does not end the sentence for such a join, as a
+quoted word ends before the line does. The model then translates the whole line, and the answer is cut in the order of
+the boxes. Spaced Chinese characters are no longer counted as lone letters, so a box that cannot join is sent to the
+model; a single Chinese character on its own is still not. A book translated earlier asks again for the units that
+changed; every other paragraph stays in the cache.
+
 BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
 compares the printed lines with the translations to find cut words and two words printed as one. One
 translated paragraph can print as several text blocks, because BabelDOC keeps as much of the source's

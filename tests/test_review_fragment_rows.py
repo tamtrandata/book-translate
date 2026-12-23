@@ -2,8 +2,7 @@
 
 On page 2 of the sample book (the real reading in tests/head_fragment_fixture.py) the layout model cuts 林海 from the
 first line of 林海音原名…; it is translated with that paragraph and printed blank (DISS-86), yet the review screen
-listed it as a row with nothing to read and nothing worth editing. Page 1 has no such row only because its source,
-`林 海`, is hidden as a keep-as-is word."""
+listed it as a row with nothing to read and nothing worth editing."""
 
 import json
 from dataclasses import asdict
@@ -57,9 +56,11 @@ def test_the_paragraph_the_fragment_starts_keeps_its_row_and_its_translation(boo
 
 
 def test_the_other_rows_of_both_pages_are_listed_as_before(book, tmp_path):
-    # Read off the screen before the change: page 2 listed these eight rows, the first of them the fragment.
+    # Read off the screen before DISS-91's change: page 2 listed these eight rows, the first of them the fragment.
+    # Row 17, the paragraph 37 年, 林海音和… that the fixture cuts to "37 年 , 林 海 音 和", was then missing from the
+    # list because spaced Chinese characters passed for lone letters (DISS-92); the real paragraph is long and listed.
     assert set(listed(book, tmp_path, 1)) == {1, 2, 5, 6, 7, 8}
-    assert set(listed(book, tmp_path, 2)) == {16, 18, 19, 20, 21, 22, 23}
+    assert set(listed(book, tmp_path, 2)) == {16, 17, 18, 19, 20, 21, 22, 23}
 
 
 def test_a_fragment_the_owner_edited_keeps_its_row_because_that_edit_still_prints(book, tmp_path):

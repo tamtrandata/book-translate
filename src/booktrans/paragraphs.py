@@ -129,12 +129,16 @@ def keep_as_is(text: str) -> bool:
         return True
     if letters <= 3 and bool(placeholder_counts(text)):
         return True
-    # Lone letters in a row ("p D H", "p H") are a formula whose brackets were drawn, not printed.
-    return letters <= 6 and all(len(w) == 1 for w in re.findall(r"[^\W\d_]+", plain))
+    # Lone letters in a row ("p D H", "p H") are a formula whose brackets were drawn, not printed. The reader
+    # also spaces Chinese characters apart ("在 「 快 樂 」"), where each one is a word, not a lone letter.
+    return letters <= 6 and not _cjk(plain) and all(len(w) == 1 for w in re.findall(r"[^\W\d_]+", plain))
 
 
-def _ends_sentence(text: str) -> bool:
+def _ends_sentence(text: str, quote_ends: bool = True) -> bool:
+    """`quote_ends` False: a closing 」 or 』 ends the sentence only after a stop, as in 。」, not after a quoted word."""
     t = text.rstrip()
+    if not quote_ends:
+        t = t.rstrip("」』")
     return not t or t.endswith(TERMINAL)
 
 
@@ -147,12 +151,12 @@ def _cjk(text: str) -> bool:
     return any("぀" <= ch <= "鿿" for ch in text[:20])
 
 
-def _can_join(prev: str, nxt: str, current_len: int) -> bool:
+def _can_join(prev: str, nxt: str, current_len: int, quote_ends: bool = True) -> bool:
     if current_len + len(nxt) > MAX_UNIT_CHARS:
         return False
     if not (is_balanced(prev) and is_balanced(nxt)):
         return False
-    if _ends_sentence(prev):
+    if _ends_sentence(prev, quote_ends):
         return False
     if _cjk(nxt):
         return True
@@ -163,11 +167,36 @@ def _seam(n: int) -> str:
     return "{cut%d}" % n
 
 
-def _geometry_join(a: Piece, b: Piece, before: str, after: str) -> bool:
-    if not (a.box and b.box and a.page and b.page and a.glyph_text is not None and b.glyph_text is not None):
+def _continues_line(line: list[Piece], b: Piece) -> bool:
+    """`b` sits where the printed line that `line` makes goes on. Used when either box has no glyphs of its own, so
+    where the glyphs lie says nothing.
+
+    Measured on the sample book: a box the layout model cut out of a line is 0 to 6.5 pt from the next one (a
+    full-width 」 or ， leaves half its width empty) or overlaps it by 1.1 pt. The boxes of 智 and 慧 are 9.5 and
+    6.9 pt high in a 12 pt line, one lying lower than its glyph and one higher, so they do not overlap each other
+    (2 pt apart) but each overlaps the band of the boxes around them; hence the band of the whole of `line`, not
+    the last box alone. The limits are a little wider than those measures."""
+    a = line[-1]
+    if not (a.box and b.box and a.page and a.page == b.page):
         return False
-    if not _can_join(before, after, len(before)) or re.match(r"\s*(?:\d+[.、]|[一二三四五六七八九十]+[.、])", after):
+    top = min(p.box[1] for p in line if p.box and p.page == b.page)
+    bottom = max(p.box[3] for p in line if p.box and p.page == b.page)
+    return (-3 <= b.box[0] - a.box[2] <= 8
+            and min(bottom, b.box[3]) - max(top, b.box[1]) >= 0.45 * (b.box[3] - b.box[1]))
+
+
+def _geometry_join(a: Piece, b: Piece, before: str, after: str, line: list[Piece] | None = None) -> bool:
+    if not (a.box and b.box and a.page and b.page):
         return False
+    unanchored = a.glyph_text is None or b.glyph_text is None
+    if unanchored and not (line and _continues_line(line, b)):
+        return False
+    if not _can_join(before, after, len(before), quote_ends=not unanchored):
+        return False
+    if re.match(r"\s*(?:\d+[.、]|[一二三四五六七八九十]+[.、])", after):
+        return False
+    if unanchored:
+        return True
     ax, ay, aX, aY = a.box
     bx, by, bX, bY = b.box
     if a.page == b.page:
@@ -263,7 +292,8 @@ def _group_located(paragraphs: list[str], pieces: list[Piece]) -> list[Unit]:
             continue
         prev = groups[active][-1] if active is not None else None
         if (prev is not None and not pc.standalone and not pieces[prev].standalone
-                and _geometry_join(pieces[prev], pc, pieces[prev].glyph_text or "", pc.glyph_text or "")
+                and _geometry_join(pieces[prev], pc, pieces[prev].glyph_text or paragraphs[prev],
+                                   pc.glyph_text or paragraphs[i], [pieces[k] for k in groups[active]])
                 and sum(len(paragraphs[k]) for k in groups[active]) + len(paragraphs[i]) <= MAX_UNIT_CHARS):
             groups[active].append(i)
         else:
