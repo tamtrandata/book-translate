@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..4965343 100644
+index b6e1877..be20817 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.4"
++version = "0.8.2+booktrans.5"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -136,10 +136,21 @@ index 94771d5..81d1665 100644
          add_spaces_to_lines(&mut p.lines)?;
          p.spacing()?;
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
-index ccabbc6..8eec088 100644
+index ccabbc6..2ca07dc 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
 +++ b/rust/pipeline_stages/src/stages/typesetting.rs
-@@ -1009,6 +1009,85 @@ struct PreparedParagraphUnits {
+@@ -24,6 +24,10 @@ use std::{
+ 
+ const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.typesetting";
+ 
++/// A box that grows to the left is tried at this many widths between its own and the widest,
++/// so the text keeps as much of the right edge as it can.
++const LEFT_GROWTH_STEPS: usize = 16;
++
+ fn need<T>(v: Option<T>, s: &str) -> Result<T, StageError> {
+     v.ok_or_else(|| StageError::failed(s))
+ }
+@@ -1009,6 +1013,85 @@ struct PreparedParagraphUnits {
      fallback_source_content: Vec<AddDebugInformationParagraphContent>,
      missing_style_skipped: bool,
      is_non_retryable: bool,
@@ -225,7 +236,7 @@ index ccabbc6..8eec088 100644
  }
  
  impl Typesetting {
-@@ -1152,6 +1231,7 @@ impl Typesetting {
+@@ -1152,6 +1235,7 @@ impl Typesetting {
              ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
              ParagraphOrigin::ContentFilterHint { .. } => true,
          };
@@ -233,7 +244,7 @@ index ccabbc6..8eec088 100644
          let mut out = Vec::new();
          let mut missing_style_skipped = false;
          for comp in p.content() {
-@@ -1204,6 +1284,7 @@ impl Typesetting {
+@@ -1204,6 +1288,7 @@ impl Typesetting {
              fallback_source_content,
              missing_style_skipped,
              is_non_retryable,
@@ -241,7 +252,7 @@ index ccabbc6..8eec088 100644
          })
      }
  
-@@ -1213,6 +1294,7 @@ impl Typesetting {
+@@ -1213,6 +1298,7 @@ impl Typesetting {
          b: &BoundingBox,
          scale: f64,
          line_skip: f64,
@@ -249,7 +260,7 @@ index ccabbc6..8eec088 100644
          first_line_indent: bool,
          english: bool,
      ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
-@@ -1315,9 +1397,12 @@ impl Typesetting {
+@@ -1315,9 +1401,12 @@ impl Typesetting {
                      .copied()
                      .fold(f64::NEG_INFINITY, f64::max);
                  let modeh = mode(&line_heights)?;
@@ -265,7 +276,79 @@ index ccabbc6..8eec088 100644
                  line_height = 0.;
                  line_heights.clear();
                  if y < by {
-@@ -1401,6 +1486,7 @@ impl Typesetting {
+@@ -1344,9 +1433,13 @@ impl Typesetting {
+         Ok((out, fit))
+     }
+ 
+-    fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
+-        let crop = page.cropbox();
+-        let mut limit = if bottom { crop.y * 1.1 } else { crop.x2 * 0.9 };
++    /// Boxes next to `b` that it must not grow into.
++    fn growth_obstacles(
++        &self,
++        b: &BoundingBox,
++        page: &TypesettingIrPage,
++        exclude_para_idx: usize,
++    ) -> Vec<BoundingBox> {
+         let mut boxes = Vec::new();
+         for (i, p) in page.paragraphs().iter().enumerate() {
+             if i == exclude_para_idx {
+@@ -1376,13 +1469,32 @@ impl Typesetting {
+                 boxes.push(*c.bounding_box());
+             }
+         }
++        boxes
++    }
++
++    /// How far right (or, with `bottom`, down) the box may grow. `inside_is_free` lets a box ignore
++    /// whatever already lies within its own width.
++    fn conflict(
++        &self,
++        b: &BoundingBox,
++        page: &TypesettingIrPage,
++        exclude_para_idx: usize,
++        bottom: bool,
++        inside_is_free: bool,
++    ) -> f64 {
++        let crop = page.cropbox();
++        let mut limit = if bottom { crop.y * 1.1 } else { crop.x2 * 0.9 };
+         let (cx, cy, cx2, cy2) = (b.x, b.y, b.x2, b.y2);
+-        for candidate in boxes {
++        for candidate in self.growth_obstacles(b, page, exclude_para_idx) {
+             let (x, y, x2, y2) = (candidate.x, candidate.y, candidate.x2, candidate.y2);
+             if bottom {
+                 if y2 < cy && x < cx2 && x2 > cx {
+                     limit = limit.max(y2);
+                 }
++            } else if inside_is_free && x >= cx && x2 <= cx2 {
++                // Something that lies within this box already (a symbol in the middle of a footer
++                // line) stops no widening: the text covers it whether the box grows or not.
++                continue;
+             } else if x > cx && y < cy2 && y2 > cy {
+                 limit = limit.min(x);
+             }
+@@ -1390,6 +1502,20 @@ impl Typesetting {
+         limit
+     }
+ 
++    /// The leftmost x the box may grow to: the nearest neighbour on its left, or the page edge.
++    fn conflict_left(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize) -> f64 {
++        let mut limit = page.cropbox().x;
++        for candidate in self.growth_obstacles(b, page, exclude_para_idx) {
++            if candidate.x >= b.x && candidate.x2 <= b.x2 {
++                continue;
++            }
++            if candidate.x2 < b.x2 && candidate.y < b.y2 && candidate.y2 > b.y {
++                limit = limit.max(candidate.x2);
++            }
++        }
++        limit
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     fn optimal_on_box(
+         &self,
+@@ -1401,6 +1527,7 @@ impl Typesetting {
          units: &mut [TypesettingUnit],
          initial: f64,
          english: bool,
@@ -273,7 +356,7 @@ index ccabbc6..8eec088 100644
          apply: bool,
          expanded_box: &mut bool,
          ever_failed_render: &mut bool,
-@@ -1409,11 +1495,22 @@ impl Typesetting {
+@@ -1409,11 +1536,24 @@ impl Typesetting {
              return Ok((initial, Vec::new(), false));
          };
          let mut scale = initial;
@@ -281,16 +364,18 @@ index ccabbc6..8eec088 100644
 -        let mut expand = 0;
 +        let skip = if self.is_cjk { 1.5 } else { 1.2 };
 +        let mut widened = false;
-+        // Right edge of the page's text column. A page with no paragraph wider than half of it
-+        // has no known column, and -inf then keeps every box at its source width.
-+        let column_right = {
++        let mut widened_left = false;
++        // Edges of the page's text column. A page with no paragraph wider than half of it has no
++        // known column, and the infinities then keep every box at its source width.
++        let (column_left, column_right) = {
 +            let crop_width = page.cropbox().x2 - page.cropbox().x;
 +            page.paragraphs()
 +                .iter()
 +                .filter_map(|p| *p.source_bounding_box())
 +                .filter(|c| c.x2 - c.x > 0.5 * crop_width)
-+                .map(|c| c.x2)
-+                .fold(f64::NEG_INFINITY, f64::max)
++                .fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), c| {
++                    (left.min(c.x), right.max(c.x2))
++                })
 +        };
          while scale >= 0.1 {
              if let Ok((placed, fit)) =
@@ -299,7 +384,7 @@ index ccabbc6..8eec088 100644
              {
                  if fit {
                      let mut failed = false;
-@@ -1460,33 +1557,20 @@ impl Typesetting {
+@@ -1460,33 +1600,56 @@ impl Typesetting {
              if is_non_retryable {
                  return Ok((scale, Vec::new(), false));
              }
@@ -329,7 +414,11 @@ index ccabbc6..8eec088 100644
 +            // Boxes never grow downwards, so paragraphs keep their place on the page.
 +            if !widened {
 +                widened = true;
-+                let x = (self.conflict(&b, page, exclude_para_idx, false) - 5.).min(column_right);
++                // Only a one-line source gets this: a paragraph's size is capped at the most common
++                // size of the whole document, so more room for every paragraph that has a small
++                // fragment inside its box would lift that cap and resize the body text of the book.
++                let inside_is_free = source_line_pitch.is_none();
++                let x = (self.conflict(&b, page, exclude_para_idx, false, inside_is_free) - 5.).min(column_right);
 +                if x > b.x2 + 1. {
 +                    b.x2 = x;
 +                    *expanded_box = true;
@@ -338,13 +427,44 @@ index ccabbc6..8eec088 100644
                  }
 -                if expand < 2 {
 -                    scale = 1.;
--                }
++            }
++            // A paragraph whose source shows one line only (a footer, a short fragment) is as wide
++            // as its source text, and has room on its left as well. The box grows only as far as
++            // the text needs, so the text stays at the right edge, away from what is on its left.
++            // Paragraphs of several lines keep their left edge and their indent.
++            if !widened_left && source_line_pitch.is_none() {
++                widened_left = true;
++                let left = (self.conflict_left(&b, page, exclude_para_idx) + 5.).max(column_left);
++                if left < b.x - 1. {
++                    let room = b.x - left;
++                    let mut grown = left;
++                    for step in 1..=LEFT_GROWTH_STEPS {
++                        let x = b.x - room * step as f64 / LEFT_GROWTH_STEPS as f64;
++                        let trial = BoundingBox { x, ..b };
++                        if let Ok((_, true)) = self.layout(
++                            units,
++                            &trial,
++                            initial,
++                            skip,
++                            source_line_pitch,
++                            first_line_indent,
++                            english,
++                        ) {
++                            grown = x;
++                            break;
++                        }
++                    }
++                    b.x = grown;
++                    *expanded_box = true;
++                    scale = initial;
++                    continue;
+                 }
              }
 +            scale -= if scale > 0.6 { 0.05 } else { 0.1 };
          }
          if english {
              // Retry non-English wrapping from the locally expanded trial box without
-@@ -1501,6 +1585,7 @@ impl Typesetting {
+@@ -1501,6 +1664,7 @@ impl Typesetting {
                  units,
                  initial,
                  false,
@@ -352,7 +472,7 @@ index ccabbc6..8eec088 100644
                  apply,
                  expanded_box,
                  ever_failed_render,
-@@ -1574,6 +1659,7 @@ impl Typesetting {
+@@ -1574,6 +1738,7 @@ impl Typesetting {
              &mut prepared.units,
              initial,
              true,
@@ -360,7 +480,7 @@ index ccabbc6..8eec088 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1665,6 +1751,7 @@ impl Typesetting {
+@@ -1665,6 +1830,7 @@ impl Typesetting {
              &mut units,
              initial_scale,
              true,
@@ -368,7 +488,7 @@ index ccabbc6..8eec088 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1726,6 +1813,7 @@ impl Typesetting {
+@@ -1726,6 +1892,7 @@ impl Typesetting {
                              &mut prepared.units,
                              1.,
                              true,
@@ -376,7 +496,7 @@ index ccabbc6..8eec088 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
-@@ -1785,6 +1873,7 @@ impl Typesetting {
+@@ -1785,6 +1952,7 @@ impl Typesetting {
                              &mut units,
                              1.,
                              true,

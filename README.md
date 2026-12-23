@@ -132,7 +132,8 @@ are not read, and OCR can misread a label.
 Released BabelDOC 0.8.2 prints Vietnamese in Noto Serif, about a fifth wider than usual book faces, and shrinks a
 paragraph to 70% before it makes the box any larger, so body text comes out in many sizes. `vendor/babeldoc/booktrans.patch`
 accepts fonts BabelDOC does not ship, widens a box to the column edge before shrinking (and no longer grows boxes
-downwards), and sets each paragraph's line pitch from the same paragraph in the source page (falling back to 1.2 for Latin
+downwards), lets a paragraph whose source shows one line (a footer, a short fragment) also grow to the left, as far as
+its text needs, and sets each paragraph's line pitch from the same paragraph in the source page (falling back to 1.2 for Latin
 and 1.5 for CJK when the source paragraph has fewer than two lines). It also supplies source positions to booktrans so
 Chinese fragments can be matched safely when rendering.
 
@@ -160,8 +161,13 @@ being rendered with uncertain positions. To change the patch, edit `booktrans.pa
 ## Text that does not fit
 
 BabelDOC chooses type sizes in its compiled typesetter. The patched one first widens a paragraph's box to the
-right edge of the text column and only then shrinks the text, and never grows a box downwards; it has no cap
-on shrinking. booktrans measures after rendering instead: `layout-report.json` in the work folder lists every block set
+right edge of the text column and only then shrinks the text, and never grows a box downwards. A footer or a short
+fragment, whose source shows one line, may also grow to the left up to its nearest neighbour or the column edge,
+and a symbol lying inside its box does not stop it growing to the right. A Vietnamese footer can run two to three
+times longer than the Chinese one; with a box as wide as the source it was printed at 3 to 5 pt. The patch sets no
+floor under the size, because text that fits at no size is printed in the source language, so it gives the footer room
+instead. Every paragraph is also held to the most common size of the book, so room gives a footer the size of the body
+text, not more. booktrans then measures the result: `layout-report.json` in the work folder lists every block set
 more than 15% smaller than the original, text over text, text cut off, source-language lines left,
 and lone letters erased because they look like a drop cap elsewhere. Review that list; nothing is
 cut from the meaning.
