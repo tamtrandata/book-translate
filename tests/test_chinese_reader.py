@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict, replace
+from importlib.metadata import version
 
 import pytest
 
@@ -150,3 +151,21 @@ def test_three_to_one_resegmentation_is_refused_not_reassigned():
     changed[0]['text'] = '鄉 是 一 個 人 童 年 的 搖 籃 , 壯年 的 撲 滿 , 晚 年 的'
     with pytest.raises(ValueError, match='trang 7, vùng'):
         verify_render(_expected(rows), changed, [7], translations, {})
+
+
+def test_a_chinese_book_read_by_an_earlier_babeldoc_build_is_read_again(tmp_path):
+    """DISS-79: BabelDOC now rejoins a line the layout model cut, so a read made before it numbers a page's paragraphs
+    differently, and a stored translation would be printed at another paragraph's place."""
+    row = next(r for r in ROWS if (r['page'], r['index']) == (5, 10))
+
+    def stored(pair, reader):
+        book = bk.Book(tmp_path / 'source.pdf', tmp_path / f'{pair.src}-{reader}', pair)
+        book.work.mkdir(parents=True)
+        data = {'paragraphs': [row['text']], 'pieces': [asdict(p) for p in pieces([row])]}
+        book.paragraphs_file.write_text(json.dumps(data if reader is None else {**data, 'reader': reader}))
+        return book
+
+    assert bk.is_prepared(stored(Pair('zh', 'vi'), version('babeldoc')))
+    assert not bk.is_prepared(stored(Pair('zh', 'vi'), '0.8.2+booktrans.3'))
+    assert not bk.is_prepared(stored(Pair('zh', 'vi'), None))
+    assert bk.is_prepared(stored(Pair('en', 'vi'), '0.8.2+booktrans.3'))

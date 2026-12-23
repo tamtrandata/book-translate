@@ -134,7 +134,21 @@ paragraph to 70% before it makes the box any larger, so body text comes out in m
 accepts fonts BabelDOC does not ship, widens a box to the column edge before shrinking (and no longer grows boxes
 downwards), and sets each paragraph's line pitch from the same paragraph in the source page (falling back to 1.2 for Latin
 and 1.5 for CJK when the source paragraph has fewer than two lines). It also supplies source positions to booktrans so
-Chinese fragments can be matched safely when rendering. booktrans prints Vietnamese serif text in Crimson Pro (OFL, in
+Chinese fragments can be matched safely when rendering.
+
+The layout model sometimes ends a region in the middle of a printed line, and BabelDOC then makes the rest of that line a
+paragraph of its own, with a box lying over the line above. The patch rejoins such a rest with the paragraph it continues
+when it starts on that paragraph's last printed line, no more than one line height after the last character there (a
+slight overlap is allowed, as two fonts meet), and its box lies mostly inside the other box (a left and a right footer on
+one line only touch, so they stay apart). The end of the line is read from its characters, because which printed lines
+BabelDOC puts in one line varies with the other pages read in the same run. Without that, the first box was cut at the
+overlap and the whole translation was squeezed into the height of one line (12 pt text printed at 4.8 pt). Paragraph
+numbers change where this joins, so a Chinese book read by an earlier build shows as not read and is read again. A
+joined paragraph and the three after it (each request carries the three paragraphs before it) are asked again; every other
+translation already paid for stays in the cache, and a hand edit of a joined paragraph is not carried over. A book in
+another language keeps its stored read, as its translations are matched by text.
+
+booktrans prints Vietnamese serif text in Crimson Pro (OFL, in
 `src/booktrans/fonts/crimson-pro`).
 
 The patched build is committed as a wheel in `vendor/babeldoc` and pinned by hash in `uv.lock`, so `uv sync` needs no Rust.

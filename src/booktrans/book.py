@@ -8,6 +8,7 @@ import shutil
 from contextlib import AbstractContextManager, nullcontext
 import time
 from dataclasses import asdict, dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Callable
 
@@ -91,7 +92,8 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: Run
     book.work.mkdir(parents=True, exist_ok=True)
     (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
     book.paragraphs_file.write_text(json.dumps(
-        {"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs, "pieces": [asdict(p) for p in pieces]},
+        {"pages": pages, "pdf": fingerprint(book.pdf), "reader": version("babeldoc"), "paragraphs": paragraphs,
+         "pieces": [asdict(p) for p in pieces]},
         ensure_ascii=False))
     return paragraphs
 
@@ -109,10 +111,20 @@ def fingerprint(pdf: Path) -> str:
     return hashlib.sha256(pdf.read_bytes()).hexdigest()
 
 
+def read_is_current(book: Book, stored: dict) -> bool:
+    """False for a Chinese book read by another BabelDOC build: the paragraph finder decides what counts as one
+    paragraph, and a Chinese page prints each translation at the paragraph's place in the page, so after the
+    finder changed, the stored places no longer line up with the paragraphs the page now gives."""
+    return book.pair.src != "zh" or stored.get("reader") == version("babeldoc")
+
+
 def is_prepared(book: Book) -> bool:
     """True when the book was read with what the page says about each paragraph; a file written before
     that was read has no pieces and counts as not read, so it is read again."""
-    return book.paragraphs_file.exists() and "pieces" in json.loads(book.paragraphs_file.read_text())
+    if not book.paragraphs_file.exists():
+        return False
+    stored = json.loads(book.paragraphs_file.read_text())
+    return "pieces" in stored and read_is_current(book, stored)
 
 
 def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: RunLog = SILENT,
@@ -126,7 +138,8 @@ def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: Ru
             len(saved_pieces) == len(stored.get("paragraphs", [])) and all(
                 p.get("page") is not None and p.get("box") is not None and p.get("occurrence") is not None
                 for p in saved_pieces))
-        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored and has_occurrences:
+        if (stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored
+                and has_occurrences and read_is_current(book, stored)):
             log.line(f"Sách đã đọc từ trước · {len(stored['paragraphs'])} đoạn")
             return stored["paragraphs"]
     return prepare(book, engine, pages, log, clock)

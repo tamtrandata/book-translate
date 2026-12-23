@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..70fc9b1 100644
+index b6e1877..4965343 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.3"
++version = "0.8.2+booktrans.4"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -40,6 +40,101 @@ index f2689ef..91ea819 100644
      }
      /// Immutable data for the Type0 / Identity-H PDF writer. Ownership and
      /// mapper lifetime remain with the caller of the writer.
+diff --git a/rust/pipeline_stages/src/stages/paragraph_finder.rs b/rust/pipeline_stages/src/stages/paragraph_finder.rs
+index 94771d5..81d1665 100644
+--- a/rust/pipeline_stages/src/stages/paragraph_finder.rs
++++ b/rust/pipeline_stages/src/stages/paragraph_finder.rs
+@@ -305,6 +305,82 @@ impl WorkingParagraph {
+     }
+ }
+ 
++/// Whether `next` carries on the printed line where `first` ends, inside the area of `first`.
++///
++/// The layout model can end a region in the middle of a line. The rest of that line then opens
++/// the next paragraph, and the two boxes overlap: `fix_overlap` cuts the box of the first one at
++/// the overlap, and the typesetter squeezes the text of two lines into the height of one.
++/// A left and a right page footer on one line only touch, so the smaller box must lie mostly
++/// inside the other one.
++///
++/// Where the printed line ends is read from the characters on the height of `next`, never from
++/// the box of the last line: which glyph boxes the font gives can leave two printed lines in
++/// one line, and that depends on the other pages read in the same run. The characters of the
++/// two sides may overlap by a little, as two fonts meet. Blanks do not count: a stray blank
++/// at the foot of a page would otherwise take the footer for the rest of its line.
++fn continues_last_line(first: &WorkingParagraph, next: &WorkingParagraph) -> Result<bool, StageError> {
++    if first.vertical || next.vertical || first.scope != next.scope {
++        return Ok(false);
++    }
++    let (Some(area), Some(next_area)) = (first.bounding_box, next.bounding_box) else {
++        return Ok(false);
++    };
++    let (Some(last), Some(opening)) = (first.lines.last(), next.lines.first()) else {
++        return Ok(false);
++    };
++    let opening = *opening.bounding_box();
++    let shared_width = area.x2.min(next_area.x2) - area.x.max(next_area.x);
++    let shared_height = area.y2.min(next_area.y2) - area.y.max(next_area.y);
++    let smaller = ((area.x2 - area.x) * (area.y2 - area.y))
++        .min((next_area.x2 - next_area.x) * (next_area.y2 - next_area.y));
++    if !(shared_width > 0. && shared_height > 0. && shared_width * shared_height >= smaller / 2.) {
++        return Ok(false);
++    }
++    let height = opening.y2 - opening.y;
++    let mut end = f64::NEG_INFINITY;
++    for c in last.characters() {
++        if space(c.char_unicode_cow().as_deref().unwrap_or("")) {
++            continue;
++        }
++        let b = char_visual(c)?;
++        let shared = b.y2.min(opening.y2) - b.y.max(opening.y);
++        if shared >= (b.y2 - b.y).min(height) / 2. {
++            end = end.max(b.x2);
++        }
++    }
++    let gap = opening.x - end;
++    Ok(gap >= -height / 4. && gap <= height)
++}
++
++/// Rejoins each paragraph with the ones that continue its last line, so they are typeset as one.
++fn join_line_continuations(paras: &mut Vec<WorkingParagraph>) -> Result<(), StageError> {
++    let mut i = 0;
++    while i + 1 < paras.len() {
++        if !continues_last_line(&paras[i], &paras[i + 1])? {
++            i += 1;
++            continue;
++        }
++        let next = paras.remove(i + 1);
++        let mut lines = next.lines.into_iter();
++        if let Some(opening) = lines.next() {
++            let first = &mut paras[i];
++            if let Some(last) = first.lines.last_mut() {
++                let (a, b) = (*last.bounding_box(), *opening.bounding_box());
++                last.set_bounding_box(BoundingBox {
++                    x: a.x.min(b.x),
++                    y: a.y.min(b.y),
++                    x2: a.x2.max(b.x2),
++                    y2: a.y2.max(b.y2),
++                });
++                last.characters_mut().extend(opening.characters().iter().cloned());
++            }
++        }
++        paras[i].lines.extend(lines);
++        paras[i].update(false)?;
++    }
++    Ok(())
++}
++
+ fn dummy(source: &ParagraphFinderCharacter, b: BoundingBox) -> ParagraphFinderCharacter {
+     ParagraphFinderCharacter::new(
+         *source.style(),
+@@ -649,6 +725,7 @@ fn process_page(
+     for p in &mut paras {
+         p.split_lines()?;
+     }
++    join_line_continuations(&mut paras)?;
+     for p in &mut paras {
+         add_spaces_to_lines(&mut p.lines)?;
+         p.spacing()?;
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
 index ccabbc6..8eec088 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
@@ -289,9 +384,11 @@ index ccabbc6..8eec088 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
+diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
+index b902725..b718d93 100644
 --- a/rust/py_bridge/src/translation/ordinary.rs
 +++ b/rust/py_bridge/src/translation/ordinary.rs
-@@ -861,6 +861,9 @@
+@@ -861,6 +861,9 @@ pub(crate) fn rebuild_cross_page_inputs(
  pub(crate) struct Job {
      pub(crate) page: usize,
      pub(crate) paragraph: usize,
@@ -301,7 +398,7 @@ index ccabbc6..8eec088 100644
      pub(crate) debug_id: Option<String>,
      pub(crate) text: String,
      pub(crate) tracker_unicode: String,
-@@ -1126,6 +1129,8 @@
+@@ -1126,6 +1129,8 @@ pub(crate) fn collect(
              let vertical = *paragraph.vertical();
              let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin());
              let box_y2 = paragraph.bounding_box().map(|b| b.y2);
@@ -310,7 +407,7 @@ index ccabbc6..8eec088 100644
              let invisible_metadata = *paragraph.ocr_state()
                  == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip;
              let mut cid_count = 0usize;
-@@ -1158,6 +1163,9 @@
+@@ -1158,6 +1163,9 @@ pub(crate) fn collect(
                  jobs.push(Job {
                      page: page_index,
                      paragraph: paragraph_index,
@@ -320,7 +417,7 @@ index ccabbc6..8eec088 100644
                      debug_id,
                      token_count: 0,
                      unicode_present: unicode.is_some(),
-@@ -1278,6 +1286,9 @@
+@@ -1278,6 +1286,9 @@ pub(crate) fn collect(
                  jobs.push(Job {
                      page: page_index,
                      paragraph: paragraph_index,
@@ -330,7 +427,7 @@ index ccabbc6..8eec088 100644
                      debug_id,
                      token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text),
                      unicode_present: true,
-@@ -1304,6 +1315,9 @@
+@@ -1304,6 +1315,9 @@ pub(crate) fn collect(
                  jobs.push(Job {
                      page: page_index,
                      paragraph: paragraph_index,
@@ -340,7 +437,7 @@ index ccabbc6..8eec088 100644
                      debug_id,
                      token_count: 0,
                      unicode_present: false,
-@@ -1873,6 +1887,10 @@
+@@ -1873,6 +1887,10 @@ fn spawn_request(
              let args = PyTuple::new(py, [input.clone()])?.unbind();
              let params = PyDict::new(py);
              params.set_item("paragraph_token_count", job.token_count)?;
