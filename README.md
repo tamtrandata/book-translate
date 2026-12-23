@@ -176,7 +176,9 @@ BabelDOC also splits Vietnamese words across line ends without a hyphen. After r
 compares the printed lines with the translations to find cut words and two words printed as one. One
 translated paragraph can print as several text blocks, because BabelDOC keeps the source's line pitch
 when it sets the text smaller, so a line is compared with the next block's first line when that block
-carries on from it (below it, starting left of where the line ends). For each cut word it widens the
+carries on from it (below it, starting left of where the line ends). A line that ends after a full-width
+closing mark or stop (】 」 ） 。 ，) is never a cut, even though the translation runs the next word on after
+the mark ("dung】Đây"); a line that ends on an opening mark (【) still is. For each cut word it widens the
 gap before the word in a copy of the translations and renders again, at most twice, with no new
 translation request (BabelDOC drops a forced line break and glues the words,
 so none is used). A gap goes in only where the printed words around the cut match exactly one place

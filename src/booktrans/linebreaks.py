@@ -12,6 +12,7 @@ blocks of the PDF, so lines are compared along the page's reading order, not onl
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,6 +53,17 @@ class _Line:
     box: tuple[float, float, float, float]  # x0, y0, x1, y1 on the page
 
 
+def _ends_after_cjk_closing_mark(word: str) -> bool:
+    """Whether `word` ends in a full-width closing bracket, quote or stop (】 」 ） 。 ， ！).
+
+    A Chinese source puts no space after such a mark, so the translation runs the next word on ("dung】Đây"),
+    and a line that ends there has cut nothing: the mark ends one word and the next begins. An opening mark
+    (【) is left out: a line may not end on one, so a lone 【 at a line end is still a fault.
+    """
+    mark = word[-1]
+    return unicodedata.east_asian_width(mark) in ("W", "F") and unicodedata.category(mark) in ("Pe", "Pf", "Po")
+
+
 def _continues(a: _Line, b: _Line) -> bool:
     """Whether `b` can be the line printed after `a`: lower on the page, starting left of where `a` ends,
     and at most two line heights below it."""
@@ -88,7 +100,8 @@ def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[Bro
     """Words cut across a line end and words glued together, judged against the translations.
 
     A line end is a cut when its last word joined to the first word of the next line is a word of
-    the translations and the two words side by side are never. Two words are glued when a printed
+    the translations and the two words side by side are never; a line that ends after a dash or a
+    full-width closing mark is not a cut. Two words are glued when a printed
     word is not a word of any translation but is two of them run together.
     """
     words: set[str] = set()
@@ -104,8 +117,8 @@ def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[Bro
         lines = [ln.text for ln in run]
         for a, b in zip(lines, lines[1:]):
             last, first = a.split()[-1], b.split()[0]
-            if last.endswith(("-", "—", "–")):
-                continue  # a break after a dash is ordinary
+            if last.endswith(("-", "—", "–")) or _ends_after_cjk_closing_mark(last):
+                continue  # a break after a dash or a full-width closing mark is ordinary
             if last + first in words and (last, first) not in pairs:
                 cut.append(BrokenWord(pno, " ".join(a.split()[-_CONTEXT[0]:]), " ".join(b.split()[:_CONTEXT[0]])))
         for line in lines:

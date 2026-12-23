@@ -1,6 +1,7 @@
 """Intent: the captain chose to find words cut at a line end, re-lay the page and list what is left
 (review of DISS-4, 'từ tiếng Việt bị cắt đôi ở cuối dòng'), including a word cut between two text blocks of
-the page (DISS-82, 'chữ tuổi hay lập ở trang 7 không còn in thành t|uổi, lậ|p')."""
+the page (DISS-82, 'chữ tuổi hay lập ở trang 7 không còn in thành t|uổi, lậ|p'), and not to list a line that ends
+after a full-width closing mark such as 】 (DISS-85, 'dòng hết bằng dấu đóng 】 bị liệt kê là từ bị cắt')."""
 import json
 import re
 from pathlib import Path
@@ -14,6 +15,9 @@ from booktrans.languages import parse_pair
 from booktrans.linebreaks import BrokenWord, NUDGE, find_line_defects, find_wide_gaps, nudge
 
 
+CJK_MARKS = re.compile(r"([\u3000-\u303f\uff00-\uffef]+)")  # Crimson Pro has none of these; the book's CJK font prints them
+
+
 def pdf_with_lines(path, *lines, footer="", pitch=14, size=11, vietnamese=False):
     doc = pymupdf.open()
     page = doc.new_page(width=420, height=595)
@@ -21,11 +25,25 @@ def pdf_with_lines(path, *lines, footer="", pitch=14, size=11, vietnamese=False)
     if vietnamese:
         page.insert_font(fontname="crimson", fontfile=str(FONT_DIR / "CrimsonPro-Regular.ttf"))
         font = {"fontname": "crimson"}
+    marks = vietnamese and any(CJK_MARKS.search(line) for line in lines)
+    if marks:
+        cjk = pymupdf.Font("cjk")
+        crimson = pymupdf.Font(fontfile=str(FONT_DIR / "CrimsonPro-Regular.ttf"))
+        page.insert_font(fontname="cjk", fontbuffer=cjk.buffer)
     for i, line in enumerate(lines):
-        page.insert_text((50, 100 + pitch * i), line, fontsize=size, **font)
+        if not marks:
+            page.insert_text((50, 100 + pitch * i), line, fontsize=size, **font)
+            continue
+        x = 50
+        for run in filter(None, CJK_MARKS.split(line)):
+            is_mark = CJK_MARKS.fullmatch(run) is not None
+            page.insert_text((x, 100 + pitch * i), run, fontsize=size, fontname="cjk" if is_mark else "crimson")
+            x += (cjk if is_mark else crimson).text_length(run, fontsize=size)
     if footer:
         page.insert_text((50, 500), footer, fontsize=11)
-    doc.save(path)
+    if marks:
+        doc.subset_fonts()  # the CJK font is 3.5 MB whole
+    doc.save(path, garbage=4, deflate=True)
     return path
 
 
@@ -110,6 +128,39 @@ def test_lines_in_two_text_blocks_that_do_not_run_on_from_each_other_are_not_one
     assert len(text_blocks(pdf)) == 2
     cut, glued = find_line_defects(pdf, {"p": PAGE_7_TRANSLATION})
     assert cut == [] and glued == []
+
+
+# Page 7 of the Chinese test book, end of the "Tóm tắt nội dung" line: the translation runs 】 into the next word.
+CLOSED_LINES = ["Nhà xuất bản Mộc Mã Văn Hóa 【Tóm tắt nội dung】", "Đây là câu chuyện về cái giá của sự phản bội"]
+CLOSED_TRANSLATION = "Nhà xuất bản Mộc Mã Văn Hóa 【Tóm tắt nội dung】Đây là câu chuyện về cái giá của sự phản bội"
+
+
+@pytest.mark.parametrize("pitch, blocks", [
+    pytest.param(12, 1, id="both lines in one text block"),
+    pytest.param(20, 2, id="the lines in two text blocks, as on page 7"),
+])
+def test_a_line_that_ends_after_a_closing_mark_run_on_by_the_translation_is_not_a_cut_word(tmp_path, pitch, blocks):
+    pdf = pdf_with_lines(tmp_path / "close.pdf", *CLOSED_LINES, pitch=pitch, size=9.6, vietnamese=True)
+    assert len(text_blocks(pdf)) == blocks
+    assert "dung】" in pymupdf.open(pdf)[0].get_text()  # the fixture prints the mark as the book's text layer does
+    cut, glued = find_line_defects(pdf, {"p": CLOSED_TRANSLATION})
+    assert cut == [] and glued == []
+
+
+@pytest.mark.parametrize("mark", ["】", "」", "）", "。", "，"])
+def test_any_full_width_closing_mark_or_stop_may_end_a_line(tmp_path, mark):
+    lines = [f"Nhà xuất bản Mộc Mã Văn Hóa 【Tóm tắt nội dung{mark}", CLOSED_LINES[1]]
+    pdf = pdf_with_lines(tmp_path / "mark.pdf", *lines, pitch=12, size=9.6, vietnamese=True)
+    cut, _ = find_line_defects(pdf, {"p": "".join(lines)})
+    assert cut == []
+
+
+def test_a_full_width_opening_mark_left_at_a_line_end_is_still_a_cut(tmp_path):
+    """A line may not end on 【; unlike 】 it is a fault, as a lone quote is."""
+    pdf = pdf_with_lines(tmp_path / "open.pdf", "Nhà xuất bản Mộc Mã Văn Hóa 【", "Tóm tắt nội dung】Đây là câu chuyện",
+                         pitch=12, size=9.6, vietnamese=True)
+    cut, _ = find_line_defects(pdf, {"p": "Nhà xuất bản Mộc Mã Văn Hóa 【Tóm tắt nội dung】Đây là câu chuyện"})
+    assert [(b.before.split()[-1], b.after.split()[0]) for b in cut] == [("【", "Tóm")]
 
 
 def test_two_words_printed_as_one_are_found(tmp_path):
@@ -234,6 +285,22 @@ def test_a_word_cut_between_two_text_blocks_is_re_laid(tmp_path):
     assert len(engine.texts) == 2 and NUDGE in engine.texts[1]
     assert report["broken_words"] == [] and report["broken_word_render_passes"] == 1
     assert "mot hai ba" in pymupdf.open(full)[0].get_text()
+
+
+class FixedLinesEngine:
+    """Prints the same lines whatever text it is given, and counts its renders."""
+    def __init__(self, *lines, pitch):
+        self.lines, self.pitch, self.renders = lines, pitch, 0
+
+    def render(self, pdf, translations, out_pdf, work, pages=None):
+        self.renders += 1
+        pdf_with_lines(out_pdf, *self.lines, pitch=self.pitch, size=9.6, vietnamese=True)
+
+
+def test_a_line_ending_after_a_closing_mark_is_not_reported_and_costs_no_second_render(tmp_path):
+    engine = FixedLinesEngine(*CLOSED_LINES, pitch=20)
+    report, _ = render(tmp_path, engine, CLOSED_TRANSLATION)
+    assert report["broken_words"] == [] and report["broken_word_render_passes"] == 0 and engine.renders == 1
 
 
 def test_a_word_the_engine_keeps_cutting_is_listed_and_the_first_render_kept(tmp_path):
