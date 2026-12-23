@@ -18,6 +18,7 @@ from .base import LayoutEngine, Progress
 from .fonts import is_patched
 from .ordering import locate, reading_order
 from .occurrences import read_occurrences
+from .symbols import drop_overprinted_symbols
 
 PINNED_VERSION = "0.8.2"
 PID_FILE = "babeldoc.pid"  # in the book's work folder while a pausable BabelDOC run is alive
@@ -164,6 +165,7 @@ class BabelDocEngine(LayoutEngine):
         if self.pair.src == "zh" and expected is None:
             raise EngineError("Thiếu vị trí mảnh tiếng Trung; hãy đọc lại sách trước khi dựng.")
         selected = page_numbers(pages, page_count(pdf)) if expected is not None else []
+        source = pdf
         if erase:
             pdf = self._erased_copy(pdf, work, erase)
         extra = {"translations": translations}
@@ -173,6 +175,8 @@ class BabelDocEngine(LayoutEngine):
         mono = out["mono"]
         if not mono or not Path(mono).exists():
             raise EngineError("BabelDOC finished without writing a translated PDF")
+        if expected is not None:  # only here does mono hold every page of the source, so page numbers match
+            drop_overprinted_symbols(source, Path(mono), selected)
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         if expected is not None and pages is not None:
             self._slice_render(Path(mono), out_pdf, selected)

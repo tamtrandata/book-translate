@@ -176,7 +176,15 @@ and a symbol lying inside its box does not stop it growing to the right. A Vietn
 times longer than the Chinese one; with a box as wide as the source it was printed at 3 to 5 pt. The patch sets no
 floor under the size, because text that fits at no size is printed in the source language, so it gives the footer room
 instead. Every paragraph is also held to the most common size of the book, so room gives a footer the size of the body
-text, not more. booktrans then measures the result: `layout-report.json` in the work folder lists every block set
+text, not more.
+
+A footer may also hold a symbol from a dingbat font, such as the pencil of a Wingdings glyph in front of a title. The
+layout model draws it as a region of its own that is no text, so BabelDOC does not send it to the translator and
+prints it again where it was, and the longer translation runs through it. The symbol has no words to translate, so it
+is the part given up: after the render booktrans takes out each glyph of a font whose name holds Wingdings, Webdings
+or Dingbats that the middle of a printed letter now lies in, unless the source page had a letter over it too. A symbol
+that nothing prints over stays.
+booktrans then measures the result: `layout-report.json` in the work folder lists every block set
 more than 15% smaller than the original, text over text, text cut off, source-language lines left,
 and lone letters erased because they look like a drop cap elsewhere. Review that list; nothing is
 cut from the meaning.
