@@ -194,12 +194,30 @@ def _starts_inside(fragment: Piece, body: Piece) -> bool:
             and fX - fx <= 0.3 * (bX - bx))
 
 
+_SECTION_NUMBER = re.compile(r"\s*[一二三四五六七八九十]{1,3}、\s*")
+
+
+def _numbers(number: Piece, title: Piece) -> bool:
+    """The layout model cut a heading's number (一、) from its title (必讀理由) into a box of its own, on the same line.
+
+    Measured on the sample book: the number's box ends 6.2 pt before the title's, and is the shorter of the two
+    (6.5 pt against 12.3), so it overlaps the title's line by all of its height. The margins leave room for the
+    next book's rounding."""
+    if not (number.box and title.box and number.page == title.page):
+        return False
+    nx, ny, nX, nY = number.box
+    tx, ty, tX, tY = title.box
+    return 0 <= tx - nX <= 12 and min(nY, tY) - max(ny, ty) >= 0.45 * min(nY - ny, tY - ty)
+
+
 def _head_fragments(paragraphs: list[str], pieces: list[Piece], skip: set[int]) -> dict[int, int]:
     """body index -> index of the few characters the layout model cut from the start of its first line.
 
     BabelDOC prints each as a paragraph of its own, so the fragment stays in Chinese over the translated line,
     or is translated alone ("Lâm Hải" over the Vietnamese). Geometry finds the pair: the fragments are not
-    next to their bodies in the list, and the page's glyphs do not say which paragraph holds them."""
+    next to their bodies in the list, and the page's glyphs do not say which paragraph holds them.
+    A heading's number cut from its title beside it is such a fragment too, though no box covers both: the box
+    of the title does not span the number, so `_starts_inside` cannot see it."""
     by_page: dict[int | None, list[int]] = {}
     for i, pc in enumerate(pieces):
         if i not in skip and not pc.standalone and pc.occurrence is not None:
@@ -210,8 +228,9 @@ def _head_fragments(paragraphs: list[str], pieces: list[Piece], skip: set[int]) 
         if (f in skip or f in heads or fragment.standalone or fragment.occurrence is None
                 or not _cjk(paragraphs[f]) or len("".join(paragraphs[f].split())) > 8):
             continue
+        numbered = _SECTION_NUMBER.fullmatch(paragraphs[f]) is not None
         found = [b for b in by_page.get(fragment.page, ()) if b != f and b not in heads and b not in taken
-                 and _starts_inside(fragment, pieces[b])]
+                 and (_starts_inside(fragment, pieces[b]) or (numbered and _numbers(fragment, pieces[b])))]
         if found:
             body = min(found, key=lambda b: (pieces[b].box[2] - pieces[b].box[0]) * (pieces[b].box[3] - pieces[b].box[1]))
             heads[body] = f

@@ -19,7 +19,8 @@ from booktrans.translate import BookTranslator
 
 PAIR = Pair("zh", "vi")
 # (page, the fragment's index on its page, the index of the paragraph whose first line it starts), read off the page.
-PAIRS = [(1, 16, 18), (1, 17, 19), (2, 2, 7), (2, 3, 8), (2, 4, 9), (2, 5, 10), (2, 6, 11)]
+# The first is the 一、 beside the heading 必讀理由: a box ahead of the title's, not inside it.
+PAIRS = [(1, 5, 6), (1, 16, 18), (1, 17, 19), (2, 2, 7), (2, 3, 8), (2, 4, 9), (2, 5, 10), (2, 6, 11)]
 
 
 def row(page, index):

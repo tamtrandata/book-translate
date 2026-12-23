@@ -201,6 +201,14 @@ translation stays in the cache.
 The review screen lists no row for such a fragment, since it prints nothing and has no translation to read; the paragraph it
 starts keeps its row. A fragment that already has a hand edit stays listed, because that edit would still print.
 
+It can likewise cut a heading's number from its title (the 一、 of 一、必讀理由) into a box beside it, ending a few points
+before the title's box on the same line. The number is too short to send to the model, so it stayed in Chinese next to the
+translated title. A box holding only a Chinese section number (up to three of 一二三四五六七八九十 followed by 、, as in
+十二、) that ends within 12 pt of another box's left edge, on the same line, is now treated as the start of that box's
+paragraph, as above: the model translates the number with the title ("I. Lý do nhất định phải đọc") and the number's own
+box is printed as nothing. A book translated earlier asks for that heading again the next time it is translated; every
+other paragraph stays in the cache.
+
 BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
 compares the printed lines with the translations to find cut words and two words printed as one. One
 translated paragraph can print as several text blocks, because BabelDOC keeps the source's line pitch
