@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..c7c41d6 100644
+index b6e1877..c311334 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.7"
++version = "0.8.2+booktrans.8"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -136,7 +136,7 @@ index 94771d5..81d1665 100644
          add_spaces_to_lines(&mut p.lines)?;
          p.spacing()?;
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
-index ccabbc6..7b60945 100644
+index ccabbc6..90634b6 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
 +++ b/rust/pipeline_stages/src/stages/typesetting.rs
 @@ -24,6 +24,15 @@ use std::{
@@ -266,7 +266,34 @@ index ccabbc6..7b60945 100644
          first_line_indent: bool,
          english: bool,
      ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
-@@ -1315,9 +1407,17 @@ impl Typesetting {
+@@ -1290,20 +1382,18 @@ impl Typesetting {
+                     x += space * 0.5;
+                 }
+             }
+-            let before = if english {
++            // A word is wrapped whole or not at all, and that is decided where it starts. `before` counts
++            // the unit it starts at, so it is not added to `w`; tested at every unit of a word as the
++            // released library does, the sum changes along the word and cuts a word that fits whole
++            // where a wide letter follows a narrow one.
++            let before = if english && (i == 0 || units[i - 1].can_break_line()) {
+                 width_before(&mut units[i..], scale)?
+             } else {
+                 0.
+             };
+-            babeldoc_ir::known_wrong!(
+-                id = "F4-wrap",
+-                stage = "Typesetting",
+-                summary = "Line-wrap guard checks `x + w + before > right`, double-counting the current unit width `w` already included in `width_before`",
+-                stage2_note = "Fix `x + before > right` wrap double-count in M4",
+-            );
+             if !units[i].is_hung_punctuation()
+                 && (x + w > right
+-                    || (english && x + w + before > right)
++                    || (english && x + before > right)
+                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
+             {
+                 x = bx;
+@@ -1315,9 +1405,17 @@ impl Typesetting {
                      .copied()
                      .fold(f64::NEG_INFINITY, f64::max);
                  let modeh = mode(&line_heights)?;
@@ -287,7 +314,7 @@ index ccabbc6..7b60945 100644
                  line_height = 0.;
                  line_heights.clear();
                  if y < by {
-@@ -1344,9 +1444,13 @@ impl Typesetting {
+@@ -1344,9 +1442,13 @@ impl Typesetting {
          Ok((out, fit))
      }
  
@@ -304,7 +331,7 @@ index ccabbc6..7b60945 100644
          let mut boxes = Vec::new();
          for (i, p) in page.paragraphs().iter().enumerate() {
              if i == exclude_para_idx {
-@@ -1376,17 +1480,66 @@ impl Typesetting {
+@@ -1376,17 +1478,66 @@ impl Typesetting {
                  boxes.push(*c.bounding_box());
              }
          }
@@ -372,7 +399,7 @@ index ccabbc6..7b60945 100644
          limit
      }
  
-@@ -1401,6 +1554,7 @@ impl Typesetting {
+@@ -1401,6 +1552,7 @@ impl Typesetting {
          units: &mut [TypesettingUnit],
          initial: f64,
          english: bool,
@@ -380,7 +407,7 @@ index ccabbc6..7b60945 100644
          apply: bool,
          expanded_box: &mut bool,
          ever_failed_render: &mut bool,
-@@ -1409,11 +1563,26 @@ impl Typesetting {
+@@ -1409,11 +1561,26 @@ impl Typesetting {
              return Ok((initial, Vec::new(), false));
          };
          let mut scale = initial;
@@ -410,7 +437,7 @@ index ccabbc6..7b60945 100644
              {
                  if fit {
                      let mut failed = false;
-@@ -1460,33 +1629,83 @@ impl Typesetting {
+@@ -1460,33 +1627,83 @@ impl Typesetting {
              if is_non_retryable {
                  return Ok((scale, Vec::new(), false));
              }
@@ -516,7 +543,7 @@ index ccabbc6..7b60945 100644
          }
          if english {
              // Retry non-English wrapping from the locally expanded trial box without
-@@ -1501,6 +1720,7 @@ impl Typesetting {
+@@ -1501,6 +1718,7 @@ impl Typesetting {
                  units,
                  initial,
                  false,
@@ -524,7 +551,7 @@ index ccabbc6..7b60945 100644
                  apply,
                  expanded_box,
                  ever_failed_render,
-@@ -1574,6 +1794,7 @@ impl Typesetting {
+@@ -1574,6 +1792,7 @@ impl Typesetting {
              &mut prepared.units,
              initial,
              true,
@@ -532,7 +559,7 @@ index ccabbc6..7b60945 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1665,6 +1886,7 @@ impl Typesetting {
+@@ -1665,6 +1884,7 @@ impl Typesetting {
              &mut units,
              initial_scale,
              true,
@@ -540,7 +567,7 @@ index ccabbc6..7b60945 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1726,6 +1948,7 @@ impl Typesetting {
+@@ -1726,6 +1946,7 @@ impl Typesetting {
                              &mut prepared.units,
                              1.,
                              true,
@@ -548,7 +575,7 @@ index ccabbc6..7b60945 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
-@@ -1785,6 +2008,7 @@ impl Typesetting {
+@@ -1785,6 +2006,7 @@ impl Typesetting {
                              &mut units,
                              1.,
                              true,
@@ -556,7 +583,7 @@ index ccabbc6..7b60945 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
-@@ -1818,17 +2042,9 @@ impl Typesetting {
+@@ -1818,17 +2040,9 @@ impl Typesetting {
                  "document_scales is empty, there seems no paragraph in this PDF"
              );
          } else {
@@ -576,7 +603,7 @@ index ccabbc6..7b60945 100644
              for page in pages.iter_mut() {
                  for p in page.paragraphs_mut() {
                      if let Some(scale) = *p.optimal_scale() {
-@@ -2272,6 +2488,30 @@ fn record_scale(
+@@ -2272,6 +2486,30 @@ fn record_scale(
      }
  }
  

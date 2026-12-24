@@ -320,8 +320,13 @@ def test_a_render_that_glues_words_is_dropped_even_when_it_cures_more_than_it_gl
 
 
 @pytest.mark.e2e
-def test_real_babeldoc_cut_words_on_alice_pages_are_re_laid_without_gluing_words(tmp_path):
-    """Alice pages 7 and 35 with the stand-in's word-for-word text saved from a run: BabelDOC cuts words there at the first render."""
+def test_real_babeldoc_render_of_alice_pages_reports_what_it_printed_and_glues_nothing(tmp_path):
+    """Alice pages 7 and 35 with the stand-in's word-for-word text saved from a run.
+
+    Released BabelDOC cut "v" / "ới." there and a second render cured it. The patched build keeps that word whole,
+    so the one defect left is an opening quote at a line end, which a gap does not cure; the stand-in engines above
+    own the cure, this owns the report agreeing with the printed pages.
+    """
     from booktrans.engine.babeldoc_engine import BabelDocEngine
 
     pair = parse_pair("en-vi")
@@ -335,11 +340,11 @@ def test_real_babeldoc_cut_words_on_alice_pages_are_re_laid_without_gluing_words
     first = tmp_path / "first.pdf"
     engine.render(pdf, translations, first, book.work, "7,35")
     cut_before, glued_before = find_line_defects(first, translations)
-    assert cut_before and glued_before == []  # the pages do show the defect; how many words are cut depends on the typeface
+    assert cut_before and glued_before == []
 
     out = bk.render_outputs(book, engine, tmp_path / "out", [], "7,35")
     report = json.loads((book.work / "layout-report.json").read_text())
     cut_after, glued_after = find_line_defects(out["full"], translations)
     assert glued_after == [] and [vars(b) for b in cut_after] == report["broken_words"]
     assert [vars(g) for g in find_wide_gaps(out["full"])] == report["wide_gaps"]
-    assert len(cut_after) < len(cut_before) and report["broken_word_render_passes"] >= 1
+    assert len(cut_after) <= len(cut_before)

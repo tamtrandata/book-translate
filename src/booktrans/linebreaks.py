@@ -1,7 +1,8 @@
 """Words cut or glued at a line end, found by comparing a rendered PDF with its translations.
 
-BabelDOC's line breaker lives in its compiled library and sometimes splits a Vietnamese syllable
-across two lines with no hyphen ("kịp t" / "hấy"). It cannot be corrected from here, so the
+Released BabelDOC's line breaker lives in its compiled library and sometimes splits a Vietnamese
+syllable across two lines with no hyphen ("kịp t" / "hấy"). The patched build (vendor/babeldoc)
+keeps words whole, but the released one used on other platforms cannot be corrected from here, so the
 translation is nudged instead and the page rendered again. BabelDOC does not honour a newline
 (it drops it together with the space, printing two words as one), so the nudge only widens the
 space before the cut word; every re-render is judged by comparing the printed text with the

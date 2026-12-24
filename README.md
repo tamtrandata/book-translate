@@ -161,6 +161,14 @@ place and stay unused in `edits.json`). The edit of a small piece joined to a la
 replace the whole joined paragraph. A book in another language keeps its stored read, as its translations are matched
 by text.
 
+The released typesetter also cuts a word in two at the end of a line when a wide letter follows a narrow one. It asks
+whether the rest of the word still fits once for every letter of the word and counts the letter it stands on twice, so the
+answer changes along the word: "tục" at a line end passed at "t", failed at the wider "ụ" and printed as "t" and "ục" with
+room to spare. Accents play no part (the line-break pattern treats every Vietnamese letter as part of a word); any word
+whose letters differ in width can be cut. The patch asks once, where a word starts, counts its width once and does not
+ask again inside the word, so a word is printed whole or moved whole to the next line. A word wider than a whole line is
+not helped by this and is handled as before.
+
 booktrans prints Vietnamese serif text in Crimson Pro (OFL, in
 `src/booktrans/fonts/crimson-pro`).
 
@@ -230,8 +238,9 @@ the boxes. Spaced Chinese characters are no longer counted as lone letters, so a
 model; a single Chinese character on its own is still not. A book translated earlier asks again for the units that
 changed; every other paragraph stays in the cache.
 
-BabelDOC also splits Vietnamese words across line ends without a hyphen. After rendering, booktrans
-compares the printed lines with the translations to find cut words and two words printed as one. One
+Released BabelDOC splits Vietnamese words across line ends without a hyphen; the patched build keeps them
+whole (see above), but pages typeset by the released one, and the rare word wider than a line, still need this. After
+rendering, booktrans compares the printed lines with the translations to find cut words and two words printed as one. One
 translated paragraph can print as several text blocks, because BabelDOC keeps as much of the source's
 line pitch as the text allows, so a line is compared with the next block's first line when that block
 carries on from it (below it, starting left of where the line ends). A line that ends after a full-width
