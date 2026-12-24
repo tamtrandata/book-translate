@@ -18,7 +18,7 @@ from booktrans.turns import Turns
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
 from standin import pseudo_vi
-from test_e2e_pause import Booktrans, group_members, process_state, seed_accepted_sample, until
+from test_e2e_pause import Booktrans, group_members, process_state, until
 
 pytestmark = pytest.mark.e2e
 FIXTURES = {"alice": Path("tests/fixtures/alice-a5-p4-6.pdf").resolve(),
@@ -83,7 +83,6 @@ def test_two_books_go_through_babeldoc_side_by_side_into_their_own_pdfs(served):
     assert finish(app, http, reading) == 2
     for book in books:
         call(http, "PUT", f"books/{book}/settings", json={"mode": "full", "max_usd": 5})
-        seed_accepted_sample(app.library.get(book))
 
     alone = {}
     for book in books:
@@ -127,11 +126,9 @@ def test_a_server_that_exits_with_two_builds_frozen_keeps_both_paused_and_leaves
         clients = {name: Booktrans(url) for name in FIXTURES}
         for name, client in clients.items():
             client.book = client.call("POST", f"books?name={name}.pdf&pair=en-vi", content=FIXTURES[name].read_bytes())["id"]
-        library = Library(tmp_path / "home" / "library")
         for client in clients.values():
             until(lambda: client.job()["state"] == "done", "the book is read")
             client.call("PUT", f"books/{client.book}/settings", json={"mode": "full", "max_usd": 5})
-            seed_accepted_sample(library.get(client.book))
 
         jobs = {name: client.start() for name, client in clients.items()}
         works = {name: tmp_path / "home" / "library" / client.book.split("~")[0] / "work" for name, client in clients.items()}

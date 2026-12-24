@@ -30,7 +30,7 @@ from booktrans.web.server import App
 from booktrans.web.slots import SlottedEngine, slots_for
 from test_pause import held, restart, state_of, until  # noqa: F401  (fixtures)
 from test_web import book, pdf, web  # noqa: F401  (fixtures)
-from webfixtures import FakeEngine, make_pdf, seed_accepted_sample
+from webfixtures import FakeEngine, make_pdf
 
 GIB = 1024**3
 
@@ -47,7 +47,6 @@ def open_book(web, tmp_path, name: str, text: str) -> str:
     book_id = upload(web, make_pdf(tmp_path / f"{name}.pdf", [[text]]))
     web.server.app.jobs.wait_idle()
     web.ok("PUT", f"books/{book_id}/settings", {"mode": "full", "max_usd": 5})
-    seed_accepted_sample(web, book_id)
     return book_id
 
 
@@ -58,7 +57,6 @@ def start(web, book_id: str) -> str:
 @pytest.fixture
 def alice(web, book):
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
-    seed_accepted_sample(web, book)
     return book
 
 

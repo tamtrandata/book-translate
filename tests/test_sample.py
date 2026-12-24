@@ -1,7 +1,7 @@
-"""Intent: the owner translates the first N pages as a sample (default min(5, total)), previews, edits and downloads
-that sample, and only an explicit acceptance after the settings still match unlocks the full translation
-(captain's words: "dịch sample n trang đầu trước, mặc định n = 5, sau khi tôi thấy ổn thì mới cho phép dịch toàn bộ").
-The sample runs through the book's own cache and budget so the full run pays nothing again for those pages."""
+"""Intent: "Bắt đầu dịch" runs the whole book at once, without waiting for a sample
+(owner's words: "tôi muốn nút "Bắt đầu dịch" không cần chờ dịch mẫu nữa mà có thể chạy luôn").
+The sample stays as an optional preview: the first N pages (default min(5, total)) to view, edit and download.
+It runs through the book's own cache and budget so a full run after it pays nothing again for those pages."""
 import dataclasses
 import json
 
@@ -11,9 +11,9 @@ import pytest
 from booktrans import languages, sample, vision
 from standin import pseudo_vi
 from test_web import book, pdf, translate, web  # noqa: F401  (fixtures)
-from test_pause import held, restart, state_of, until  # noqa: F401  (fixtures)
+from test_pause import held, state_of, until  # noqa: F401  (fixtures)
 from test_figures import chart_book, chart_reader
-from webfixtures import FakeEngine, make_pdf, sample_and_accept, seed_accepted_sample
+from webfixtures import FakeEngine, make_pdf
 
 
 def open_book(web, path, pair="en-vi"):
@@ -27,6 +27,12 @@ def open_book(web, path, pair="en-vi"):
 def sample_job(web, book, pages=None):
     body = {} if pages is None else {"pages": pages}
     job = web.ok("POST", f"books/{book}/sample", body)
+    web.server.app.jobs.wait_idle()
+    return web.ok("GET", f"jobs/{job['id']}")
+
+
+def full_run(web, book):
+    job = web.ok("POST", f"books/{book}/translate")
     web.server.app.jobs.wait_idle()
     return web.ok("GET", f"jobs/{job['id']}")
 
@@ -58,10 +64,8 @@ def test_the_sample_defaults_to_five_pages_and_keeps_the_full_book_outputs_untou
     assert len(standin.chat_requests()) == 5
 
     st = web.ok("GET", f"books/{b}")["sample"]
-    assert (st["status"], st["pages"], st["done"], st["valid"], st["accepted"], st["pdf"]) == \
-        ("done", 5, True, True, False, True)
+    assert (st["status"], st["pages"], st["done"], st["valid"], st["pdf"]) == ("done", 5, True, True, True)
     assert st["cost_usd"] == pytest.approx(job["result"]["cost_usd"])
-    assert "chấp nhận" in st["reason"]
     assert entry.book.paragraphs_file.read_bytes() == paragraphs_before
     assert not (work / "translations.json").exists() and not (work / "flags.json").exists()
     assert not (work / "layout-report.json").exists()
@@ -95,17 +99,13 @@ def test_a_book_shorter_than_five_pages_samples_the_whole_book_and_the_full_run_
     assert job["state"] == "done"
     assert (job["result"]["pages"], job["result"]["whole_book"], job["result"]["requests"]) == (3, True, 5)
     assert "cả cuốn" in " ".join(line["text"] for line in job["log"]["lines"])
-    web.ok("POST", f"books/{book}/sample/accept", {})
 
-    full = web.ok("POST", f"books/{book}/translate")
-    web.server.app.jobs.wait_idle()
-    done = web.ok("GET", f"jobs/{full['id']}")
+    done = full_run(web, book)
     assert done["state"] == "done", done
     assert (done["result"]["requests"], done["result"]["cache_hits"]) == (0, 5)
     assert len(standin.chat_requests()) == 5
     files = web.ok("GET", f"books/{book}")["files"]
     assert "alice.vi.pdf" in files and "alice.en-vi.print.pdf" in files
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is True
 
 
 def test_the_sample_review_edits_and_rebuilds_only_inside_the_sample(web, book):
@@ -177,11 +177,8 @@ def test_the_sample_reads_edits_rebuilds_and_reuses_figure_labels(web, tmp_path,
         changed = " ".join(" ".join(p.get_text().split()) for p in d)
     assert "Hội viên" in changed and pseudo_vi("Members") not in changed
 
-    web.ok("POST", f"books/{b}/sample/accept", {})
     sent = len(standin.chat_requests())
-    full = web.ok("POST", f"books/{b}/translate")
-    web.server.app.jobs.wait_idle()
-    done = web.ok("GET", f"jobs/{full['id']}")
+    done = full_run(web, b)
     assert done["state"] == "done", done
     assert (done["result"]["requests"], done["result"]["cache_hits"]) == (0, 2)
     assert len(standin.chat_requests()) == sent
@@ -202,39 +199,57 @@ def test_a_sample_asked_for_with_the_other_ocr_choice_does_nothing(web, book, st
     assert not (sample.work_dir(entry.book) / "ocr.json").exists()
 
 
-# -- the gate -----------------------------------------------------------------------------------------
+# -- the full run never waits for the sample -----------------------------------------------------------
 
-def test_full_translation_is_locked_until_the_sample_is_explicitly_accepted(web, book, standin):
-    r = web.call("POST", f"books/{book}/translate")
-    assert r.status_code == 409 and "bản thử" in r.json()["error"]
-    assert standin.chat_requests() == []
-
-    job = sample_job(web, book, pages=1)
-    assert job["state"] == "done" and job["result"]["requests"] == 2
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is False
-    sent = len(standin.chat_requests())
-    r = web.call("POST", f"books/{book}/translate")
-    assert r.status_code == 409 and "chấp nhận" in r.json()["error"]
-    assert len(standin.chat_requests()) == sent
-
-    accepted = web.ok("POST", f"books/{book}/sample/accept", {})
-    assert accepted["accepted"] is True and accepted["reason"] == ""
-    full = web.ok("POST", f"books/{book}/translate")
-    web.server.app.jobs.wait_idle()
-    done = web.ok("GET", f"jobs/{full['id']}")
-    assert done["state"] == "done"
-    assert (done["result"]["requests"], done["result"]["cache_hits"]) == (3, 2)
+def test_the_full_run_starts_with_no_sample_and_sends_every_paragraph(web, book, standin):
+    assert web.ok("GET", f"books/{book}")["sample"]["status"] == "none"
+    assert web.call("GET", f"books/{book}/sample/pdf").status_code == 404
+    done = full_run(web, book)
+    assert done["state"] == "done", done
+    assert (done["result"]["requests"], done["result"]["cache_hits"]) == (5, 0)
+    assert len(standin.chat_requests()) == 5
+    assert web.ok("GET", f"books/{book}")["sample"]["status"] == "none"
 
 
-def test_accepting_the_sample_unlocks_the_full_run_and_reuses_its_cache(web, book, standin):
+def break_the_state_file(web, book, standin):
+    assert sample_job(web, book, pages=1)["state"] == "done"
+    path = sample.work_dir(web.server.app.library.get(book).book) / sample.STATE_FILE
+    path.write_text("{not json")
+
+
+def sample_settings_changed(web, book, standin):
+    assert sample_job(web, book, pages=1)["state"] == "done"
+    web.ok("PUT", f"books/{book}/settings", {"model": "deepseek:deepseek-v4-pro"})
+    assert not web.ok("GET", f"books/{book}")["sample"]["valid"]
+
+
+def sample_rejected_by_the_provider(web, book, standin):
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 5})
+    standin.fail_next = [401] * 10
+    assert sample_job(web, book, pages=1)["state"] == "error"
+    standin.fail_next = []
+
+
+def sample_stopped_by_a_ceiling(web, book, standin):
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 0.0001})
+    assert sample_job(web, book, pages=1)["state"] == "stopped"
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 5})
+
+
+@pytest.mark.parametrize("leave", [break_the_state_file, sample_settings_changed, sample_rejected_by_the_provider,
+                                   sample_stopped_by_a_ceiling], ids=lambda f: f.__name__)
+def test_whatever_state_the_sample_was_left_in_the_full_run_still_starts(web, book, standin, leave):
+    leave(web, book, standin)
+    done = full_run(web, book)
+    assert done["state"] == "done", done
+
+
+def test_a_full_run_after_a_sample_reuses_its_cache_and_pays_only_for_the_rest(web, book, standin):
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
     job = sample_job(web, book, pages=1)
     assert job["state"] == "done" and job["result"]["requests"] == 2
     spent_after_sample = web.ok("GET", f"books/{book}")["spent_usd"]
-    web.ok("POST", f"books/{book}/sample/accept", {})
-    full = web.ok("POST", f"books/{book}/translate")
-    web.server.app.jobs.wait_idle()
-    done = web.ok("GET", f"jobs/{full['id']}")
+    done = full_run(web, book)
     assert done["state"] == "done", done
     assert (done["result"]["requests"], done["result"]["cache_hits"]) == (3, 2)
     assert web.ok("GET", f"books/{book}")["spent_usd"] == pytest.approx(spent_after_sample + done["result"]["cost_usd"])
@@ -243,34 +258,27 @@ def test_accepting_the_sample_unlocks_the_full_run_and_reuses_its_cache(web, boo
     assert web.ok("GET", f"books/{book}")["files"] == ["alice.vi.pdf"]
 
 
-def test_changing_any_input_that_changes_the_sample_invalidates_the_acceptance(web, book, standin):
+def test_changing_any_input_that_changes_the_sample_marks_it_out_of_date(web, book, standin):
     web.ok("PUT", f"books/{book}/settings", {"max_usd": 5})
-    sample_and_accept(web, book, pages=1)
-    sent = len(standin.chat_requests())
-    # Settings that do not change what is translated keep the acceptance.
+    assert sample_job(web, book, pages=1)["state"] == "done"
+    # Settings that do not change what is translated leave the sample current.
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "layout": "side-by-side", "max_usd": 9})
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is True
+    assert web.ok("GET", f"books/{book}")["sample"]["valid"] is True
 
     web.ok("PUT", f"books/{book}/settings", {"model": "deepseek:deepseek-v4-pro"})
     st = web.ok("GET", f"books/{book}")["sample"]
-    assert st["done"] and not st["valid"] and not st["accepted"]
-    assert "Cài đặt đã đổi" in st["reason"]
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
-    assert len(standin.chat_requests()) == sent
-    assert web.call("POST", f"books/{book}/sample/accept", {}).status_code == 409
+    assert st["done"] and not st["valid"]
 
     assert sample_job(web, book, pages=1)["state"] == "done"
-    web.ok("POST", f"books/{book}/sample/accept", {})
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is True
+    assert web.ok("GET", f"books/{book}")["sample"]["valid"] is True
 
     web.ok("PUT", f"books/{book}/glossary", {"approved": True, "entries": [
         {"kind": "name", "source": "Alice", "target": "Alice"}]})
     st = web.ok("GET", f"books/{book}")["sample"]
-    assert not st["valid"] and not st["accepted"]
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    assert st["done"] and not st["valid"]
 
 
-def test_a_glossary_change_during_the_sample_run_invalidates_it(web, tmp_path, held):
+def test_a_glossary_change_during_the_sample_run_marks_it_out_of_date(web, tmp_path, held):
     b = open_book(web, six_page_pdf(tmp_path))
     entry = web.server.app.library.get(b)
     first = [{"kind": "name", "source": "Alice", "target": "Alice"}]
@@ -287,9 +295,7 @@ def test_a_glossary_change_during_the_sample_run_invalidates_it(web, tmp_path, h
     state = sample.read_state(entry.book)
     assert state["fingerprint"] == old_fp
     st = web.ok("GET", f"books/{b}")["sample"]
-    assert st["done"] and not st["valid"] and not st["accepted"]
-    assert web.call("POST", f"books/{b}/translate").status_code == 409
-    assert web.call("POST", f"books/{b}/sample/accept", {}).status_code == 409
+    assert st["done"] and not st["valid"]
 
 
 def test_the_sample_fingerprint_covers_every_input_that_matters(web, book):
@@ -312,21 +318,13 @@ def test_the_sample_fingerprint_covers_every_input_that_matters(web, book):
     assert sample.fingerprint(entry.book, s, 1) != base
 
 
-def test_a_corrupt_or_missing_sample_state_keeps_full_translation_locked(web, book, standin):
-    assert web.ok("GET", f"books/{book}")["sample"]["status"] == "none"
-    sample_and_accept(web, book, pages=1)
-    path = sample.work_dir(web.server.app.library.get(book).book) / sample.STATE_FILE
-    path.write_text("{not json")
+def test_a_corrupt_sample_state_reads_as_no_sample(web, book, standin):
+    break_the_state_file(web, book, standin)
     st = web.ok("GET", f"books/{book}")["sample"]
-    assert st["status"] == "corrupt" and not st["done"] and not st["valid"] and not st["accepted"]
-    assert "hỏng" in st["reason"]
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
-    assert web.call("POST", f"books/{book}/sample/accept", {}).status_code == 409
-    path.unlink()
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    assert st["status"] == "none" and not st["done"] and not st["valid"]
 
 
-def test_a_stopped_sample_stays_unaccepted_and_sends_nothing_more(web, tmp_path, held, standin):
+def test_a_stopped_sample_is_not_done_and_leaves_the_last_paragraph_unsent(web, tmp_path, held, standin):
     b = open_book(web, six_page_pdf(tmp_path))
     job = web.ok("POST", f"books/{b}/sample", {})["id"]
     until(lambda: held.arrived >= 1, "a sample request in flight")
@@ -336,33 +334,24 @@ def test_a_stopped_sample_stays_unaccepted_and_sends_nothing_more(web, tmp_path,
     done = web.ok("GET", f"jobs/{job}")
     assert done["state"] in ("cancelled", "stopped")
     st = web.ok("GET", f"books/{b}")["sample"]
-    assert not st["done"] and not st["valid"] and not st["accepted"] and not st["pdf"]
-    assert web.call("POST", f"books/{b}/translate").status_code == 409
-    sent = len(standin.chat_requests())
-    assert web.call("POST", f"books/{b}/sample/accept", {}).status_code == 409
-    assert len(standin.chat_requests()) == sent
+    assert not st["done"] and not st["valid"] and not st["pdf"]
+    assert len(standin.chat_requests()) < 5
 
 
-def test_a_paused_sample_resumes_and_finishes_unaccepted(web, tmp_path, held):
+def test_a_paused_sample_resumes_and_finishes(web, tmp_path, held):
     b = open_book(web, six_page_pdf(tmp_path))
     job = web.ok("POST", f"books/{b}/sample", {})["id"]
     until(lambda: held.arrived >= 1, "a sample request in flight")
     web.ok("POST", f"jobs/{job}/pause")
     held.open()
     until(lambda: state_of(web, job) == "paused", "the sample settles paused")
-    st = web.ok("GET", f"books/{b}")["sample"]
-    assert not st["done"] and not st["accepted"]
-    assert web.call("POST", f"books/{b}/translate").status_code == 409
+    assert not web.ok("GET", f"books/{b}")["sample"]["done"]
     web.ok("POST", f"jobs/{job}/resume")
     web.server.app.jobs.wait_idle()
     done = web.ok("GET", f"jobs/{job}")
     assert done["state"] == "done", done
     st = web.ok("GET", f"books/{b}")["sample"]
-    assert st["done"] and st["valid"] and not st["accepted"]
-    assert web.call("POST", f"books/{b}/translate").status_code == 409
-    web.ok("POST", f"books/{b}/sample/accept", {})
-    assert web.call("POST", f"books/{b}/translate").status_code == 200
-    web.server.app.jobs.wait_idle()
+    assert st["done"] and st["valid"]
 
 
 def test_the_sample_size_accepts_one_page_and_the_whole_book(web, tmp_path):
@@ -374,89 +363,29 @@ def test_the_sample_size_accepts_one_page_and_the_whole_book(web, tmp_path):
     assert web.ok("GET", f"books/{b}")["sample"]["pages"] == 6
 
 
-def test_a_failed_or_ceiling_stopped_sample_never_unlocks_the_full_run(web, book, standin):
+def test_a_failed_or_ceiling_stopped_sample_is_never_done(web, book, standin):
     web.ok("PUT", f"books/{book}/settings", {"max_usd": 5})
     standin.fail_next = [401] * 10
     job = sample_job(web, book, pages=1)
     assert job["state"] == "error" and "sk-test" not in job["message"]
     st = web.ok("GET", f"books/{book}")["sample"]
-    assert st["status"] == "failed" and not st["done"] and not st["valid"] and not st["accepted"]
-    assert not st["pdf"]
-    assert web.call("POST", f"books/{book}/sample/accept", {}).status_code == 409
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    assert st["status"] == "failed" and not st["done"] and not st["valid"] and not st["pdf"]
 
     web.ok("PUT", f"books/{book}/settings", {"max_usd": 0.0001})
     sent = len(standin.chat_requests())
     stopped = sample_job(web, book, pages=1)
     assert stopped["state"] == "stopped" and "vượt trần" in stopped["message"]
     assert len(standin.chat_requests()) == sent
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is False
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    assert not web.ok("GET", f"books/{book}")["sample"]["done"]
 
 
-def test_an_already_translated_book_is_not_gated(web, book):
-    entry = web.server.app.library.get(book)
-    entry.out.mkdir(parents=True, exist_ok=True)
-    entry.book.mono_path(entry.out).write_bytes(entry.book.pdf.read_bytes())
-    (entry.book.work / "translations.json").write_text("{}")
-    data = web.ok("GET", f"books/{book}")
-    assert data["sample"]["accepted"] is False and data["sample_locked"] is False
-    job = web.ok("POST", f"books/{book}/translate")
-    web.server.app.jobs.wait_idle()
-    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
-
-
-def test_a_translated_book_with_a_sample_record_still_needs_a_current_accepted_sample(web, book):
-    entry = web.server.app.library.get(book)
-    entry.out.mkdir(parents=True, exist_ok=True)
-    entry.book.mono_path(entry.out).write_bytes(entry.book.pdf.read_bytes())
-    (entry.book.work / "translations.json").write_text("{}")
-    seed_accepted_sample(web, book)
-    web.ok("PUT", f"books/{book}/settings", {"model": "deepseek:deepseek-v4-pro"})
-    data = web.ok("GET", f"books/{book}")
-    assert not data["sample"]["accepted"] and data["sample_locked"] is True
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
-
-    seed_accepted_sample(web, book)
-    data = web.ok("GET", f"books/{book}")
-    assert data["sample"]["accepted"] and data["sample_locked"] is False
-    job = web.ok("POST", f"books/{book}/translate")
-    web.server.app.jobs.wait_idle()
-    assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
-
-    (sample.work_dir(entry.book) / sample.STATE_FILE).write_text("{bad")
-    assert web.ok("GET", f"books/{book}")["sample_locked"] is True
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
-
-
-def test_a_paused_run_resumes_after_a_restart_even_when_the_sample_setting_changed(web, book, held, restart):
-    seed_accepted_sample(web, book)
-    web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
-    job = web.ok("POST", f"books/{book}/translate")["id"]
-    until(lambda: held.arrived == 4, "four paragraphs in flight")
-    web.ok("POST", f"jobs/{job}/pause")
-    held.open()
-    until(lambda: state_of(web, job) == "paused", "the run settles")
-
-    after = restart()
-    after.ok("PUT", f"books/{book}/settings", {"model": "deepseek:deepseek-v4-pro"})
-    st = after.ok("GET", f"books/{book}")["sample"]
-    assert not st["valid"] and not st["accepted"]
-    assert after.call("POST", f"books/{book}/translate").status_code == 409
-    resumed = after.ok("POST", f"books/{book}/resume")["id"]
-    after.server.app.jobs.wait_idle()
-    done = after.ok("GET", f"jobs/{resumed}")
-    assert done["state"] == "done", done
-
-
-def test_the_trial_with_its_own_caches_stays_available_and_keeps_the_gate_closed(web, book, standin):
+def test_the_trial_with_its_own_caches_stays_available_and_leaves_no_sample(web, book, standin):
     job = web.ok("POST", f"books/{book}/trial", {"models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"],
                                                  "pages": "1-2"})
     web.server.app.jobs.wait_idle()
     assert web.ok("GET", f"jobs/{job['id']}")["state"] == "done"
     assert len(web.ok("GET", f"books/{book}/trial")["columns"]) == 2
-    assert web.ok("GET", f"books/{book}")["sample"]["accepted"] is False
-    assert web.call("POST", f"books/{book}/translate").status_code == 409
+    assert web.ok("GET", f"books/{book}")["sample"]["status"] == "none"
 
 
 def test_a_sentence_joining_pages_n_and_n_plus_one_is_sent_once_more_on_the_full_run(web, tmp_path, standin):
@@ -469,10 +398,7 @@ def test_a_sentence_joining_pages_n_and_n_plus_one_is_sent_once_more_on_the_full
     web.ok("PUT", f"books/{b}/settings", {"mode": "full", "max_usd": 5})
     job = sample_job(web, b, pages=2)
     assert job["state"] == "done" and job["result"]["requests"] == 3
-    web.ok("POST", f"books/{b}/sample/accept", {})
-    full = web.ok("POST", f"books/{b}/translate")
-    web.server.app.jobs.wait_idle()
-    done = web.ok("GET", f"jobs/{full['id']}")
+    done = full_run(web, b)
     assert done["state"] == "done", done
     assert (done["result"]["requests"], done["result"]["cache_hits"]) == (1, 2)
     requests = [r["body"]["messages"][-1]["content"] for r in standin.chat_requests()]

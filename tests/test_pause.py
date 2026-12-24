@@ -18,7 +18,7 @@ from booktrans.providers.base import ProviderInterrupted
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
 from test_web import Client, book, pdf, translate, web  # noqa: F401  (fixtures)
-from webfixtures import FakeEngine, seed_accepted_sample
+from webfixtures import FakeEngine
 
 PARAGRAPHS = 5  # what webfixtures.PAGE_TEXTS holds, each sent as one request
 
@@ -70,7 +70,6 @@ def held(monkeypatch):
 @pytest.fixture
 def sending(web, book, held):
     """A running translation with its four workers each holding a paragraph; the fifth paragraph is not sent yet."""
-    seed_accepted_sample(web, book)
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
     job = web.ok("POST", f"books/{book}/translate")["id"]
     until(lambda: held.arrived == 4, "four paragraphs in flight")
@@ -236,7 +235,6 @@ def test_stop_during_any_step_of_the_build_leaves_the_previous_files_as_they_wer
                          ids=["render", "find_line_defects", "write_layout_report"])
 def test_pause_during_a_step_of_the_build_takes_effect_before_the_next_one(web, book, monkeypatch, owner, name, not_yet):
     jobs = web.server.app.jobs
-    seed_accepted_sample(web, book)
     press_during(monkeypatch, owner, name, lambda: jobs.running()[0].control.pause())
     web.ok("PUT", f"books/{book}/settings", {"mode": "bilingual", "layout": "print", "max_usd": 5})
     job = web.ok("POST", f"books/{book}/translate")["id"]
@@ -292,7 +290,6 @@ def restart(web):
 def paused_while_sending(web, book, held):
     web.ok("PUT", f"books/{book}/glossary", {"approved": True, "entries": [
         {"kind": "name", "source": "Cheshire", "target": "Mèo Cheshire"}]})
-    seed_accepted_sample(web, book)
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
     job = web.ok("POST", f"books/{book}/translate")["id"]
     until(lambda: held.arrived == 4, "four paragraphs in flight")
@@ -357,7 +354,6 @@ def test_a_build_paused_before_a_restart_is_built_again_without_sending_anything
         self.control.checkpoint()
 
     monkeypatch.setattr(FakeEngine, "render", render)
-    seed_accepted_sample(web, book)
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
     job = web.ok("POST", f"books/{book}/translate")["id"]
     until(lambda: state_of(web, job) == "paused", "the run settles")

@@ -1,5 +1,5 @@
 """The sample translation: the first N pages through the book's own translator and cache,
-kept apart from the full book's outputs until the owner accepts it."""
+kept apart from the full book's outputs. It is optional: the full run never waits for it."""
 
 from __future__ import annotations
 
@@ -21,10 +21,6 @@ from .translate import BookTranslator
 
 STATE_FILE = "state.json"
 DEFAULT_PAGES = 5
-
-
-class CannotAccept(RuntimeError):
-    """The sample is missing, incomplete or no longer matches the book's current settings."""
 
 
 def work_dir(book: bk.Book) -> Path:
@@ -104,8 +100,8 @@ _CURRENT_GLOSSARY = object()
 
 
 def fingerprint(book: bk.Book, settings: dict, pages: int, glossary=_CURRENT_GLOSSARY) -> str:
-    """What must stay the same for an accepted sample to keep its word: model, language pair, genre,
-    OCR, the approved glossary's content, the PDF and the sample size.
+    """What must stay the same for a sample to still show what the full run would produce: model,
+    language pair, genre, OCR, the approved glossary's content, the PDF and the sample size.
 
     A sample run passes the glossary snapshot it translated with, so approving or editing the glossary
     while the run is in flight cannot stamp the result with a glossary it never used.
@@ -127,29 +123,12 @@ def _state_path(book: bk.Book) -> Path:
     return work_dir(book) / STATE_FILE
 
 
-def has_record(book: bk.Book) -> bool:
-    """Whether the book has a sample state file, corrupt included; only a book with no record at all
-    keeps the old exemption for books translated before the sample flow existed."""
-    return _state_path(book).exists()
-
-
 def read_state(book: bk.Book) -> dict | None:
     try:
         data = json.loads(_state_path(book).read_text())
     except (FileNotFoundError, ValueError, OSError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _state_corrupt(book: bk.Book) -> bool:
-    path = _state_path(book)
-    if not path.exists():
-        return False
-    try:
-        data = json.loads(path.read_text())
-    except (ValueError, OSError):
-        return True
-    return not isinstance(data, dict)
 
 
 def write_state(book: bk.Book, state: dict) -> None:
@@ -162,58 +141,22 @@ def write_state(book: bk.Book, state: dict) -> None:
 
 
 def status(book: bk.Book, settings: dict, out: Path) -> dict:
-    """What the app shows of the sample: its progress, cost, flags and whether it unlocks the full run."""
+    """What the app shows of the sample: its progress, cost, flags and whether it still matches the settings."""
     state = read_state(book)
     pdf = pdf_path(book, out)
     has_pdf = pdf.exists()
     rev = pdf.stat().st_mtime_ns if has_pdf else 0
     if state is None:
-        kind = "corrupt" if _state_corrupt(book) else "none"
-        reason = ("Tệp trạng thái bản thử bị hỏng nên coi như chưa có bản thử. Hãy dịch mẫu lại."
-                  if kind == "corrupt" else
-                  "Chưa có bản thử. Hãy dịch mẫu các trang đầu rồi bấm Chấp nhận bản thử trước khi dịch toàn bộ.")
-        return {"status": kind, "pages": None, "done": False, "valid": False, "accepted": False,
-                "cost_usd": 0.0, "flagged": 0, "pdf": has_pdf, "rev": rev, "reason": reason}
+        return {"status": "none", "pages": None, "done": False, "valid": False,
+                "cost_usd": 0.0, "flagged": 0, "pdf": has_pdf, "rev": rev}
     pages = state.get("pages") if isinstance(state.get("pages"), int) and not isinstance(state.get("pages"), bool) else None
     done = bool(state.get("done")) and state.get("status") == "done"
     current = fingerprint(book, settings, pages) if pages is not None else None
     valid = done and pages is not None and state.get("fingerprint") == current
-    accepted = (valid and bool(state.get("accepted"))
-                and state.get("accepted_fingerprint") == state.get("fingerprint")
-                and has_pdf)
     st = state.get("status") if isinstance(state.get("status"), str) else "none"
-    if accepted:
-        reason = ""
-    elif st in ("running", "pausing", "paused"):
-        reason = "Bản thử đang chạy. Chờ bản thử xong rồi xem và chấp nhận trước khi dịch toàn bộ."
-    elif st != "done":
-        reason = "Bản thử chưa xong. Hãy dịch mẫu xong rồi bấm Chấp nhận bản thử trước khi dịch toàn bộ."
-    elif not valid:
-        reason = ("Cài đặt đã đổi kể từ bản thử (model, thể loại, bảng tên, OCR hoặc số trang mẫu). "
-                  "Hãy dịch mẫu lại rồi bấm Chấp nhận bản thử trước khi dịch toàn bộ.")
-    elif not has_pdf:
-        reason = "Thiếu PDF bản thử. Hãy dịch mẫu lại rồi bấm Chấp nhận bản thử trước khi dịch toàn bộ."
-    else:
-        reason = "Bản thử đã xong nhưng chưa được chấp nhận. Hãy xem bản thử rồi bấm Chấp nhận bản thử trước khi dịch toàn bộ."
-    return {"status": st, "pages": pages, "done": done, "valid": valid, "accepted": accepted,
+    return {"status": st, "pages": pages, "done": done, "valid": valid,
             "cost_usd": float(state.get("cost_usd") or 0.0),
-            "flagged": int(state.get("flagged") or 0), "pdf": has_pdf, "rev": rev,
-            "accepted_at": state.get("accepted_at"), "reason": reason}
-
-
-def accept(book: bk.Book, settings: dict, out: Path) -> dict:
-    state = read_state(book)
-    current = status(book, settings, out)
-    if state is None or not current["done"]:
-        raise CannotAccept("Chưa có bản thử hoàn tất để chấp nhận. Hãy dịch mẫu xong trước.")
-    if not current["valid"]:
-        raise CannotAccept("Cài đặt đã đổi kể từ bản thử. Hãy dịch mẫu lại rồi chấp nhận.")
-    if not current["pdf"]:
-        raise CannotAccept("Thiếu PDF bản thử. Hãy dịch mẫu lại rồi chấp nhận.")
-    state.update(accepted=True, accepted_fingerprint=state["fingerprint"],
-                 accepted_at=time.strftime("%Y-%m-%d %H:%M"))
-    write_state(book, state)
-    return status(book, settings, out)
+            "flagged": int(state.get("flagged") or 0), "pdf": has_pdf, "rev": rev}
 
 
 def selected(book: bk.Book, engine, pages: int) -> tuple[list[str], list | None, list[tuple[int, str]]]:
@@ -271,13 +214,12 @@ def run(book: bk.Book, engine, settings: dict, pages: int, provider: Provider, g
     """Translate pages 1..`pages` into the book's shared cache and build the sample PDF in `out`.
 
     State is written before any send and only marked done after the PDF is in place; a stop, a
-    ceiling or any error leaves it unaccepted, so the full run stays locked."""
+    ceiling or any error leaves it not done."""
     work = work_dir(book)
     work.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     fp = fingerprint(book, settings, pages, glossary=glossary)
-    base = {"pages": pages, "done": False, "accepted": False,
-            "started_at": time.strftime("%Y-%m-%d %H:%M")}
+    base = {"pages": pages, "done": False, "started_at": time.strftime("%Y-%m-%d %H:%M")}
     write_state(book, {**base, "status": "running"})
     try:
         paragraphs, pieces, chosen = selected(book, engine, pages)

@@ -25,7 +25,7 @@ from booktrans.web.library import Library
 from booktrans.web.server import App
 from test_linebreaks import LayoutEngine as CuttingEngine, pdf_with_lines
 from test_web import book, pdf, translate, web  # noqa: F401  (fixtures)
-from webfixtures import FakeEngine, seed_accepted_sample
+from webfixtures import FakeEngine
 
 
 class Recorded(RunLog):
@@ -122,7 +122,6 @@ def test_the_counter_is_one_line_replaced_in_place_and_the_status_follows_the_st
 
     plain = FakeEngine.render
     monkeypatch.setattr(FakeEngine, "render", render)
-    seed_accepted_sample(web, book)
     web.ok("PUT", f"books/{book}/settings", {"mode": "full", "max_usd": 5})
     job = web.ok("POST", f"books/{book}/translate")
     seen = []

@@ -187,7 +187,6 @@ class App:
             g = Glossary.load(book.glossary_file)
             glossary = {"approved": g.approved, "entries": len(g.entries)}
         report = work / "layout-report.json"
-        sample_current = self.sample_status(entry)
         return {
             "id": entry.id, "name": entry.meta["name"], "pair": entry.meta["pair"], "pages": entry.meta["pages"],
             "pair_label": pair_label(pair), "pair_status": checked.status, "pair_notes": list(checked.reasons),
@@ -198,8 +197,7 @@ class App:
             "files": sorted(p.name for p in entry.out.glob("*.pdf")) if entry.out.exists() else [],
             "rev": mono.stat().st_mtime_ns if mono.exists() else 0,
             "layout": json.loads(report.read_text()) if report.exists() else None,
-            "sample": sample_current,
-            "sample_locked": self.sample_lock(entry, sample_current) is not None,
+            "sample": self.sample_status(entry),
         }
 
     def openrouter_models(self, query: str) -> list[dict]:
@@ -327,11 +325,6 @@ class App:
         if not bk.is_prepared(entry.book):
             raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
         self.refuse_without_ocr(entry, s)
-        if resumed is None:
-            current = self.sample_lock(entry)
-            if current is not None:
-                raise Refused(409, current["reason"] or
-                              "Chưa có bản thử được chấp nhận. Hãy dịch mẫu rồi bấm Chấp nhận bản thử trước.")
 
         def work(job: Job) -> None:
             book, engine, control = entry.book, self.engine(entry, job), job.control
@@ -403,23 +396,6 @@ class App:
     def sample_status(self, entry) -> dict:
         return sample.status(entry.book, entry.meta["settings"], sample.out_dir(entry.dir))
 
-    def already_translated(self, entry) -> bool:
-        book = entry.book
-        return book.mono_path(entry.out).exists() and (book.work / "translations.json").exists()
-
-    def sample_lock(self, entry, current: dict | None = None) -> dict | None:
-        """The sample status when the gate refuses a new full run, else None.
-
-        A book translated before the sample flow (full outputs, no sample record at all) keeps its exemption;
-        a book with any sample record, even corrupt, must hold a current accepted sample.
-        """
-        current = current if current is not None else self.sample_status(entry)
-        if current["accepted"]:
-            return None
-        if self.already_translated(entry) and not sample.has_record(entry.book):
-            return None
-        return current
-
     def start_sample(self, entry, body: dict) -> Job:
         """Translate the first N pages into the book's cache and build a sample PDF, leaving the full outputs alone."""
         self.refuse_pair(entry)
@@ -458,12 +434,6 @@ class App:
                                f"rồi dịch mẫu lại; phần đã dịch lấy từ bộ nhớ đệm.")
 
         return self.jobs.start("sample", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
-
-    def accept_sample(self, entry) -> dict:
-        try:
-            return sample.accept(entry.book, entry.meta["settings"], sample.out_dir(entry.dir))
-        except sample.CannotAccept as exc:
-            raise Refused(409, str(exc)) from None
 
     def start_sample_rebuild(self, entry, page: int) -> Job:
         current = self.sample_status(entry)
@@ -867,8 +837,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_response(200, app.start_sample(entry, body).to_json())
         if key == ("GET", "sample", 1):
             return self._json_response(200, app.sample_status(entry))
-        if key == ("POST", "sample", 2) and rest[1] == "accept":
-            return self._json_response(200, app.accept_sample(entry))
         if key == ("POST", "sample", 2) and rest[1] == "rebuild":
             return self._json_response(200, app.start_sample_rebuild(entry, int(body.get("page", 0))).to_json())
         if key == ("GET", "sample", 2) and rest[1] == "pdf":
