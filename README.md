@@ -179,8 +179,13 @@ fragment, whose source shows one line, may also grow to the left up to its neare
 and a symbol lying inside its box does not stop it growing to the right. A Vietnamese footer can run two to three
 times longer than the Chinese one; with a box as wide as the source it was printed at 3 to 5 pt. The patch sets no
 floor under the size, because text that fits at no size is printed in the source language, so it gives the footer room
-instead. Every paragraph is also held to the most common size of the book, so room gives a footer the size of the body
-text, not more.
+instead. Every paragraph is also held to the common size of the book, so room gives a footer the size of the body
+text, not more. BabelDOC takes that size from how many characters the book sets at each size step (a step is 0.05 of the
+source size above 0.6, 0.1 below it) and picked the one step with the most, so when two steps held nearly the same number, a few characters added
+to a few paragraphs moved every page by a whole step (body text from 8.4 to 7.2 pt, footers from 7.0 to 6.0 pt). The patch
+weighs each step by (its characters / the most characters) to the 16th power and takes the weighted mean, rounded to
+0.005: a book with one clear size keeps it, and a book with two near-equal sizes is held between them, moving by a few
+hundredths of a step for a few characters more.
 
 A footer may also hold a symbol from a dingbat font, such as the pencil of a Wingdings glyph in front of a title. The
 layout model draws it as a region of its own that is no text, so BabelDOC does not send it to the translator and

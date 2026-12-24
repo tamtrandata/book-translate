@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..0217697 100644
+index b6e1877..c7c41d6 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.6"
++version = "0.8.2+booktrans.7"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -136,7 +136,7 @@ index 94771d5..81d1665 100644
          add_spaces_to_lines(&mut p.lines)?;
          p.spacing()?;
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
-index ccabbc6..1946105 100644
+index ccabbc6..7b60945 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
 +++ b/rust/pipeline_stages/src/stages/typesetting.rs
 @@ -24,6 +24,15 @@ use std::{
@@ -556,6 +556,57 @@ index ccabbc6..1946105 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
+@@ -1818,17 +2042,9 @@ impl Typesetting {
+                 "document_scales is empty, there seems no paragraph in this PDF"
+             );
+         } else {
+-            let max_count = weighted_scales.values().map(|(_, count)| *count).max();
+-            let limit = max_count
+-                .and_then(|max| {
+-                    weighted_scales
+-                        .values()
+-                        .filter(|(_, count)| *count == max)
+-                        .map(|(scale, _)| *scale)
+-                        .min_by(f64::total_cmp)
+-                })
++            let limit = common_scale(&weighted_scales)
+                 .or(nan_min)
+-                .expect("a non-empty weighted scale distribution has a mode");
++                .expect("a non-empty weighted scale distribution has a common scale");
+             for page in pages.iter_mut() {
+                 for p in page.paragraphs_mut() {
+                     if let Some(scale) = *p.optimal_scale() {
+@@ -2272,6 +2488,30 @@ fn record_scale(
+     }
+ }
+ 
++/// The size the whole book is held to. The most common scale, as BabelDOC picks it, jumps by whole
++/// steps when two scales hold nearly the same number of characters: a few characters added to one
++/// paragraph then shrink every page. Each scale here weighs (characters / the most characters)^16
++/// instead, so a clear leader sets the size alone and two near-equal scales share it.
++fn common_scale(weighted_scales: &HashMap<u64, (f64, usize)>) -> Option<f64> {
++    let max = weighted_scales.values().map(|(_, count)| *count).max()?;
++    if max == 0 {
++        return None;
++    }
++    // Added in a fixed order: float sums change with the map's random iteration order, and the
++    // rounding below would turn that into a different size from one run to the next.
++    let mut scales: Vec<(f64, usize)> = weighted_scales.values().copied().collect();
++    scales.sort_by(|a, b| a.0.total_cmp(&b.0));
++    let (mut sum, mut weights) = (0.0, 0.0);
++    for (scale, count) in scales {
++        let weight = (count as f64 / max as f64).powi(16);
++        sum += scale * weight;
++        weights += weight;
++    }
++    // Rounded to 0.005 so a clear leader gives its own scale back, not that scale plus a trace
++    // of the smaller peaks, which would print the capped paragraphs a hair larger than the rest.
++    Some((sum / weights * 200.0).round() / 200.0)
++}
++
+ fn clamp_scale_to_mode(scale: f64, limit: f64) -> f64 {
+     if scale > limit { limit } else { scale }
+ }
 diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
 index b902725..b718d93 100644
 --- a/rust/py_bridge/src/translation/ordinary.rs
