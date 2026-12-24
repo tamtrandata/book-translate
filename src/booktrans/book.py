@@ -8,17 +8,18 @@ import shutil
 from contextlib import AbstractContextManager, nullcontext
 import time
 from dataclasses import asdict, dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Callable
 
-from . import figure_paint, figures as figs
+from . import edits as hand_edits, figure_paint, figures as figs
 from .cache import Cache
 from .control import RunControl
 from .engine.base import LayoutEngine
 from .export import export_print, export_side_by_side
 from .glossary import Glossary, extract as extract_glossary
 from .languages import Pair
-from .paragraphs import Piece
+from .paragraphs import Piece, piece_key
 from .pdflock import one_at_a_time
 from .linebreaks import BrokenWord, Gap, find_line_defects, find_wide_gaps, nudge
 from .providers import make_provider
@@ -89,11 +90,33 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: Run
     log.line(f"Đọc xong · {len(paragraphs)} đoạn · {run.summary}")
     pieces = engine.read_pieces(book.pdf, paragraphs)
     book.work.mkdir(parents=True, exist_ok=True)
+    carry_edits(book, paragraphs, pieces, log)
     (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
     book.paragraphs_file.write_text(json.dumps(
-        {"pages": pages, "pdf": fingerprint(book.pdf), "paragraphs": paragraphs, "pieces": [asdict(p) for p in pieces]},
+        {"pages": pages, "pdf": fingerprint(book.pdf), "reader": version("babeldoc"), "paragraphs": paragraphs,
+         "pieces": [asdict(p) for p in pieces]},
         ensure_ascii=False))
     return paragraphs
+
+
+def carry_edits(book: Book, paragraphs: list[str], pieces: list[Piece], log: RunLog) -> None:
+    """Before a new read replaces the paragraphs, put the hand edits under the keys of the new ones: an edit is
+    stored by the place of its paragraph, and a read that cuts or joins paragraphs differently numbers them anew.
+    Written before the paragraphs are, so a stop between the two leaves edits that the next read still places."""
+    if not book.edits_file.exists() or not book.paragraphs_file.exists():
+        return
+    try:
+        old = json.loads(book.paragraphs_file.read_text())
+    except ValueError:
+        return  # a half-written file has no places to go by
+    carried = hand_edits.carry(hand_edits.read(book), old, paragraphs, pieces)
+    if carried.edits != hand_edits.read(book):
+        hand_edits.write(book, carried.edits)
+    if carried.moved or carried.lost:
+        log.line(f"Giữ sửa tay theo chỗ in · {carried.moved} đoạn"
+                 + (f" · {carried.longer} đoạn nay dài hơn đoạn đã sửa, nên xem lại" if carried.longer else "")
+                 + (f" · {carried.lost} sửa tay không còn đoạn nào ở chỗ cũ" if carried.lost else ""),
+                 "warn" if carried.longer or carried.lost else "info")
 
 
 @one_at_a_time
@@ -109,10 +132,20 @@ def fingerprint(pdf: Path) -> str:
     return hashlib.sha256(pdf.read_bytes()).hexdigest()
 
 
+def read_is_current(book: Book, stored: dict) -> bool:
+    """False for a Chinese book read by another BabelDOC build: the paragraph finder decides what counts as one
+    paragraph, and a Chinese page prints each translation at the paragraph's place in the page, so after the
+    finder changed, the stored places no longer line up with the paragraphs the page now gives."""
+    return book.pair.src != "zh" or stored.get("reader") == version("babeldoc")
+
+
 def is_prepared(book: Book) -> bool:
     """True when the book was read with what the page says about each paragraph; a file written before
     that was read has no pieces and counts as not read, so it is read again."""
-    return book.paragraphs_file.exists() and "pieces" in json.loads(book.paragraphs_file.read_text())
+    if not book.paragraphs_file.exists():
+        return False
+    stored = json.loads(book.paragraphs_file.read_text())
+    return "pieces" in stored and read_is_current(book, stored)
 
 
 def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: RunLog = SILENT,
@@ -121,7 +154,13 @@ def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: Ru
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
         # A file written before pieces were read has none, and its paragraphs know nothing of drawn formulas.
-        if stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored:
+        saved_pieces = stored.get("pieces", [])
+        has_occurrences = book.pair.src != "zh" or (
+            len(saved_pieces) == len(stored.get("paragraphs", [])) and all(
+                p.get("page") is not None and p.get("box") is not None and p.get("occurrence") is not None
+                for p in saved_pieces))
+        if (stored.get("pages") == pages and stored.get("pdf") == fingerprint(book.pdf) and "pieces" in stored
+                and has_occurrences and read_is_current(book, stored)):
             log.line(f"Sách đã đọc từ trước · {len(stored['paragraphs'])} đoạn")
             return stored["paragraphs"]
     return prepare(book, engine, pages, log, clock)
@@ -136,8 +175,7 @@ def load_pieces(book: Book) -> list[Piece] | None:
     stored = json.loads(book.paragraphs_file.read_text()).get("pieces") if book.paragraphs_file.exists() else None
     if stored is None:
         return None
-    return [Piece(p["located"], p["shown"], tuple(p["formulas"]), p["standalone"],
-                  tuple(tuple(s) for s in p["strokes"]), p["inexact"], p["interrupted"]) for p in stored]
+    return [Piece.from_stored(p) for p in stored]
 
 
 def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list[tuple[float, float, float, float]]]:
@@ -150,7 +188,7 @@ def strokes_to_erase(book: Book, translations: dict[str, str]) -> dict[int, list
         return {}
     out: dict[int, list[tuple[float, float, float, float]]] = {}
     for source, piece in zip(load_paragraphs(book), pieces):
-        if piece.strokes and translations.get(source, source) != source:
+        if piece.strokes and translations.get(source, translations.get(piece_key(source, piece), source)) != source:
             for page, *box in piece.strokes:
                 out.setdefault(page, []).append(tuple(box))
     return out
@@ -284,9 +322,7 @@ def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre:
 def current_translations(book: Book) -> dict[str, str]:
     """What the render uses: the model's translations, with the owner's hand edits over them."""
     translations = json.loads((book.work / "translations.json").read_text())
-    if book.edits_file.exists():
-        edits = json.loads(book.edits_file.read_text())
-        translations.update({k: v for k, v in edits.items() if not figs.is_label_key(k)})
+    translations.update({k: v for k, v in hand_edits.load(book).items() if not figs.is_label_key(k)})
     return translations
 
 
@@ -299,9 +335,7 @@ def current_labels(book: Book, stored: Path | None = None) -> dict[str, str] | N
     if not stored.exists():
         return None
     labels = json.loads(stored.read_text())["labels"]
-    if book.edits_file.exists():
-        edits = json.loads(book.edits_file.read_text())
-        labels.update({k: v for k, v in edits.items() if k in labels})
+    labels.update({k: v for k, v in hand_edits.read(book).items() if k in labels})
     return labels
 
 
@@ -462,12 +496,12 @@ def page_numbers(pages: str | None, total: int) -> list[int]:
 
 
 @one_at_a_time
-def _slice(book: Book, pages: str) -> Path:
+def _slice(book: Book, pages: str, dest: Path | None = None) -> Path:
     """Original restricted to `pages`, so it lines up with a partial render."""
     import pymupdf
 
     with pymupdf.open(book.pdf) as src:
-        out = book.work / "original-slice.pdf"
+        out = dest or book.work / "original-slice.pdf"
         with pymupdf.open() as doc:
             for p in page_numbers(pages, len(src)):
                 doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
@@ -477,7 +511,8 @@ def _slice(book: Book, pages: str) -> Path:
 
 def write_layout_report(book: Book, original: Path, translated: Path, translations: dict[str, str],
                         broken: list[BrokenWord], glued: list[Gap], nudge_passes: int,
-                        dest: Path | None = None, figure_text: list[dict] | None = None) -> dict:
+                        dest: Path | None = None, figure_text: list[dict] | None = None,
+                        flags_file: Path | None = None) -> dict:
     """Measure the rendered book: text over text, drawn brackets over text, text cut off, words cut or glued at a line end, wide holes
     in a line, font shrink above 15%, source left behind.
 
@@ -485,8 +520,8 @@ def write_layout_report(book: Book, original: Path, translated: Path, translatio
     paragraphs beyond it are listed for the owner, never silently accepted. `original` holds exactly the
     rendered pages (the page slice), so page numbers in the report count from the first rendered page.
     """
-    flags_file = book.work / "flags.json"
-    flags = json.loads(flags_file.read_text()) if flags_file.exists() else []
+    flags_path = flags_file or book.work / "flags.json"
+    flags = json.loads(flags_path.read_text()) if flags_path.exists() else []
     report = {
         "blanked_lone_letters": [f["source"] for f in flags if any(i["kind"] == "blanked" for i in f["issues"])],
         "overlaps": [vars(o) for o in find_overlaps(translated)],

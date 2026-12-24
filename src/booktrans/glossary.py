@@ -18,6 +18,15 @@ from .providers.base import Provider
 
 KINDS = ("name", "term", "address")
 
+# The Chinese reader keeps a blank between characters where it cannot recover them from the page (a name such as
+# 林 海 音), and Chinese has no blank between two ideographs, so one there is never part of an entry's source.
+_BLANK_BETWEEN_IDEOGRAPHS = re.compile(r"(?<=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s+(?=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])")
+
+
+def fold(text: str) -> str:
+    """`text` as entries are compared with it: lower case, and no blank between two ideographs."""
+    return _BLANK_BETWEEN_IDEOGRAPHS.sub("", text.lower())
+
 
 @dataclass
 class Entry:
@@ -44,8 +53,8 @@ class Glossary:
 
     def relevant(self, text: str) -> list[Entry]:
         """Entries whose source appears in `text`, plus every form of address (they are global)."""
-        low = text.lower()
-        return [e for e in self.entries if e.kind == "address" or e.source.lower() in low]
+        folded = fold(text)
+        return [e for e in self.entries if e.kind == "address" or fold(e.source) in folded]
 
 
 def _parse_entries(raw: str) -> list[Entry]:

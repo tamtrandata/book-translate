@@ -18,11 +18,11 @@ src="$work/babeldoc-0.8.2"
 
 # rustc writes source paths into panic messages; without the remaps the wheel carries the builder's home folder.
 US=$(printf '\037')
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$src=/babeldoc${US}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo${US}--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$src=/babeldoc${US}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo${US}--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup${US}-C${US}link-arg=-Wl,-S"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
-# rustc's strip leaves the macOS string table 4-byte aligned, which dyld rejects as "mis-aligned LINKEDIT string pool";
-# Cargo's release profile strips debuginfo by default, so keep stripping off and skip maturin's --strip.
+# The linker removes debug symbols, including archive paths, without the invalid string-table alignment
+# produced by post-link stripping. Cargo and maturin must not strip the finished library again.
 export CARGO_PROFILE_RELEASE_STRIP=none
 (cd "$src" && uvx --from maturin==1.15.0 maturin build --release --locked -o "$work/dist")
 

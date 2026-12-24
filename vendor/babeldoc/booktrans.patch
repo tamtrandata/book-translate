@@ -1,12 +1,12 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index b6e1877..70fc9b1 100644
+index b6e1877..c311334 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -1,6 +1,6 @@
  [project]
  name = "BabelDOC"
 -version = "0.8.2"
-+version = "0.8.2+booktrans.2"
++version = "0.8.2+booktrans.8"
  description = "Yet Another Document Translator"
  license = "AGPL-3.0"
  readme = "README.md"
@@ -40,11 +40,122 @@ index f2689ef..91ea819 100644
      }
      /// Immutable data for the Type0 / Identity-H PDF writer. Ownership and
      /// mapper lifetime remain with the caller of the writer.
+diff --git a/rust/pipeline_stages/src/stages/paragraph_finder.rs b/rust/pipeline_stages/src/stages/paragraph_finder.rs
+index 94771d5..81d1665 100644
+--- a/rust/pipeline_stages/src/stages/paragraph_finder.rs
++++ b/rust/pipeline_stages/src/stages/paragraph_finder.rs
+@@ -305,6 +305,82 @@ impl WorkingParagraph {
+     }
+ }
+ 
++/// Whether `next` carries on the printed line where `first` ends, inside the area of `first`.
++///
++/// The layout model can end a region in the middle of a line. The rest of that line then opens
++/// the next paragraph, and the two boxes overlap: `fix_overlap` cuts the box of the first one at
++/// the overlap, and the typesetter squeezes the text of two lines into the height of one.
++/// A left and a right page footer on one line only touch, so the smaller box must lie mostly
++/// inside the other one.
++///
++/// Where the printed line ends is read from the characters on the height of `next`, never from
++/// the box of the last line: which glyph boxes the font gives can leave two printed lines in
++/// one line, and that depends on the other pages read in the same run. The characters of the
++/// two sides may overlap by a little, as two fonts meet. Blanks do not count: a stray blank
++/// at the foot of a page would otherwise take the footer for the rest of its line.
++fn continues_last_line(first: &WorkingParagraph, next: &WorkingParagraph) -> Result<bool, StageError> {
++    if first.vertical || next.vertical || first.scope != next.scope {
++        return Ok(false);
++    }
++    let (Some(area), Some(next_area)) = (first.bounding_box, next.bounding_box) else {
++        return Ok(false);
++    };
++    let (Some(last), Some(opening)) = (first.lines.last(), next.lines.first()) else {
++        return Ok(false);
++    };
++    let opening = *opening.bounding_box();
++    let shared_width = area.x2.min(next_area.x2) - area.x.max(next_area.x);
++    let shared_height = area.y2.min(next_area.y2) - area.y.max(next_area.y);
++    let smaller = ((area.x2 - area.x) * (area.y2 - area.y))
++        .min((next_area.x2 - next_area.x) * (next_area.y2 - next_area.y));
++    if !(shared_width > 0. && shared_height > 0. && shared_width * shared_height >= smaller / 2.) {
++        return Ok(false);
++    }
++    let height = opening.y2 - opening.y;
++    let mut end = f64::NEG_INFINITY;
++    for c in last.characters() {
++        if space(c.char_unicode_cow().as_deref().unwrap_or("")) {
++            continue;
++        }
++        let b = char_visual(c)?;
++        let shared = b.y2.min(opening.y2) - b.y.max(opening.y);
++        if shared >= (b.y2 - b.y).min(height) / 2. {
++            end = end.max(b.x2);
++        }
++    }
++    let gap = opening.x - end;
++    Ok(gap >= -height / 4. && gap <= height)
++}
++
++/// Rejoins each paragraph with the ones that continue its last line, so they are typeset as one.
++fn join_line_continuations(paras: &mut Vec<WorkingParagraph>) -> Result<(), StageError> {
++    let mut i = 0;
++    while i + 1 < paras.len() {
++        if !continues_last_line(&paras[i], &paras[i + 1])? {
++            i += 1;
++            continue;
++        }
++        let next = paras.remove(i + 1);
++        let mut lines = next.lines.into_iter();
++        if let Some(opening) = lines.next() {
++            let first = &mut paras[i];
++            if let Some(last) = first.lines.last_mut() {
++                let (a, b) = (*last.bounding_box(), *opening.bounding_box());
++                last.set_bounding_box(BoundingBox {
++                    x: a.x.min(b.x),
++                    y: a.y.min(b.y),
++                    x2: a.x2.max(b.x2),
++                    y2: a.y2.max(b.y2),
++                });
++                last.characters_mut().extend(opening.characters().iter().cloned());
++            }
++        }
++        paras[i].lines.extend(lines);
++        paras[i].update(false)?;
++    }
++    Ok(())
++}
++
+ fn dummy(source: &ParagraphFinderCharacter, b: BoundingBox) -> ParagraphFinderCharacter {
+     ParagraphFinderCharacter::new(
+         *source.style(),
+@@ -649,6 +725,7 @@ fn process_page(
+     for p in &mut paras {
+         p.split_lines()?;
+     }
++    join_line_continuations(&mut paras)?;
+     for p in &mut paras {
+         add_spaces_to_lines(&mut p.lines)?;
+         p.spacing()?;
 diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
-index ccabbc6..8eec088 100644
+index ccabbc6..90634b6 100644
 --- a/rust/pipeline_stages/src/stages/typesetting.rs
 +++ b/rust/pipeline_stages/src/stages/typesetting.rs
-@@ -1009,6 +1009,85 @@ struct PreparedParagraphUnits {
+@@ -24,6 +24,15 @@ use std::{
+ 
+ const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.typesetting";
+ 
++/// A box that grows to the left is tried at this many widths between its own and the widest,
++/// so the text keeps as much of the right edge as it can.
++const LEFT_GROWTH_STEPS: usize = 16;
++
++/// A paragraph that would shrink is first tried with its lines this many pitches closer together,
++/// from the source pitch down to the usual one for its size, so it keeps as much of the source
++/// spacing as its text allows.
++const PITCH_TIGHTENING_STEPS: usize = 8;
++
+ fn need<T>(v: Option<T>, s: &str) -> Result<T, StageError> {
+     v.ok_or_else(|| StageError::failed(s))
+ }
+@@ -1009,6 +1018,85 @@ struct PreparedParagraphUnits {
      fallback_source_content: Vec<AddDebugInformationParagraphContent>,
      missing_style_skipped: bool,
      is_non_retryable: bool,
@@ -130,7 +241,7 @@ index ccabbc6..8eec088 100644
  }
  
  impl Typesetting {
-@@ -1152,6 +1231,7 @@ impl Typesetting {
+@@ -1152,6 +1240,7 @@ impl Typesetting {
              ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
              ParagraphOrigin::ContentFilterHint { .. } => true,
          };
@@ -138,7 +249,7 @@ index ccabbc6..8eec088 100644
          let mut out = Vec::new();
          let mut missing_style_skipped = false;
          for comp in p.content() {
-@@ -1204,6 +1284,7 @@ impl Typesetting {
+@@ -1204,6 +1293,7 @@ impl Typesetting {
              fallback_source_content,
              missing_style_skipped,
              is_non_retryable,
@@ -146,31 +257,149 @@ index ccabbc6..8eec088 100644
          })
      }
  
-@@ -1213,6 +1294,7 @@ impl Typesetting {
+@@ -1213,6 +1303,8 @@ impl Typesetting {
          b: &BoundingBox,
          scale: f64,
          line_skip: f64,
 +        source_line_pitch: Option<f64>,
++        pitch_mix: f64,
          first_line_indent: bool,
          english: bool,
      ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
-@@ -1315,9 +1397,12 @@ impl Typesetting {
+@@ -1290,20 +1382,18 @@ impl Typesetting {
+                     x += space * 0.5;
+                 }
+             }
+-            let before = if english {
++            // A word is wrapped whole or not at all, and that is decided where it starts. `before` counts
++            // the unit it starts at, so it is not added to `w`; tested at every unit of a word as the
++            // released library does, the sum changes along the word and cuts a word that fits whole
++            // where a wide letter follows a narrow one.
++            let before = if english && (i == 0 || units[i - 1].can_break_line()) {
+                 width_before(&mut units[i..], scale)?
+             } else {
+                 0.
+             };
+-            babeldoc_ir::known_wrong!(
+-                id = "F4-wrap",
+-                stage = "Typesetting",
+-                summary = "Line-wrap guard checks `x + w + before > right`, double-counting the current unit width `w` already included in `width_before`",
+-                stage2_note = "Fix `x + before > right` wrap double-count in M4",
+-            );
+             if !units[i].is_hung_punctuation()
+                 && (x + w > right
+-                    || (english && x + w + before > right)
++                    || (english && x + before > right)
+                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
+             {
+                 x = bx;
+@@ -1315,9 +1405,17 @@ impl Typesetting {
                      .copied()
                      .fold(f64::NEG_INFINITY, f64::max);
                  let modeh = mode(&line_heights)?;
 -                y -= (dominant * scale * line_skip)
 -                    .max(modeh * line_skip)
 -                    .max(maxh * 1.05);
-+                y -= match source_line_pitch {
-+                    Some(pitch) => pitch.max(maxh * 1.05),
-+                    None => (dominant * scale * line_skip)
-+                        .max(modeh * line_skip)
-+                        .max(maxh * 1.05),
++                // `pitch_mix` 1 keeps the source pitch, 0 is the usual pitch for the size, which a
++                // source with lines closer than that keeps as it is.
++                let usual = (dominant * scale * line_skip).max(modeh * line_skip);
++                let pitch = match source_line_pitch {
++                    Some(source) => {
++                        let tight = source.min(usual);
++                        tight + (source - tight) * pitch_mix
++                    }
++                    None => usual,
 +                };
++                y -= pitch.max(maxh * 1.05);
                  line_height = 0.;
                  line_heights.clear();
                  if y < by {
-@@ -1401,6 +1486,7 @@ impl Typesetting {
+@@ -1344,9 +1442,13 @@ impl Typesetting {
+         Ok((out, fit))
+     }
+ 
+-    fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
+-        let crop = page.cropbox();
+-        let mut limit = if bottom { crop.y * 1.1 } else { crop.x2 * 0.9 };
++    /// Boxes next to `b` that it must not grow into.
++    fn growth_obstacles(
++        &self,
++        b: &BoundingBox,
++        page: &TypesettingIrPage,
++        exclude_para_idx: usize,
++    ) -> Vec<BoundingBox> {
+         let mut boxes = Vec::new();
+         for (i, p) in page.paragraphs().iter().enumerate() {
+             if i == exclude_para_idx {
+@@ -1376,17 +1478,66 @@ impl Typesetting {
+                 boxes.push(*c.bounding_box());
+             }
+         }
++        boxes
++    }
++
++    /// How far right (or, with `bottom`, down) the box may grow. `inside_is_free` lets a box ignore
++    /// whatever already lies within its own width.
++    fn conflict(
++        &self,
++        b: &BoundingBox,
++        page: &TypesettingIrPage,
++        exclude_para_idx: usize,
++        bottom: bool,
++        inside_is_free: bool,
++    ) -> f64 {
++        let crop = page.cropbox();
++        let mut limit = if bottom { crop.y * 1.1 } else { crop.x2 * 0.9 };
+         let (cx, cy, cx2, cy2) = (b.x, b.y, b.x2, b.y2);
+-        for candidate in boxes {
++        for candidate in self.growth_obstacles(b, page, exclude_para_idx) {
+             let (x, y, x2, y2) = (candidate.x, candidate.y, candidate.x2, candidate.y2);
+             if bottom {
+                 if y2 < cy && x < cx2 && x2 > cx {
+                     limit = limit.max(y2);
+                 }
++            } else if inside_is_free && x >= cx && x2 <= cx2 {
++                // Something that lies within this box already (a symbol in the middle of a footer
++                // line) stops no widening: the text covers it whether the box grows or not.
++                continue;
+             } else if x > cx && y < cy2 && y2 > cy {
+                 limit = limit.min(x);
+             }
+         }
++        if !bottom {
++            // The text of a widened box would print over a picture that lies to its right. A picture
++            // that already overlaps the box (a pencil over a footer line) stops no widening.
++            for form in page.forms() {
++                let c = form.bounding_box();
++                if c.x >= cx2 && c.y < cy2 && c.y2 > cy {
++                    limit = limit.min(c.x);
++                }
++            }
++        }
++        limit
++    }
++
++    /// The leftmost x the box may grow to: the nearest neighbour on its left, or the page edge.
++    fn conflict_left(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize) -> f64 {
++        let mut limit = page.cropbox().x;
++        for candidate in self.growth_obstacles(b, page, exclude_para_idx) {
++            if candidate.x >= b.x && candidate.x2 <= b.x2 {
++                continue;
++            }
++            if candidate.x2 < b.x2 && candidate.y < b.y2 && candidate.y2 > b.y {
++                limit = limit.max(candidate.x2);
++            }
++        }
++        for form in page.forms() {
++            let c = form.bounding_box();
++            if c.x2 <= b.x && c.y < b.y2 && c.y2 > b.y {
++                limit = limit.max(c.x2);
++            }
++        }
+         limit
+     }
+ 
+@@ -1401,6 +1552,7 @@ impl Typesetting {
          units: &mut [TypesettingUnit],
          initial: f64,
          english: bool,
@@ -178,7 +407,7 @@ index ccabbc6..8eec088 100644
          apply: bool,
          expanded_box: &mut bool,
          ever_failed_render: &mut bool,
-@@ -1409,11 +1495,22 @@ impl Typesetting {
+@@ -1409,11 +1561,26 @@ impl Typesetting {
              return Ok((initial, Vec::new(), false));
          };
          let mut scale = initial;
@@ -186,25 +415,29 @@ index ccabbc6..8eec088 100644
 -        let mut expand = 0;
 +        let skip = if self.is_cjk { 1.5 } else { 1.2 };
 +        let mut widened = false;
-+        // Right edge of the page's text column. A page with no paragraph wider than half of it
-+        // has no known column, and -inf then keeps every box at its source width.
-+        let column_right = {
++        let mut widened_left = false;
++        let mut tightened = false;
++        let mut pitch_mix = 1.;
++        // Edges of the page's text column. A page with no paragraph wider than half of it has no
++        // known column, and the infinities then keep every box at its source width.
++        let (column_left, column_right) = {
 +            let crop_width = page.cropbox().x2 - page.cropbox().x;
 +            page.paragraphs()
 +                .iter()
 +                .filter_map(|p| *p.source_bounding_box())
 +                .filter(|c| c.x2 - c.x > 0.5 * crop_width)
-+                .map(|c| c.x2)
-+                .fold(f64::NEG_INFINITY, f64::max)
++                .fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), c| {
++                    (left.min(c.x), right.max(c.x2))
++                })
 +        };
          while scale >= 0.1 {
              if let Ok((placed, fit)) =
 -                self.layout(units, &b, scale, skip, first_line_indent, english)
-+                self.layout(units, &b, scale, skip, source_line_pitch, first_line_indent, english)
++                self.layout(units, &b, scale, skip, source_line_pitch, pitch_mix, first_line_indent, english)
              {
                  if fit {
                      let mut failed = false;
-@@ -1460,33 +1557,20 @@ impl Typesetting {
+@@ -1460,33 +1627,83 @@ impl Typesetting {
              if is_non_retryable {
                  return Ok((scale, Vec::new(), false));
              }
@@ -227,29 +460,90 @@ index ccabbc6..8eec088 100644
 -                        expanded = true;
 -                    }
 -                    expand = 2;
--                }
--                if expanded {
 +            // A short source line has a short box: the column space to its right is used up
 +            // before any shrinking, and the wider box is tried again at the full size.
 +            // Boxes never grow downwards, so paragraphs keep their place on the page.
 +            if !widened {
 +                widened = true;
-+                let x = (self.conflict(&b, page, exclude_para_idx, false) - 5.).min(column_right);
++                // Only a one-line source gets this: a paragraph's size is capped at the most common
++                // size of the whole document, so more room for every paragraph that has a small
++                // fragment inside its box would lift that cap and resize the body text of the book.
++                let inside_is_free = source_line_pitch.is_none();
++                let x = (self.conflict(&b, page, exclude_para_idx, false, inside_is_free) - 5.).min(column_right);
 +                if x > b.x2 + 1. {
 +                    b.x2 = x;
++                    *expanded_box = true;
++                    scale = initial;
++                    continue;
+                 }
+-                if expanded {
++            }
++            // A paragraph whose source shows one line only (a footer, a short fragment) is as wide
++            // as its source text, and has room on its left as well. The box grows only as far as
++            // the text needs, so the text stays at the right edge, away from what is on its left.
++            // Paragraphs of several lines keep their left edge and their indent.
++            if !widened_left && source_line_pitch.is_none() {
++                widened_left = true;
++                let left = (self.conflict_left(&b, page, exclude_para_idx) + 5.).max(column_left);
++                if left < b.x - 1. {
++                    let room = b.x - left;
++                    let mut grown = left;
++                    for step in 1..=LEFT_GROWTH_STEPS {
++                        let x = b.x - room * step as f64 / LEFT_GROWTH_STEPS as f64;
++                        let trial = BoundingBox { x, ..b };
++                        if let Ok((_, true)) = self.layout(
++                            units,
++                            &trial,
++                            initial,
++                            skip,
++                            source_line_pitch,
++                            pitch_mix,
++                            first_line_indent,
++                            english,
++                        ) {
++                            grown = x;
++                            break;
++                        }
++                    }
++                    b.x = grown;
 +                    *expanded_box = true;
 +                    scale = initial;
                      continue;
                  }
 -                if expand < 2 {
 -                    scale = 1.;
--                }
++            }
++            // A paragraph that shows several source lines keeps their pitch, which can be much wider
++            // than the usual one for its size (three lines 18 pt apart in a 55 pt box). Before
++            // its text shrinks, the lines move closer, as far as the text needs and no closer than
++            // the usual pitch; if it still does not fit at full size, it shrinks with lines at that pitch.
++            if !tightened && source_line_pitch.is_some() {
++                tightened = true;
++                pitch_mix = 0.;
++                for step in 1..=PITCH_TIGHTENING_STEPS {
++                    let mix = 1. - step as f64 / PITCH_TIGHTENING_STEPS as f64;
++                    if let Ok((_, true)) = self.layout(
++                        units,
++                        &b,
++                        initial,
++                        skip,
++                        source_line_pitch,
++                        mix,
++                        first_line_indent,
++                        english,
++                    ) {
++                        pitch_mix = mix;
++                        break;
++                    }
+                 }
++                scale = initial;
++                continue;
              }
 +            scale -= if scale > 0.6 { 0.05 } else { 0.1 };
          }
          if english {
              // Retry non-English wrapping from the locally expanded trial box without
-@@ -1501,6 +1585,7 @@ impl Typesetting {
+@@ -1501,6 +1718,7 @@ impl Typesetting {
                  units,
                  initial,
                  false,
@@ -257,7 +551,7 @@ index ccabbc6..8eec088 100644
                  apply,
                  expanded_box,
                  ever_failed_render,
-@@ -1574,6 +1659,7 @@ impl Typesetting {
+@@ -1574,6 +1792,7 @@ impl Typesetting {
              &mut prepared.units,
              initial,
              true,
@@ -265,7 +559,7 @@ index ccabbc6..8eec088 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1665,6 +1751,7 @@ impl Typesetting {
+@@ -1665,6 +1884,7 @@ impl Typesetting {
              &mut units,
              initial_scale,
              true,
@@ -273,7 +567,7 @@ index ccabbc6..8eec088 100644
              true,
              &mut expanded_box,
              &mut ever_failed_render,
-@@ -1726,6 +1813,7 @@ impl Typesetting {
+@@ -1726,6 +1946,7 @@ impl Typesetting {
                              &mut prepared.units,
                              1.,
                              true,
@@ -281,7 +575,7 @@ index ccabbc6..8eec088 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
-@@ -1785,6 +1873,7 @@ impl Typesetting {
+@@ -1785,6 +2006,7 @@ impl Typesetting {
                              &mut units,
                              1.,
                              true,
@@ -289,3 +583,118 @@ index ccabbc6..8eec088 100644
                              false,
                              &mut dummy_expanded,
                              &mut dummy_failed,
+@@ -1818,17 +2040,9 @@ impl Typesetting {
+                 "document_scales is empty, there seems no paragraph in this PDF"
+             );
+         } else {
+-            let max_count = weighted_scales.values().map(|(_, count)| *count).max();
+-            let limit = max_count
+-                .and_then(|max| {
+-                    weighted_scales
+-                        .values()
+-                        .filter(|(_, count)| *count == max)
+-                        .map(|(scale, _)| *scale)
+-                        .min_by(f64::total_cmp)
+-                })
++            let limit = common_scale(&weighted_scales)
+                 .or(nan_min)
+-                .expect("a non-empty weighted scale distribution has a mode");
++                .expect("a non-empty weighted scale distribution has a common scale");
+             for page in pages.iter_mut() {
+                 for p in page.paragraphs_mut() {
+                     if let Some(scale) = *p.optimal_scale() {
+@@ -2272,6 +2486,30 @@ fn record_scale(
+     }
+ }
+ 
++/// The size the whole book is held to. The most common scale, as BabelDOC picks it, jumps by whole
++/// steps when two scales hold nearly the same number of characters: a few characters added to one
++/// paragraph then shrink every page. Each scale here weighs (characters / the most characters)^16
++/// instead, so a clear leader sets the size alone and two near-equal scales share it.
++fn common_scale(weighted_scales: &HashMap<u64, (f64, usize)>) -> Option<f64> {
++    let max = weighted_scales.values().map(|(_, count)| *count).max()?;
++    if max == 0 {
++        return None;
++    }
++    // Added in a fixed order: float sums change with the map's random iteration order, and the
++    // rounding below would turn that into a different size from one run to the next.
++    let mut scales: Vec<(f64, usize)> = weighted_scales.values().copied().collect();
++    scales.sort_by(|a, b| a.0.total_cmp(&b.0));
++    let (mut sum, mut weights) = (0.0, 0.0);
++    for (scale, count) in scales {
++        let weight = (count as f64 / max as f64).powi(16);
++        sum += scale * weight;
++        weights += weight;
++    }
++    // Rounded to 0.005 so a clear leader gives its own scale back, not that scale plus a trace
++    // of the smaller peaks, which would print the capped paragraphs a hair larger than the rest.
++    Some((sum / weights * 200.0).round() / 200.0)
++}
++
+ fn clamp_scale_to_mode(scale: f64, limit: f64) -> f64 {
+     if scale > limit { limit } else { scale }
+ }
+diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
+index b902725..b718d93 100644
+--- a/rust/py_bridge/src/translation/ordinary.rs
++++ b/rust/py_bridge/src/translation/ordinary.rs
+@@ -861,6 +861,9 @@ pub(crate) fn rebuild_cross_page_inputs(
+ pub(crate) struct Job {
+     pub(crate) page: usize,
+     pub(crate) paragraph: usize,
++    pub(crate) original_page: i64,
++    pub(crate) bounds: Option<(f64,f64,f64,f64)>,
++    pub(crate) source_order: Option<i64>,
+     pub(crate) debug_id: Option<String>,
+     pub(crate) text: String,
+     pub(crate) tracker_unicode: String,
+@@ -1126,6 +1129,8 @@ pub(crate) fn collect(
+             let vertical = *paragraph.vertical();
+             let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin());
+             let box_y2 = paragraph.bounding_box().map(|b| b.y2);
++            let bounds = paragraph.bounding_box().map(|b| (b.x,b.y,b.x2,b.y2));
++            let source_order = *paragraph.render_order();
+             let invisible_metadata = *paragraph.ocr_state()
+                 == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip;
+             let mut cid_count = 0usize;
+@@ -1158,6 +1163,9 @@ pub(crate) fn collect(
+                 jobs.push(Job {
+                     page: page_index,
+                     paragraph: paragraph_index,
++                    original_page: page.page_number().0 as i64,
++                    bounds,
++                    source_order,
+                     debug_id,
+                     token_count: 0,
+                     unicode_present: unicode.is_some(),
+@@ -1278,6 +1286,9 @@ pub(crate) fn collect(
+                 jobs.push(Job {
+                     page: page_index,
+                     paragraph: paragraph_index,
++                    original_page: page.page_number().0 as i64,
++                    bounds,
++                    source_order,
+                     debug_id,
+                     token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text),
+                     unicode_present: true,
+@@ -1304,6 +1315,9 @@ pub(crate) fn collect(
+                 jobs.push(Job {
+                     page: page_index,
+                     paragraph: paragraph_index,
++                    original_page: page.page_number().0 as i64,
++                    bounds,
++                    source_order,
+                     debug_id,
+                     token_count: 0,
+                     unicode_present: false,
+@@ -1873,6 +1887,10 @@ fn spawn_request(
+             let args = PyTuple::new(py, [input.clone()])?.unbind();
+             let params = PyDict::new(py);
+             params.set_item("paragraph_token_count", job.token_count)?;
++            params.set_item("booktrans_page_index", job.original_page)?;
++            params.set_item("booktrans_bounds", job.bounds)?;
++            params.set_item("booktrans_source_order", job.source_order)?;
++            params.set_item("booktrans_paragraph_index", job.paragraph)?;
+             let kwargs = PyDict::new(py);
+             kwargs.set_item("rate_limit_params", params)?;
+             Ok((args, kwargs.unbind()))

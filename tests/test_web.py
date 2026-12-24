@@ -6,12 +6,14 @@ import json
 import os
 import stat
 import threading
+from dataclasses import asdict
 
 import httpx
 import pymupdf
 import pytest
 
 from booktrans import secrets
+from booktrans.paragraphs import Piece, occurrence_key
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
 from webfixtures import FakeEngine, make_pdf, make_scan_pdf
@@ -325,9 +327,12 @@ def test_a_model_list_the_service_cannot_give_shows_its_http_failure_and_then_re
     assert [m["id"] for m in web.ok("GET", "openrouter-models")] == ["vendor/alpha"]
 
 
-def test_a_ceiling_below_the_quote_stops_the_job_before_anything_is_sent(web, book, standin):
-    job = translate(web, book, max_usd=0.0001)
-    assert job["state"] == "stopped" and "vượt trần $0.0001 cho cả cuốn" in job["message"]
+def test_a_ceiling_below_the_quote_stops_the_sample_before_anything_is_sent(web, book, standin):
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 0.0001})
+    job = web.ok("POST", f"books/{book}/sample", {})
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "stopped" and "vượt trần $0.0001 cho cả cuốn" in done["message"]
     assert standin.chat_requests() == []
 
 
@@ -390,8 +395,11 @@ def test_the_stop_button_reaches_the_running_job(web, book):
 
 def test_a_provider_failure_is_shown_with_its_reason_and_the_key_is_not_in_it(web, book, standin):
     standin.fail_next = [401] * 10
-    job = translate(web, book, max_usd=5)
-    assert job["state"] == "error" and "rejected" in job["message"] and "sk-test" not in job["message"]
+    web.ok("PUT", f"books/{book}/settings", {"max_usd": 5})
+    job = web.ok("POST", f"books/{book}/sample", {})
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "error" and "rejected" in done["message"] and "sk-test" not in done["message"]
 
 
 def test_a_second_job_while_one_runs_is_refused(web, book):
@@ -415,12 +423,17 @@ def test_model_without_a_stored_key_is_refused_before_any_job_starts(web, book):
 
 # -- glossary -----------------------------------------------------------------------------------------
 
-def test_an_unapproved_glossary_blocks_quote_and_translation_until_approved(web, book, standin):
+def test_an_unapproved_glossary_blocks_quote_sample_and_translation_until_approved(web, book, standin):
     web.ok("PUT", f"books/{book}/glossary", {"approved": False, "entries": [
         {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"}]})
     assert web.call("POST", f"books/{book}/quote").status_code == 409
-    job = translate(web, book, max_usd=5)
-    assert job["state"] == "error" and "chờ duyệt" in job["message"] and standin.chat_requests() == []
+    r = web.call("POST", f"books/{book}/sample", {})
+    assert r.status_code == 409 and "chờ duyệt" in r.json()["error"]
+    job = web.ok("POST", f"books/{book}/translate")
+    web.server.app.jobs.wait_idle()
+    done = web.ok("GET", f"jobs/{job['id']}")
+    assert done["state"] == "error" and "chờ duyệt" in done["message"]
+    assert standin.chat_requests() == []
     web.ok("PUT", f"books/{book}/glossary", {"approved": True, "entries": [
         {"kind": "name", "source": "White Rabbit", "target": "Thỏ Trắng"},
         {"kind": "address", "source": "Alice to the Rabbit", "target": "cô / bác", "note": "polite"}]})
@@ -505,6 +518,30 @@ def test_an_edit_that_loses_a_placeholder_is_refused_and_not_stored(web, book):
 
 def test_an_edit_for_text_that_is_not_in_the_book_is_refused(web, book):
     assert web.call("PUT", f"books/{book}/paragraph", {"source": "never printed", "translation": "x"}).status_code == 400
+
+
+def test_an_edit_sent_with_the_paragraph_number_changes_only_that_paragraph_of_two_with_the_same_words(web, book):
+    """DISS-84: a running title that prints on two pages is edited on one of them."""
+    translate(web, book, mode="full", max_usd=5)
+    lib = web.server.app.library.get(book)
+    shown = {n: web.ok("GET", f"books/{book}/review/{n}")["paragraphs"] for n in (1, 2, 3)}
+    where = {p["id"]: (n, tuple(p["box"])) for n, paragraphs in shown.items() for p in paragraphs}
+    stored = json.loads(lib.book.paragraphs_file.read_text())
+    assert sorted(where) == list(range(len(stored["paragraphs"])))
+    title = shown[1][0]["source"]
+    stored["paragraphs"].append(title)  # the same title again, printed on page 3
+    again = len(stored["paragraphs"]) - 1
+    places = [where[i] for i in range(again)] + [(3, where[shown[3][0]["id"]][1])]
+    stored["pieces"] = [asdict(Piece(page=page, box=box, occurrence=i)) for i, (page, box) in enumerate(places)]
+    lib.book.paragraphs_file.write_text(json.dumps(stored))
+    refused = web.call("PUT", f"books/{book}/paragraph", {"source": title, "translation": "TITLE"})
+    assert refused.status_code == 400 and "which one" in refused.json()["error"]
+    web.ok("PUT", f"books/{book}/paragraph", {"id": again, "source": title, "translation": "TITLE"})
+    assert json.loads(lib.book.edits_file.read_text()) == {occurrence_key(3, again, title): "TITLE"}
+    first = web.ok("GET", f"books/{book}/review/1")["paragraphs"][0]
+    last = next(p for p in web.ok("GET", f"books/{book}/review/3")["paragraphs"] if p["id"] == again)
+    assert (first["edited"], first["translation"] != "TITLE") == (False, True)
+    assert (last["edited"], last["translation"]) == (True, "TITLE")
 
 
 def test_editing_one_paragraph_rebuilds_that_page_and_leaves_the_others_as_they_were(web, book):

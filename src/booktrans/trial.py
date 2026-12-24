@@ -11,6 +11,7 @@ from typing import Callable
 from .cache import Cache
 from .control import RunControl
 from .languages import Pair
+from .paragraphs import piece_key
 from .providers.base import Provider, ProviderError
 from .translate import BookTranslator
 
@@ -41,7 +42,8 @@ def run_trial(paragraphs: list[str], providers: list[Provider], pair: Pair, work
             r = BookTranslator(p, cache, pair, genre=genre, control=control).run(paragraphs, pieces=pieces)
             if control:
                 control.checkpoint()  # a stopped run comes back with its paragraphs missing: that is no column
-            columns.append(TrialColumn(p.identity(), [r.translations.get(t, "") for t in paragraphs],
+            columns.append(TrialColumn(p.identity(), [r.translations.get(piece_key(t, pieces[i] if pieces else None), "")
+                                                       for i, t in enumerate(paragraphs)],
                                        cache.spent() - before, len(r.flags)))
         except ProviderError as exc:  # one failing model must not hide the others
             # What it answered before failing was billed all the same, and the cache holds that amount.

@@ -75,8 +75,8 @@ wheels = [
 
 [[package]]
 name = "babeldoc"
-version = "0.8.2+booktrans.2"
-source = { path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.2-cp311-abi3-macosx_11_0_arm64.whl" }
+version = "0.8.2+booktrans.8"
+source = { path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.8-cp311-abi3-macosx_11_0_arm64.whl" }
 resolution-markers = [
     "platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
@@ -110,7 +110,7 @@ dependencies = [
     { name = "xsdata" },
 ]
 wheels = [
-    { filename = "babeldoc-0.8.2+booktrans.2-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:d768d16f6153f54e4574afab5ee4ef5df75da9f4c2513b394d5c6e052e3172f7" },
+    { filename = "babeldoc-0.8.2+booktrans.8-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:87f401d03f085afd4feeece83d81ce54226c019858324f38c272ea7f1b823b89" },
 ]
 
 [package.metadata]
@@ -152,7 +152,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "babeldoc", version = "0.8.2", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'arm64' or sys_platform != 'darwin'" },
-    { name = "babeldoc", version = "0.8.2+booktrans.2", source = { path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.2-cp311-abi3-macosx_11_0_arm64.whl" }, marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
+    { name = "babeldoc", version = "0.8.2+booktrans.8", source = { path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.8-cp311-abi3-macosx_11_0_arm64.whl" }, marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "httpx" },
     { name = "pymupdf" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin'" },
@@ -167,7 +167,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "babeldoc", marker = "platform_machine != 'arm64' or sys_platform != 'darwin'", specifier = "==0.8.2" },
-    { name = "babeldoc", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.2-cp311-abi3-macosx_11_0_arm64.whl" },
+    { name = "babeldoc", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", path = "vendor/babeldoc/babeldoc-0.8.2+booktrans.8-cp311-abi3-macosx_11_0_arm64.whl" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pymupdf", specifier = ">=1.24" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin'", specifier = ">=12" },

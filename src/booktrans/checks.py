@@ -110,7 +110,7 @@ def check(source: str, translated: str, pair: Pair, glossary: Glossary | None = 
     if glossary:
         low = translated.lower()
         for e in glossary.relevant(source):
-            if e.kind != "address" and e.source.lower() in source.lower() and e.target.lower() not in low:
+            if e.kind != "address" and e.target.lower() not in low:
                 issues.append(Issue("terms", "error", f"{e.source!r} should be {e.target!r}"))
     left = [s for s in SENTENCE.split(strip_placeholders(translated)) if _sentence_untranslated(s, pair)]
     if left:

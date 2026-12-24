@@ -24,6 +24,7 @@ STOPPED_MESSAGES = {
     "prepare": "Đã dừng. Sách chưa đọc xong; bấm Đọc lại sách để làm lại.",
     "trial": "Đã dừng dịch thử.",
     "rebuild": "Đã dừng. Trang này chưa được dựng lại.",
+    "sample": "Đã dừng dịch mẫu. Phần đã dịch được giữ trong bộ nhớ đệm; bấm Dịch mẫu lại để làm tiếp.",
     "glossary": "Đã dừng trích bảng tên.",
 }
 

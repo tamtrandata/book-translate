@@ -17,6 +17,8 @@ from ..paragraphs import Piece
 from .base import LayoutEngine, Progress
 from .fonts import is_patched
 from .ordering import locate, reading_order
+from .occurrences import read_occurrences
+from .symbols import drop_overprinted_symbols
 
 PINNED_VERSION = "0.8.2"
 PID_FILE = "babeldoc.pid"  # in the book's work folder while a pausable BabelDOC run is alive
@@ -32,6 +34,7 @@ class BabelDocEngine(LayoutEngine):
 
     def __init__(self, pair: Pair):
         self.pair = pair
+        self._occurrences = None
         self.version = version("babeldoc")
         public = self.version.split("+")[0]
         if public != PINNED_VERSION or (self.version != public and not is_patched(self.version)):
@@ -127,19 +130,72 @@ class BabelDocEngine(LayoutEngine):
 
     def extract(self, pdf: Path, work: Path, pages: str | None = None,
                 progress: Progress | None = None) -> list[str]:
-        collected = self._job("collect", pdf, work, pages, {}, progress)["collected"]
+        result = self._job("collect", pdf, work, pages, {}, progress)
+        collected = result["collected"]
+        rows = result.get("occurrences", [])
+        self._occurrences = None
+        if self.pair.src == "zh":
+            if len(rows) != len(collected) or (collected and not rows):
+                raise EngineError("BabelDOC không trả vị trí từng mảnh; không thể đọc tiếng Trung an toàn.")
+            if rows:
+                found = read_occurrences(pdf, rows)
+                self._occurrences = (pdf, found)
+                return [o.text for o in found]
         return reading_order(pdf, collected)
 
     def render(self, pdf: Path, translations: dict[str, str], out_pdf: Path, work: Path,
                pages: str | None = None, erase=None, progress: Progress | None = None) -> None:
+        from ..book import page_count, page_numbers
+
+        expected = None
+        prepared = work / "paragraphs.json"
+        if prepared.exists():
+            stored = json.loads(prepared.read_text())
+            pieces = stored.get("pieces") or []
+            if any(p.get("occurrence") is not None for p in pieces):
+                if stored.get("pdf") != hashlib.sha256(pdf.read_bytes()).hexdigest():
+                    raise EngineError("PDF đã thay đổi; hãy đọc lại trước khi dựng.")
+                paragraphs = stored.get("paragraphs", [])
+                if len(pieces) != len(paragraphs) or any(
+                        any(p.get(k) is None for k in ("page", "box", "order", "occurrence", "page_height"))
+                        for p in pieces):
+                    raise EngineError("Thiếu vị trí mảnh; không thể dựng an toàn.")
+                expected = [{"text": text, **{k: p[k] for k in ("page", "box", "order", "occurrence", "page_height")}}
+                            for text, p in zip(paragraphs, pieces)]
+        if self.pair.src == "zh" and expected is None:
+            raise EngineError("Thiếu vị trí mảnh tiếng Trung; hãy đọc lại sách trước khi dựng.")
+        selected = page_numbers(pages, page_count(pdf)) if expected is not None else []
+        source = pdf
         if erase:
             pdf = self._erased_copy(pdf, work, erase)
-        out = self._job("render", pdf, work, pages, {"translations": translations}, progress)
+        extra = {"translations": translations}
+        if expected is not None:
+            extra.update(expected_occurrences=expected, selected_pages=selected)
+        out = self._job("render", pdf, work, None if expected is not None else pages, extra, progress)
         mono = out["mono"]
         if not mono or not Path(mono).exists():
             raise EngineError("BabelDOC finished without writing a translated PDF")
+        if expected is not None:  # only here does mono hold every page of the source, so page numbers match
+            drop_overprinted_symbols(source, Path(mono), selected)
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(mono, out_pdf)
+        if expected is not None and pages is not None:
+            self._slice_render(Path(mono), out_pdf, selected)
+        else:
+            shutil.copyfile(mono, out_pdf)
+
+    @staticmethod
+    def _slice_render(mono: Path, out_pdf: Path, pages: list[int]) -> None:
+        import pymupdf
+        from ..pdflock import one_at_a_time
+
+        @one_at_a_time
+        def make_slice():
+            with pymupdf.open(mono) as source, pymupdf.open() as result:
+                for page in pages:
+                    result.insert_pdf(source, from_page=page - 1, to_page=page - 1)
+                result.save(out_pdf)
+        make_slice()
+
     def _erased_copy(self, pdf: Path, work: Path, erase) -> Path:
         """A copy of the PDF without the strokes; named by what it holds, so re-renders reuse it."""
         key = hashlib.sha256(json.dumps([str(pdf), pdf.stat().st_mtime_ns, sorted(erase.items())]).encode()).hexdigest()[:16]
@@ -151,11 +207,24 @@ class BabelDocEngine(LayoutEngine):
 
     def read_pieces(self, pdf: Path, paragraphs: list[str]) -> list[Piece]:
         located = locate(pdf, paragraphs)
-        read = formulas.read(pdf, paragraphs, located)
-        return [Piece(False) if p is None else
-                Piece(True, p.text, p.formulas, p.standalone, tuple((s.page, *s.rect) for s in p.strokes),
-                      p.inexact, loc.interrupted)
-                for p, loc in zip(read, located)]
+        read = formulas.read(pdf, paragraphs, located, chinese=self.pair.src == "zh")
+        result = [Piece(False) if p is None else
+                  Piece(True, p.text, p.formulas, p.standalone, tuple((s.page, *s.rect) for s in p.strokes),
+                        p.inexact, loc.interrupted)
+                  for p, loc in zip(read, located)]
+        if self._occurrences and self._occurrences[0] == pdf:
+            from dataclasses import replace
+            occurrences = self._occurrences[1]
+            if [o.text for o in occurrences] == paragraphs:
+                result = [replace(piece, located=True, page=o.page, box=o.box, order=o.order,
+                                  occurrence=o.index, glyph_text=o.shown, page_height=o.page_height,
+                                  start_anchor=o.start_anchor, end_anchor=o.end_anchor)
+                          for piece, o in zip(result, occurrences)]
+        return result
 
     def locate(self, pdf: Path, paragraphs: list[str]):
+        if self._occurrences and self._occurrences[0] == pdf:
+            found = self._occurrences[1]
+            if [o.text for o in found] == paragraphs:
+                return [(o.page, o.box) for o in found]
         return [(loc.page, loc.box) if loc else None for loc in locate(pdf, paragraphs)]

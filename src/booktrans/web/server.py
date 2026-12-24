@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import book as bk
-from .. import review, vision
+from .. import review, sample, vision
 from ..cache import Cache
 from ..control import Closing, Stopped
 from ..engine.babeldoc_engine import PID_FILE, BabelDocEngine
@@ -50,7 +50,7 @@ PAGES_PATTERN = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MODEL_LIST_SECONDS = 600
 CLAUDE_REQUESTS_AT_ONCE = 4  # one plan's allowance serves every book
-PAUSABLE = ("prepare", "trial", "rebuild", "translate")  # the kinds that wait for a slot
+PAUSABLE = ("prepare", "trial", "rebuild", "sample", "translate")  # the kinds that wait for a slot
 MODE_NAMES = {"full": "toàn bộ cuốn", "print": "sách in song ngữ", "side-by-side": "hai trang ngang song ngữ"}
 
 
@@ -197,6 +197,7 @@ class App:
             "files": sorted(p.name for p in entry.out.glob("*.pdf")) if entry.out.exists() else [],
             "rev": mono.stat().st_mtime_ns if mono.exists() else 0,
             "layout": json.loads(report.read_text()) if report.exists() else None,
+            "sample": self.sample_status(entry),
         }
 
     def openrouter_models(self, query: str) -> list[dict]:
@@ -391,6 +392,65 @@ class App:
         return self.jobs.start("translate", entry.id, work, log_file=entry.book.work / "run-log.txt",
                                resume=resumed is not None,
                                refuse=(lambda: None) if resumed else lambda: self.refuse_if_paused(entry))
+
+    def sample_status(self, entry) -> dict:
+        return sample.status(entry.book, entry.meta["settings"], sample.out_dir(entry.dir))
+
+    def start_sample(self, entry, body: dict) -> Job:
+        """Translate the first N pages into the book's cache and build a sample PDF, leaving the full outputs alone."""
+        self.refuse_pair(entry)
+        s = dict(entry.meta["settings"])
+        provider = self.provider(s["model"])
+        book = entry.book
+        if not bk.is_prepared(book):
+            raise Refused(409, "Sách chưa đọc xong; chờ bước đọc sách hoàn tất.")
+        self.refuse_without_ocr(entry, s)
+        try:
+            pages = sample.resolve_pages(body.get("pages"), entry.meta["pages"])
+        except ValueError as exc:
+            raise Refused(400, str(exc)) from None
+        try:
+            glossary = bk.approved_glossary(book)
+        except bk.GlossaryNotApproved:
+            raise Refused(409, "Bảng tên và thuật ngữ đang chờ duyệt: mở mục Bảng tên, kiểm tra rồi bấm Duyệt.") from None
+        out = sample.out_dir(entry.dir)
+
+        def work(job: Job) -> None:
+            job.stage = "Dịch mẫu"
+            engine = self.engine(entry, job)
+            ceiling = "không đặt trần" if s["max_usd"] is None else f"trần ${s['max_usd']:.2f} cho cả cuốn"
+            whole = " · cả cuốn (sách ngắn hơn 5 trang)" if pages == entry.meta["pages"] else ""
+            job.line(f"Dịch mẫu {pages} trang đầu{whole} · {s['model'].partition(':')[2]} · {ceiling}", "head")
+            result = sample.run(book, engine, s, pages, provider, glossary, out, log=job,
+                                control=job.control, progress=job.progress)
+            st = sample.status(book, s, out)
+            job.result = {"pages": pages, "requests": result.requests, "cache_hits": result.cache_hits,
+                          "cost_usd": result.cost_usd, "book_cost_usd": result.book_cost_usd,
+                          "flagged": st["flagged"], "whole_book": pages == entry.meta["pages"]}
+            if result.stopped_by_ceiling:
+                job.state = "stopped"
+                job.message = (f"Dừng vì chạm trần ${s['max_usd']:.2f} cho cả cuốn: đã tốn ${result.book_cost_usd:.4f}, "
+                               f"còn {result.skipped} đoạn chưa dịch và chưa có bản thử. Nâng trần hoặc chọn model rẻ hơn "
+                               f"rồi dịch mẫu lại; phần đã dịch lấy từ bộ nhớ đệm.")
+
+        return self.jobs.start("sample", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
+
+    def start_sample_rebuild(self, entry, page: int) -> Job:
+        current = self.sample_status(entry)
+        if not current["done"] or not current["pdf"] or current["pages"] is None:
+            raise Refused(409, "Chưa có bản thử hoàn tất nên chưa dựng lại trang mẫu được.")
+        if not 1 <= page <= current["pages"]:
+            raise Refused(400, "Trang không có trong bản thử.")
+        out = sample.out_dir(entry.dir)
+
+        def work(job: Job) -> None:
+            job.stage = f"Dựng lại trang mẫu {page}"
+            outputs = review.rebuild_page(entry.book, self.engine(entry, job), out, page, job.control,
+                                          lambda: self.jobs.writes.guard(entry.id),
+                                          store=sample.store(entry.book, out))
+            job.result = {"page": page, "files": sorted(p.name for p in outputs.values())}
+
+        return self.jobs.start("rebuild", entry.id, work, refuse=lambda: self.refuse_if_paused(entry))
 
     def resume_saved(self, entry) -> Job:
         saved = runstate.load(entry.book.work)
@@ -764,8 +824,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_response(200, review.flagged_pages(entry.book, app.engine(entry))
                               if bk.is_prepared(entry.book) else [])
         if key == ("PUT", "paragraph", 1):
-            issues = review.save_edit(entry.book, str(body.get("source", "")), str(body.get("translation", "")))
+            labels = None
+            sample_labels = sample.work_dir(entry.book) / "figure-translations.json"
+            if sample_labels.exists():
+                labels = json.loads(sample_labels.read_text()).get("labels") or {}
+            number = body.get("id")
+            issues = review.save_edit(entry.book, str(body.get("source", "")), str(body.get("translation", "")),
+                                      labels=labels, paragraph=number if type(number) is int else None)
             return self._json_response(200, {"issues": issues})
+        if key == ("POST", "sample", 1):
+            app.refuse_another_ocr_choice(entry.meta["settings"], body)
+            return self._json_response(200, app.start_sample(entry, body).to_json())
+        if key == ("GET", "sample", 1):
+            return self._json_response(200, app.sample_status(entry))
+        if key == ("POST", "sample", 2) and rest[1] == "rebuild":
+            return self._json_response(200, app.start_sample_rebuild(entry, int(body.get("page", 0))).to_json())
+        if key == ("GET", "sample", 2) and rest[1] == "pdf":
+            return self._sample_download(entry)
+        if key == ("GET", "sample", 2) and rest[1] == "flagged-pages":
+            out = sample.out_dir(entry.dir)
+            current = app.sample_status(entry)
+            if not current["pdf"] or not bk.is_prepared(entry.book):
+                return self._json_response(200, [])
+            return self._json_response(200, review.flagged_pages(entry.book, app.engine(entry),
+                                                                 store=sample.store(entry.book, out)))
+        if key == ("GET", "sample", 3) and rest[1] == "review":
+            return self._sample_review(entry, rest[2])
+        if method == "GET" and rest[:1] == ["sample"] and len(rest) == 4 and rest[1] == "page" and rest[3] == "trans.png":
+            return self._sample_page_image(entry, int(rest[2]))
         if key == ("POST", "rebuild", 1):
             return self._json_response(200, app.start_rebuild(entry, int(body.get("page", 0))).to_json())
         if key == ("POST", "export", 1):
@@ -781,6 +867,33 @@ class Handler(BaseHTTPRequestHandler):
         if not bk.is_prepared(entry.book):
             raise Refused(409, "Sách chưa đọc xong.")
         return self._json_response(200, review.page_view(entry.book, app.engine(entry), entry.out, int(page)))
+
+    def _sample_review(self, entry, page: str):
+        app = self.server.app
+        if not bk.is_prepared(entry.book):
+            raise Refused(409, "Sách chưa đọc xong.")
+        current = app.sample_status(entry)
+        if not current["done"] or not current["pdf"]:
+            raise Refused(409, "Chưa có bản thử hoàn tất. Hãy dịch mẫu trước.")
+        out = sample.out_dir(entry.dir)
+        return self._json_response(200, review.page_view(entry.book, app.engine(entry), out, int(page),
+                                                         store=sample.store(entry.book, out)))
+
+    def _sample_download(self, entry):
+        pdf = sample.pdf_path(entry.book, sample.out_dir(entry.dir))
+        if not pdf.exists():
+            raise Refused(404, "Chưa có bản thử.")
+        return (200, pdf.read_bytes(), "application/pdf",
+                {"Content-Disposition": f'attachment; filename="{pdf.name}"'})
+
+    def _sample_page_image(self, entry, page: int):
+        pdf = sample.pdf_path(entry.book, sample.out_dir(entry.dir))
+        if not pdf.exists():
+            raise Refused(404, "Chưa có bản thử.")
+        limit = self.server.app.sample_status(entry)["pages"] or 0
+        if not 1 <= page <= limit:
+            raise Refused(400, "Trang không có trong bản thử.")
+        return (200, review.page_png(pdf, page), "image/png", None)
 
     def _page_image(self, entry, page: int, which: str):
         if which == "orig.png":

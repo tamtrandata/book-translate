@@ -511,7 +511,6 @@ def test_a_download_that_goes_wrong_leaves_the_file_another_process_already_fini
         seen_by_the_other_process.append(cached.read_bytes() if cached.exists() else None)
         return httpx.Response(200, content=whole[:100])
 
-    monkeypatch.setattr(assets, "download_file", assets.download_file)
     monkeypatch.setattr(assets.download_file.retry, "sleep", lambda seconds: asyncio.sleep(0))
     plain_verify = assets.verify_file
 
@@ -729,7 +728,6 @@ def test_the_web_app_opens_with_one_slot_where_memory_cannot_be_read(tmp_path, m
 
 def test_a_download_folder_left_by_a_killed_worker_is_cleared_and_a_running_workers_is_not(tmp_path, monkeypatch):
     from babeldoc import const
-    from babeldoc.assets import assets
 
     gone = subprocess.Popen(["true"])
     gone.wait()
@@ -739,7 +737,6 @@ def test_a_download_folder_left_by_a_killed_worker_is_cleared_and_a_running_work
         folder.mkdir(parents=True)
         (folder / "half.onnx").write_bytes(b"half a download")
     monkeypatch.setattr(const, "CACHE_FOLDER", tmp_path)
-    monkeypatch.setattr(assets, "download_file", assets.download_file)
 
     booktrans_assets.install()
 

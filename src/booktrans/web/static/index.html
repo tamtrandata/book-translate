@@ -25,7 +25,8 @@ section.on{display:block}
 label{display:inline-flex;gap:6px;align-items:center}
 input[type=text],input[type=number],input[type=password],select,textarea{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff}
 textarea{width:100%;min-height:90px}
-button.btn{font:inherit;padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer}
+button.btn,a.btn{font:inherit;padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer}
+a.btn{text-decoration:none;color:inherit;display:inline-block}
 button.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.btn.danger{color:var(--bad)}
 button.btn:disabled{opacity:.5;cursor:default}
@@ -86,7 +87,7 @@ th{background:#f0eee9}
 "use strict";
 const TOKEN = document.querySelector('meta[name="booktrans-token"]').content;
 const TABS = [["books","Sách"],["translate","Dịch"],["trial","Dịch thử"],["glossary","Bảng tên"],["review","Duyệt"],["export","Xuất"],["keys","Khóa API"]];
-const S = {saving:{}, unsaved:{}, state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), rebuilds:{}, review:{page:1,data:null,sel:null}};
+const S = {saving:{}, unsaved:{}, state:null, book:null, tab:"books", poll:null, seq:0, removing:new Set(), rebuilds:{}, review:{page:1,data:null,sel:null,sample:false}};
 
 function el(tag, attrs, ...kids){
   const e = document.createElement(tag);
@@ -116,7 +117,7 @@ function applyState(state, seq){
   S.state = state;
   // An answer may be older than a choice still being saved; drawn as is, it would show that choice undone.
   for (const b of state.books) Object.assign(b.settings, S.unsaved[b.id]);
-  if (S.book && !bookById(S.book)){ S.book = null; S.tab = "books"; S.review = {page:1,data:null,sel:null}; LOG.clear(null); }
+  if (S.book && !bookById(S.book)){ S.book = null; S.tab = "books"; S.review = {page:1,data:null,sel:null,sample:false}; LOG.clear(null); }
   return true;
 }
 // `only` is for the answer to a request: the owner may have moved on while it was on its way, so the view is drawn
@@ -238,7 +239,7 @@ function jobStatus(j){
   if (j.stage==="Dịch") return [`Dịch${count} · ${time}`, pct(j.done,j.total)];
   return [`${j.stage} · ${time}`, null];
 }
-const PAUSABLE = ["prepare","trial","rebuild","translate"];
+const PAUSABLE = ["prepare","trial","rebuild","sample","translate"];
 function jobView(j){
   const names = {running:"Đang chạy",pausing:"Đang tạm dừng…",paused:"Tạm dừng",done:"Xong",error:"Lỗi",stopped:"Đã dừng",cancelled:"Đã dừng"};
   const badge = j.stopping ? "warn" : {running:"",pausing:"warn",paused:"warn",done:"ok"}[j.state] ?? "bad";
@@ -256,6 +257,10 @@ function jobView(j){
     if (paused && j.kind==="translate") out.push(el("p",{class:"muted"},"Đổi cài đặt lúc này chỉ áp dụng cho lần dịch sau."));
   }
   if (j.message) out.push(msg(j.message, cls));
+  if (j.state==="done" && j.kind==="sample" && j.result.pages!==undefined){
+    const r=j.result;
+    out.push(msg(`Bản thử ${r.pages} trang xong${r.whole_book?" (cả cuốn vì sách ngắn hơn 5 trang)":""} · ${r.requests} yêu cầu, ${r.cache_hits} lấy từ bộ nhớ đệm · lần này ${usd(r.cost_usd)} · ${r.flagged} đoạn bị đánh dấu.`,"ok"));
+  }
   if (j.state==="done" && j.kind==="translate" && j.result.total!==undefined){
     const r=j.result;
     out.push(msg(`Đã thay ${r.replaced}/${r.total} đoạn · ${r.requests} yêu cầu, ${r.cache_hits} lấy từ bộ nhớ đệm · lần này ${usd(r.cost_usd)}, cả cuốn ${usd(r.book_cost_usd)} · ${r.flagged} đoạn bị đánh dấu.`,"ok"));
@@ -326,7 +331,7 @@ function draw(){
   const tabs = document.getElementById("tabs"); tabs.replaceChildren();
   for (const [id,label] of TABS){
     const need = ["translate","trial","glossary","review","export"].includes(id) && !cur();
-    tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;draw();if(id==="books")pollList();}},label));
+    tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;if(id==="review")S.review.sample=false;draw();if(id==="books")pollList();}},label));
   }
   const b = cur();
   document.getElementById("current").textContent = b ? `${b.name} · ${b.pair_label||b.pair} · ${b.pages} trang` : "Chưa chọn sách";
@@ -365,7 +370,7 @@ function bookBadges(b){
     else if (j.state==="pausing") text = "đang tạm dừng";
     else if (j.queued) text = "chờ suất dựng";
     else if (j.kind==="translate") text = j.stage==="Dịch" ? "đang dịch"+share : j.stage==="Dựng PDF" ? "đang dựng PDF" : "đang chuẩn bị dịch";
-    else text = {prepare:"đang đọc",trial:"đang dịch thử",glossary:"đang trích bảng tên",rebuild:"đang dựng lại trang"}[j.kind] || "đang chạy";
+    else text = {prepare:"đang đọc",trial:"đang dịch thử",glossary:"đang trích bảng tên",rebuild:"đang dựng lại trang",sample:"đang dịch mẫu"}[j.kind] || "đang chạy";
     out.push(badge("warn",text));
     if (j.kind==="prepare") return out;
   }
@@ -544,7 +549,41 @@ function vTranslate(){
         msg(`Đã tốn cho cuốn này: ${usd(q.spent_usd)} · trần cả cuốn: ${q.ceiling_usd==null?"không đặt":usd(q.ceiling_usd)}.`+(q.over_ceiling?" Báo giá cộng số đã tốn vượt trần, nên bấm Dịch sẽ bị từ chối; hãy nâng trần.":""), q.over_ceiling?"bad":"ok"));
     }catch(e){ if (asked===choice && !otherChoice(e)) quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Xem báo giá");
-  const go = el("button",{class:"btn primary",disabled:!b.prepared || b.job?.state==="paused" || b.job?.state==="pausing",onclick:async()=>{
+  // -- Bản thử: dịch N trang đầu để xem trước; không bắt buộc, dịch toàn bộ không chờ nó --
+  const sm = b.sample || {status:"none",done:false,valid:false,pages:null,cost_usd:0,flagged:0,pdf:false,rev:0};
+  const sampleOut = el("div"); const sampleCard = el("div",{class:"card"});
+  const sampleBusy = !!(b.job && (active(b.job) || b.job.state==="paused"));
+  const samplePages = el("input",{type:"number",min:1,max:b.pages,step:1,value:sm.pages||Math.min(5,b.pages),style:"width:80px","aria-label":"Số trang mẫu"});
+  const runSample = el("button",{class:"btn",disabled:!b.prepared || sampleBusy,onclick:async()=>{
+    sampleOut.replaceChildren(msg("Đang dịch mẫu..."));
+    const shown = {ocr:ocrBox.checked}; const asked = Number(samplePages.value);
+    try{
+      await S.saving[b.id];
+      await api("POST",`books/${b.id}/sample`,{pages:asked,...shown});
+      sampleOut.replaceChildren();
+      await refresh({only:{book:b.id, tab:"translate"}});
+    }catch(e){ if (!otherChoice(e)) sampleOut.replaceChildren(msg(e.message,"bad")); }
+  }},"Dịch mẫu");
+  const viewSampleBtn = el("button",{class:"btn",onclick:()=>{ S.review={page:1,data:null,sel:null,sample:true}; S.tab="review"; draw(); }},"Xem bản thử");
+  const sampleRows = [];
+  if (sm.done){
+    sampleRows.push(el("div",{class:"row"},
+      el("span",{class:"badge "+(sm.valid?"ok":"warn")}, sm.valid?"khớp cài đặt hiện tại":"cài đặt đã đổi kể từ bản thử"),
+      el("span",{},`${sm.pages} trang`),
+      el("span",{},`lần này ${usd(sm.cost_usd)}`),
+      el("span",{},`${sm.flagged} đoạn bị đánh dấu`)));
+    const btns = [];
+    if (sm.pdf){ btns.push(viewSampleBtn, el("a",{class:"btn",href:`/api/books/${b.id}/sample/pdf`,download:`${b.id}.sample.pdf`},"Tải PDF bản thử")); }
+    if (btns.length) sampleRows.push(el("div",{class:"row"},btns));
+  }
+  if (sm.valid && sm.pages===b.pages) sampleRows.push(el("p",{class:"muted"},"Bản thử là cả cuốn này, nên bước dịch toàn bộ chỉ dựng và xuất lại mà không gửi thêm yêu cầu nào tới nhà cung cấp."));
+  if (sm.valid && sm.pages!==b.pages) sampleRows.push(el("p",{class:"muted"},"Các đoạn đã dịch trong bản thử đã nằm trong bộ nhớ đệm của cuốn, nên dịch toàn bộ không trả tiền lại cho chúng (tối đa một câu vắt qua trang "+sm.pages+"/"+(sm.pages+1)+" có thể dịch lại)."));
+  sampleCard.append(el("h2",{},"Dịch thử các trang đầu (không bắt buộc)"),
+    el("p",{class:"muted"},"Muốn xem trước chất lượng thì dịch thử các trang đầu bằng đúng model, thể loại, bảng tên và OCR của cuốn. Không cần làm bước này: bấm Bắt đầu dịch ở mục 4 bất cứ lúc nào. Bản thử không ghi đè bản dịch hay tệp xuất của cả cuốn."),
+    ...(b.pages<5?[el("p",{class:"muted"},`Sách chỉ có ${b.pages} trang (dưới 5 trang), nên bản thử là cả cuốn.`)]:[]),
+    el("div",{class:"row"},el("label",{},"Số trang mẫu: ",samplePages),runSample),
+    ...sampleRows, sampleOut, el("div",{id:"job-sample"}));
+  const go = el("button",{class:"btn primary",disabled:!b.prepared || sampleBusy,onclick:async()=>{
     const shown = {ocr:ocrBox.checked};
     try{ await S.saving[b.id]; const j = await api("POST",`books/${b.id}/translate`,shown); await refresh({only:{book:b.id, tab:"translate"}}); }catch(e){ if (!otherChoice(e)) quoteBox.replaceChildren(msg(e.message,"bad")); }
   }},"Bắt đầu dịch");
@@ -565,7 +604,8 @@ function vTranslate(){
     el("div",{class:"card"},el("h2",{},"3. Báo giá và trần tiền"),
       el("div",{class:"row"},el("label",{},"Trần tiền cho cả cuốn (USD): ",ceiling),quoteBtn),quoteBox,
       el("p",{class:"muted"},"Trần tính cả tiền các lần chạy trước, bảng tên và dịch thử của cuốn này. Muốn làm tiếp lần dừng, đặt trần cao hơn tổng đã tốn.")),
-    el("div",{class:"card"},el("h2",{},"4. Dịch"),
+    sampleCard,
+    el("div",{class:"card"},el("h2",{},"4. Dịch toàn bộ"),
       b.prepared||!reading?null:msg("Sách chưa đọc xong, vui lòng chờ..."),
       b.glossary&&!b.glossary.approved?msg("Bảng tên đang chờ duyệt: mở mục Bảng tên và bấm Duyệt trước khi dịch.","bad"):null,
       el("div",{class:"row"},go),el("div",{id:"job-translate"}),el("div",{id:"job-prepare"}),LOG.node),
@@ -652,11 +692,20 @@ function vGlossary(){
 function vReview(){
   const b = cur(); const root = el("div"); const R = S.review;
   if (!b.prepared) return msg("Sách chưa đọc xong.");
+  const isSample = !!R.sample;
+  const limit = isSample ? (b.sample?.pages || 1) : b.pages;
   const chips = el("div",{class:"chips"}); const legend = el("span"); const pagesBox = el("div"); const paras = el("div"); const labelsBox = el("div"); const out = el("div");
-  const input = el("input",{type:"number",min:1,max:b.pages,value:R.page,style:"width:80px",onchange:e=>go(Number(e.target.value))});
+  const input = el("input",{type:"number",min:1,max:limit,value:R.page,style:"width:80px",onchange:e=>go(Number(e.target.value))});
+  if (isSample){
+    root.append(el("div",{class:"card"},el("div",{class:"row"},
+      el("button",{class:"btn",onclick:()=>{ S.tab="translate"; draw(); }},"◀ Về mục Dịch"),
+      el("b",{},"Đang xem bản thử · "+limit+" trang đầu"),
+      el("span",{class:"muted"},"Đoạn sửa ở đây ghi vào bản dịch dùng chung cho cả cuốn."))));
+  }
   async function go(p){
-    R.page = Math.min(b.pages,Math.max(1,p||1)); R.sel=null; input.value=R.page;
-    try{ const data = await api("GET",`books/${b.id}/review/${R.page}`); if (S.book!==b.id || S.tab!=="review") return; R.data = data; }catch(e){ pagesBox.replaceChildren(msg(e.message,"bad")); return; }
+    const max = isSample ? (b.sample?.pages || 1) : b.pages;
+    R.page = Math.min(max,Math.max(1,p||1)); R.sel=null; input.value=R.page;
+    try{ const data = await api("GET", isSample ? `books/${b.id}/sample/review/${R.page}` : `books/${b.id}/review/${R.page}`); if (S.book!==b.id || S.tab!=="review") return; R.data = data; }catch(e){ pagesBox.replaceChildren(msg(e.message,"bad")); return; }
     paint();
   }
   const LAYOUT = {label_fit:"nhãn trong hình không vừa chỗ, giữ chữ gốc",overlap:"chữ đè lên chữ",cut_off:"chữ bị cắt cụt",shrunk:"chữ bị thu nhỏ",source_left:"còn dòng chưa dịch",cut_word:"từ bị cắt giữa dòng",glued:"từ dính nhau",wide_gap:"khoảng trắng rộng"};
@@ -674,7 +723,7 @@ function vReview(){
     try{
       const issues = [];
       for (const edit of edits) issues.push(...(await api("PUT",`books/${b.id}/paragraph`,edit)).issues);
-      const j = await api("POST",`books/${b.id}/rebuild`,{page});
+      const j = await api("POST", isSample ? `books/${b.id}/sample/rebuild` : `books/${b.id}/rebuild`,{page});
       S.rebuilds[j.id] = {
         notice: ["Đã dựng lại trang "+page+(issues.length?" · còn "+issues.length+" cảnh báo: "+issues.map(i=>i.detail).join("; "):""), issues.length?"":"ok"],
         ended: ()=>{ button.disabled=false; out.replaceChildren(); },
@@ -697,9 +746,10 @@ function vReview(){
       el("div",{class:"row"},save));
   }
   function paintPages(){
-    const d = R.data; const rev = b.rev;
+    const d = R.data; const rev = isSample ? (b.sample?.rev || 0) : b.rev;
     const left = el("div",{class:"pagebox"},el("img",{src:`/api/books/${b.id}/page/${d.page}/orig.png`,alt:"Trang gốc"}));
-    const right = d.translated ? el("div",{class:"pagebox"},el("img",{src:`/api/books/${b.id}/page/${d.page}/trans.png?rev=${rev}`,alt:"Trang dịch"})) : el("div",{class:"card muted"},"Chưa có bản dịch của trang này.");
+    const transSrc = isSample ? `/api/books/${b.id}/sample/page/${d.page}/trans.png?rev=${rev}` : `/api/books/${b.id}/page/${d.page}/trans.png?rev=${rev}`;
+    const right = d.translated ? el("div",{class:"pagebox"},el("img",{src:transSrc,alt:"Trang dịch"})) : el("div",{class:"card muted"},"Chưa có bản dịch của trang này.");
     const [W,H] = d.size;
     for (const p of d.paragraphs){
       const level = p.kept_source||p.issues.some(i=>i.severity==="error")?"error":(p.issues.length?"warn":"");
@@ -720,7 +770,7 @@ function vReview(){
     const level = p.kept_source||p.issues.some(i=>i.severity==="error")?"error":(p.issues.length?"warn":"");
     const ta = el("textarea",{}); ta.value = p.translation ?? "";
     const save = el("button",{class:"btn primary",disabled:p.translation==null,
-      onclick:()=>saveAndRebuild(save, [{source:p.source,translation:ta.value}])},"Lưu và dựng lại trang này");
+      onclick:()=>saveAndRebuild(save, [{id:p.id,source:p.source,translation:ta.value}])},"Lưu và dựng lại trang này");
     return el("div",{class:"para "+level+(R.sel===p.id?" sel":""),id:"para-"+p.id,onclick:()=>{ if (R.sel!==p.id) select(p.id); }},
       el("div",{class:"src"},p.source),
       p.kept_source?el("span",{class:"badge bad"},"giữ nguyên tiếng gốc"):null, p.edited?el("span",{class:"badge ok"},"đã sửa tay"):null,
@@ -729,10 +779,10 @@ function vReview(){
       ta,el("div",{class:"row"},save));
   }
   root.append(el("div",{class:"card"},el("div",{class:"row"},
-      el("button",{class:"btn",onclick:()=>go(R.page-1)},"◀ Trước"),el("label",{},"Trang ",input," / "+b.pages),el("button",{class:"btn",onclick:()=>go(R.page+1)},"Sau ▶"),
+      el("button",{class:"btn",onclick:()=>go(R.page-1)},"◀ Trước"),el("label",{},"Trang ",input," / "+limit),el("button",{class:"btn",onclick:()=>go(R.page+1)},"Sau ▶"),
       el("span",{class:"muted"},"Trang có đoạn bị đánh dấu: "),legend),chips),el("div",{id:"job-rebuild"}),out,pagesBox,el("div",{class:"card"},el("h2",{},"Các đoạn trên trang"),paras),labelsBox);
   if (S.notice){ out.replaceChildren(msg(...S.notice)); S.notice=null; }
-  api("GET",`books/${b.id}/flagged-pages`).then(list=>{
+  api("GET", isSample ? `books/${b.id}/sample/flagged-pages` : `books/${b.id}/flagged-pages`).then(list=>{
     // The class is set only with entries: .legend's display would override a hidden attribute.
     if (list.length){ legend.className="legend"; legend.replaceChildren(...[["error","Lỗi"],["warn","Cảnh báo"]].map(([lv,name])=>el("span",{},el("i",{class:lv}),`${name} · ${list.filter(f=>f.level===lv).length} trang`))); }
     chips.replaceChildren(...(list.length?list.map(f=>el("button",{class:"btn "+f.level,onclick:()=>go(f.page)},String(f.page))):[el("span",{class:"muted"},"không có")])); });

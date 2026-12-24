@@ -239,7 +239,7 @@ def _only_formulas(marked: str) -> bool:
 
 
 @one_at_a_time
-def read(pdf: Path, paragraphs: list[str], locations: list) -> list[Printed | None]:
+def read(pdf: Path, paragraphs: list[str], locations: list, *, chinese: bool = False) -> list[Printed | None]:
     """What each paragraph looks like on the page; None for a paragraph the page could not place.
 
     `locations` is the engine's answer for each paragraph: an object with page (1-based), box and offset, or None.
@@ -255,7 +255,7 @@ def read(pdf: Path, paragraphs: list[str], locations: list) -> list[Printed | No
             strokes = page_strokes(page)
             blocks = _blocks(page)
             for i in indexes:
-                result[i] = _read_one(page, blocks, strokes, paragraphs[i], locations[i])
+                result[i] = _read_one(page, blocks, strokes, paragraphs[i], locations[i], chinese=chinese)
     return result
 
 
@@ -272,13 +272,24 @@ def _fixed_pitch(letters: list[_Char]) -> bool:
     return max(flat) <= MAX_PITCH_SPREAD * min(flat)
 
 
-def _read_one(page: pymupdf.Page, blocks, strokes: list[Stroke], raw: str, loc) -> Printed:
+def _looks_like_code(letters: list[_Char], *, chinese: bool = False) -> bool:
+    if not letters:
+        return False
+    if sum(c.mono for c in letters) / len(letters) >= MONO_SHARE:
+        return True
+    if chinese:
+        han = sum("\u3400" <= c.ch <= "\u9fff" or "\uf900" <= c.ch <= "\ufaff" for c in letters)
+        if han > len(letters) / 2:
+            return False
+    return _fixed_pitch(letters)
+
+
+def _read_one(page: pymupdf.Page, blocks, strokes: list[Stroke], raw: str, loc, *, chinese: bool = False) -> Printed:
     block = next((chars for box, chars in blocks if _same_box(box, loc.box)), None)
     if not block:
         return Printed()
     letters = [c for c in block if not c.ch.isspace()]
-    mono = bool(letters) and (sum(c.mono for c in letters) / len(letters) >= MONO_SHARE or _fixed_pitch(letters))
-    if mono:
+    if _looks_like_code(letters, chinese=chinese):
         return Printed(standalone="code")
     box = pymupdf.Rect(loc.box) + BLOCK_GROW
     inside = [s for s in strokes if box.contains(pymupdf.Rect(s.rect))]

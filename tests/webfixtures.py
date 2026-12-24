@@ -52,6 +52,12 @@ def _blocks(pdf):
                 for number, page in enumerate(doc, 1) for b in page.get_text("blocks") if b[6] == 0]
 
 
+def _wanted(pages):
+    if pages is None:
+        return None
+    return {n for part in str(pages).split(",") for n in range(int(part.split("-")[0]), int(part.split("-")[-1]) + 1)}
+
+
 @one_at_a_time
 def _draw(pdf, translations, out_pdf, wanted):
     with pymupdf.open() as doc:
@@ -95,4 +101,4 @@ class FakeEngine(LayoutEngine):
     def render(self, pdf, translations, out_pdf, work, pages=None, progress=None):
         _emit(progress, FakeEngine.render_stages)
         FakeEngine.renders.append(pages)
-        _draw(pdf, translations, out_pdf, None if pages is None else {int(pages)})
+        _draw(pdf, translations, out_pdf, _wanted(pages))
