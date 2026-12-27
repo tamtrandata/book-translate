@@ -8,11 +8,12 @@ import shutil
 from contextlib import AbstractContextManager, nullcontext
 import time
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
 from typing import Callable
 
-from . import edits as hand_edits, figure_paint, figures as figs
+from . import contents, edits as hand_edits, figure_paint, figures as figs
 from .cache import Cache
 from .control import RunControl
 from .engine.base import LayoutEngine
@@ -93,7 +94,8 @@ def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: Run
     carry_edits(book, paragraphs, pieces, log)
     (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
     book.paragraphs_file.write_text(json.dumps(
-        {"pages": pages, "pdf": fingerprint(book.pdf), "reader": version("babeldoc"), "paragraphs": paragraphs,
+        {"pages": pages, "pdf": fingerprint(book.pdf), "reader": version("babeldoc"), "contents": 1,
+         "paragraphs": paragraphs,
          "pieces": [asdict(p) for p in pieces]},
         ensure_ascii=False))
     return paragraphs
@@ -132,10 +134,20 @@ def fingerprint(pdf: Path) -> str:
     return hashlib.sha256(pdf.read_bytes()).hexdigest()
 
 
+@lru_cache(maxsize=64)
+def _has_contents(pdf: Path, mtime_ns: int) -> bool:
+    """Kept per file version: the web app asks often, and finding the rows reads every page."""
+    return bool(contents.find(pdf))
+
+
 def read_is_current(book: Book, stored: dict) -> bool:
-    """False for a Chinese book read by another BabelDOC build: the paragraph finder decides what counts as one
-    paragraph, and a Chinese page prints each translation at the paragraph's place in the page, so after the
-    finder changed, the stored places no longer line up with the paragraphs the page now gives."""
+    """False for a book with a contents page read before its rows were kept apart, and for a Chinese book read
+    by another BabelDOC build: the paragraph finder decides what counts as one paragraph, and a Chinese page
+    prints each translation at the paragraph's place in the page, so after the finder changed, the stored
+    places no longer line up with the paragraphs the page now gives."""
+    if ("contents" not in stored and contents.applies(book.pair) and book.pdf.exists()
+            and _has_contents(book.pdf, book.pdf.stat().st_mtime_ns)):
+        return False
     return book.pair.src != "zh" or stored.get("reader") == version("babeldoc")
 
 

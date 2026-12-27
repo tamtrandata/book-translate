@@ -125,7 +125,8 @@ def find_line_defects(pdf: Path, translations: dict[str, str]) -> tuple[list[Bro
         for line in lines:
             for word in line.split():
                 w = word.strip(_PUNCT)
-                if w and w not in vocabulary and any(
+                # Digits are never two words run together: a page number "12" is not "1" and "2".
+                if w and not w.isdigit() and w not in vocabulary and any(
                         w[:i] in vocabulary and w[i:] in vocabulary for i in range(1, len(w))):
                     glued.append(Gap(pno, word))
     return cut, glued

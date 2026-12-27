@@ -11,7 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 
-from .. import formulas
+from .. import contents, formulas
 from ..languages import Pair
 from ..paragraphs import Piece
 from .base import LayoutEngine, Progress
@@ -130,7 +130,9 @@ class BabelDocEngine(LayoutEngine):
 
     def extract(self, pdf: Path, work: Path, pages: str | None = None,
                 progress: Progress | None = None) -> list[str]:
-        result = self._job("collect", pdf, work, pages, {}, progress)
+        entries = self._contents_rows(pdf, pages)
+        seen = self._without_contents(pdf, work, pdf, entries)
+        result = self._job("collect", seen, work, pages, {}, progress)
         collected = result["collected"]
         rows = result.get("occurrences", [])
         self._occurrences = None
@@ -141,17 +143,53 @@ class BabelDocEngine(LayoutEngine):
                 found = read_occurrences(pdf, rows)
                 self._occurrences = (pdf, found)
                 return [o.text for o in found]
-        return reading_order(pdf, collected)
+        return self._with_titles(seen, reading_order(seen, collected), entries)
+
+    def _contents_rows(self, pdf: Path, pages: str | None) -> list[contents.Row]:
+        from ..book import page_count, page_numbers
+
+        if not contents.applies(self.pair):
+            return []
+        return contents.find(pdf, None if pages is None else page_numbers(pages, page_count(pdf)))
+
+    @staticmethod
+    def _without_contents(source: Path, work: Path, pdf: Path, rows: list[contents.Row]) -> Path:
+        """What BabelDOC is given: `pdf` itself, or a copy without the contents rows found in `source`."""
+        if not rows:
+            return pdf
+        key = hashlib.sha256(json.dumps([str(pdf), pdf.stat().st_mtime_ns, str(source),
+                                         [r.box for r in rows]]).encode()).hexdigest()[:16]
+        copy = work / f"contents-{key}.pdf"
+        if not copy.exists():
+            work.mkdir(parents=True, exist_ok=True)
+            contents.strip(pdf, copy, rows)
+        return copy
+
+    @staticmethod
+    def _with_titles(pdf: Path, paragraphs: list[str], rows: list[contents.Row]) -> list[str]:
+        """`paragraphs` with the title of each contents row put where the row is printed."""
+        if not rows:
+            return paragraphs
+        places = locate(pdf, paragraphs)
+        out, waiting = [], list(rows)
+        for text, place in zip(paragraphs, places):
+            while place and waiting and (waiting[0].page, waiting[0].box[1]) < (place.page, place.box[1]):
+                out.append(waiting.pop(0).title)
+            out.append(text)
+        return out + [row.title for row in waiting]
 
     def render(self, pdf: Path, translations: dict[str, str], out_pdf: Path, work: Path,
                pages: str | None = None, erase=None, progress: Progress | None = None) -> None:
         from ..book import page_count, page_numbers
 
         expected = None
+        read_with_contents = True
         prepared = work / "paragraphs.json"
         if prepared.exists():
             stored = json.loads(prepared.read_text())
             pieces = stored.get("pieces") or []
+            # A book read before contents rows were kept apart has its contents page inside one paragraph.
+            read_with_contents = "contents" in stored
             if any(p.get("occurrence") is not None for p in pieces):
                 if stored.get("pdf") != hashlib.sha256(pdf.read_bytes()).hexdigest():
                     raise EngineError("PDF đã thay đổi; hãy đọc lại trước khi dựng.")
@@ -168,6 +206,8 @@ class BabelDocEngine(LayoutEngine):
         source = pdf
         if erase:
             pdf = self._erased_copy(pdf, work, erase)
+        rows = self._contents_rows(source, pages) if read_with_contents else []
+        pdf = self._without_contents(source, work, pdf, rows)
         extra = {"translations": translations}
         if expected is not None:
             extra.update(expected_occurrences=expected, selected_pages=selected)
@@ -175,6 +215,9 @@ class BabelDocEngine(LayoutEngine):
         mono = out["mono"]
         if not mono or not Path(mono).exists():
             raise EngineError("BabelDOC finished without writing a translated PDF")
+        if rows:
+            contents.paint(source, Path(mono), rows, translations, self.pair,
+                           page_numbers(pages, page_count(source)))
         if expected is not None:  # only here does mono hold every page of the source, so page numbers match
             drop_overprinted_symbols(source, Path(mono), selected)
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
@@ -212,8 +255,15 @@ class BabelDocEngine(LayoutEngine):
                   Piece(True, p.text, p.formulas, p.standalone, tuple((s.page, *s.rect) for s in p.strokes),
                         p.inexact, loc.interrupted)
                   for p, loc in zip(read, located)]
+        from dataclasses import replace
+
+        # A contents title is an entry of its own: it is never one sentence with what stands beside it.
+        titles = {row.title for row in self._contents_rows(pdf, None)}
+        for i, text in enumerate(paragraphs):
+            if text in titles:
+                for j in {max(i - 1, 0), i}:
+                    result[j] = replace(result[j], interrupted=True)
         if self._occurrences and self._occurrences[0] == pdf:
-            from dataclasses import replace
             occurrences = self._occurrences[1]
             if [o.text for o in occurrences] == paragraphs:
                 result = [replace(piece, located=True, page=o.page, box=o.box, order=o.order,

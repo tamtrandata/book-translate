@@ -257,6 +257,20 @@ fewer gaps, and no more glued words. The `broken_words`, `glued_words` and `wide
 two or more spaces inside a line) of the final render are in `layout-report.json` and counted in the
 `layout:` line.
 
+## Contents pages
+
+BabelDOC takes a contents page whose dot leaders are spaced (". . . .") for one justified paragraph, and prints
+the whole list as one block. booktrans therefore keeps these rows away from it. A page with at least three rows
+of the form *title, dot leader, page number* is a contents page: its rows are removed from the copy BabelDOC
+reads, each title is translated as a paragraph of its own (so the glossary, the cache and hand edits work as
+everywhere else), and after the render each row is printed where it stood, with the leader and the page number in
+their columns. A title too long for its row is set smaller. A link on a row is put back. A link to another page
+of the book is put back only when the whole book is rendered. A book with a contents page read by an earlier version
+shows as not read and is read again.
+
+Not covered: entries without a dot leader, a title that wraps onto a second line, contents set in two columns,
+rotated pages, Chinese source books and Chinese, Japanese or Korean output. These are typeset by BabelDOC as before.
+
 ## Formulas
 
 Some PDFs (O'Reilly books, for example) draw the brackets and bars of a formula such as p(A|B) as
