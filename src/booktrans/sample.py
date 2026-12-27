@@ -194,7 +194,7 @@ def _reads_figures(book: bk.Book, pages: int, log, control: RunControl | None) -
         log.step(f"Đọc chữ trong hình · {done}/{total} trang", done, total)
 
     try:
-        found = figs.read(book.pdf, book.pair.src, numbers,
+        found = figs.read(book.text_pdf, book.pair.src, numbers,
                           checkpoint=control.checkpoint if control else lambda: None,
                           holding=control.holding if control else lambda: False,
                           progress=progress)

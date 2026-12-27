@@ -12,11 +12,14 @@ import httpx
 import pymupdf
 import pytest
 
-from booktrans import secrets
+from booktrans import secrets, vision
 from booktrans.paragraphs import Piece, occurrence_key
 from booktrans.web.library import Library
 from booktrans.web.server import App, LocalServer
-from webfixtures import FakeEngine, make_pdf, make_scan_pdf
+from webfixtures import FakeEngine, make_pdf, make_scan_pdf, scan_of
+
+ALICE = "tests/fixtures/alice-a5-p4-6.pdf"
+needs_vision = pytest.mark.skipif(vision.unavailable_reason("en") is not None, reason="reads pages with Apple Vision")
 
 
 class Client:
@@ -145,9 +148,31 @@ def test_claude_test_says_when_the_program_is_missing(web, monkeypatch):
 
 # -- opening a book ----------------------------------------------------------------------------------
 
-def test_a_scan_without_text_is_refused_in_plain_words(web, tmp_path):
-    r = web.upload(make_scan_pdf(tmp_path / "scan.pdf"))
-    assert r.status_code == 400 and "scan" in r.json()["error"]
+@needs_vision
+def test_a_scanned_english_book_opens_labelled_and_translates(web, tmp_path):
+    """Captain approved DISS-114's plan: scanned PDFs are accepted, labelled «sách scan», then quoted and
+    translated like any book, and the owner's file is left as it was."""
+    scan = scan_of(ALICE, tmp_path / "alice-scan.pdf")
+    r = web.upload(scan)
+    assert r.status_code == 200, r.text
+    book = r.json()["id"]
+    state = web.ok("GET", f"books/{book}")
+    assert state["scan"] is True and state["prepared"] and state["pages"] == 3
+    assert web.ok("POST", f"books/{book}/quote")["requests"] > 0
+    assert translate(web, book)["state"] == "done"
+    assert web.server.app.entry(book).book.pdf.read_bytes() == scan.read_bytes()
+
+
+@pytest.mark.parametrize("pdf,pair,words", [
+    ("alice", "zh-vi", "chỉ đọc được sách scan tiếng Anh"),  # captain: «Chỉ tiếng Anh thôi»
+    pytest.param("blank", "en-vi", "không đọc được chữ nào", marks=needs_vision),
+])
+def test_a_scan_that_cannot_be_read_is_refused_in_plain_words(web, tmp_path, pdf, pair, words):
+    """Captain approved DISS-114's plan: another language, or a scan with no words, is refused and not saved."""
+    path = tmp_path / "scan.pdf"
+    scan_of(ALICE, path) if pdf == "alice" else make_scan_pdf(path)
+    r = web.upload(path, pair)
+    assert r.status_code == 400 and words in r.json()["error"]
     assert web.ok("GET", "state")["books"] == []
 
 

@@ -70,9 +70,9 @@ def leftover_source_lines(pdf: Path, pair: Pair) -> list[tuple[int, str]]:
 
 
 @one_at_a_time
-def text_of(pdf: Path) -> str:
+def text_of(pdf: Path, sort: bool = False) -> str:
     with pymupdf.open(pdf) as doc:
-        return "\n".join(p.get_text() for p in doc)
+        return "\n".join(p.get_text(sort=sort) for p in doc)
 
 
 MAX_SHRINK = 0.15  # approved plan: font size may shrink at most 15% before a paragraph is flagged
@@ -124,11 +124,13 @@ def missing_translations(pdf: Path, translations: dict[str, str]) -> list[str]:
     def norm(t: str) -> str:
         return re.sub(r"[\W_]+", "", t.lower())
 
-    stream = norm(text_of(pdf))
+    # A page rebuilt over a scan stores the letters of neighbouring paragraphs in turns, so the stored order alone
+    # loses paragraphs that are all there; reading the page from top to bottom finds them.
+    stream, by_position = norm(text_of(pdf)), norm(text_of(pdf, sort=True))
     missing = []
     for src, dst in translations.items():
         n = norm(re.sub(r"\{\s*v\s*\d+\s*\}|<\s*/?\s*style[^>]*>", " ", dst))
-        if len(n) >= 20 and n[-15:] not in stream:
+        if len(n) >= 20 and n[-15:] not in stream and n[-15:] not in by_position:
             missing.append(dst[-40:])
     return missing
 

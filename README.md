@@ -1,6 +1,6 @@
 # booktrans
 
-Translate PDF books (with a text layer) keeping the page layout, and export a full translation,
+Translate PDF books (with a text layer, or English scans on macOS) keeping the page layout, and export a full translation,
 a print edition (each original page followed by its translation, no added blank page) or a
 landscape side-by-side PDF. Layout core: BabelDOC 0.8.2 (AGPL-3.0) behind `booktrans.engine`, patched on
 macOS with Apple Silicon (see "The patched BabelDOC").
@@ -49,7 +49,7 @@ Or translate from the command line. Each command below is run as `uv run booktra
 
     booktrans serve            # opens http://127.0.0.1:8765 in your browser; reachable from this computer only
 
-Open a PDF with selectable text, type the source and target languages by Vietnamese name, English name or two-letter
+Open a PDF with selectable text (or an English scanned book, see "Scanned books"), type the source and target languages by Vietnamese name, English name or two-letter
 ISO code, choose a full translation or bilingual pages (print edition, or two pages side by side), pick a provider and
 model, read the quote against the ceiling for the whole book, and start: "Bắt đầu dịch" runs the whole book right away.
 A sample is optional: "Dịch mẫu" translates the first 5 pages (or the whole book when it has fewer pages; you can change
@@ -129,8 +129,17 @@ words. A label that would have to shrink below 70% of its size stays in the sour
 `figure_text` in `layout-report.json`. The review screen lists a page's labels, and an edited label is printed again
 when the page is rebuilt.
 
-Only pictures in books with selectable text are read: scanned books are still refused, words drawn as vector graphics
-are not read, and OCR can misread a label.
+Words drawn as vector graphics are not read, and OCR can misread a label.
+
+## Scanned books
+
+A PDF whose pages are only pictures can be translated when the source language is English, on macOS. It is labelled
+"sách scan", and the words on its pages are read with Apple Vision before anything else, on this computer and at no
+cost. The words go as invisible text onto a copy, `work/readable.pdf`, which the layout engine reads; your PDF is not
+changed. Each page's words are saved in `work/scan.json` as they are read, so a paused or stopped run goes on from
+there. The translation covers the original words with a box, which shows on a page with a grey or uneven background.
+A misread word is translated as misread. Handwriting and curved photos of pages are not supported. A book is treated
+as a scan when its pages hold almost no text: a few picture pages inside a book with selectable text are not read.
 
 ## The patched BabelDOC
 

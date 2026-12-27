@@ -189,6 +189,7 @@ class App:
         report = work / "layout-report.json"
         return {
             "id": entry.id, "name": entry.meta["name"], "pair": entry.meta["pair"], "pages": entry.meta["pages"],
+            "scan": entry.meta.get("scan", False),
             "pair_label": pair_label(pair), "pair_status": checked.status, "pair_notes": list(checked.reasons),
             "ocr_unavailable": vision.unavailable_for_pair(pair.src, pair.dst),
             "settings": entry.meta["settings"], "prepared": bk.is_prepared(book),
@@ -307,7 +308,7 @@ class App:
         def work(job: Job) -> None:
             job.stage = "Đọc sách"
             book, engine = entry.book, self.engine(entry, job)
-            bk.ensure_prepared(book, engine, None, job, job.control.clock)
+            bk.ensure_prepared(book, engine, None, job, job.control.clock, job.control)
             job.control.checkpoint()
             job.step("Đọc sách · tìm vị trí từng đoạn trên trang")
             review.locations(book, engine)

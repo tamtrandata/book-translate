@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from . import book as bk
-from . import vision
+from . import scan, vision
 from .engine.babeldoc_engine import BabelDocEngine
 from .languages import DEFAULT_PAIR, GENRES, check_pair, resolve_pair_text
 from .providers import make_provider
@@ -137,6 +137,8 @@ def _dispatch(args) -> int:
         if reason:
             raise ValueError(reason)
     engine = BabelDocEngine(book.pair)
+    if book.pdf.is_file() and scan.is_scan(book.pdf):
+        print("Sách scan: trang là ảnh chụp.")
     if args.cmd == "prepare":
         n = len(bk.prepare(book, engine, args.pages))
         print(f"{n} paragraphs -> {book.paragraphs_file}")

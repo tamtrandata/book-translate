@@ -18,14 +18,13 @@ from pathlib import Path
 
 import pymupdf
 
-from .. import book as bk
+from .. import book as bk, scan
 from ..languages import check_pair, parse_pair
 from ..paths import home
 from ..pdflock import one_at_a_time
 from .trash import move_to_trash
 
 MAX_PDF_BYTES = 400 * 1024 * 1024
-MIN_TEXT_CHARS_PER_PAGE = 30  # a page of a book holds far more; scans hold none
 
 DEFAULT_SETTINGS = {
     "model": "deepseek:deepseek-flash",
@@ -98,8 +97,7 @@ def _slug(name: str) -> str:
 
 
 @one_at_a_time
-def check_text_layer(path: Path) -> int:
-    """Page count of a PDF with selectable text; raises BookRefused for anything else."""
+def _open_page_count(path: Path) -> int:
     try:
         doc = pymupdf.open(path)
     except Exception as exc:  # pymupdf raises its own types for every kind of broken file
@@ -107,15 +105,26 @@ def check_text_layer(path: Path) -> int:
     with doc:
         if doc.needs_pass:
             raise BookRefused("PDF có mật khẩu; hãy bỏ mật khẩu rồi mở lại.")
-        n = len(doc)
-        if n == 0:
+        if len(doc) == 0:
             raise BookRefused("PDF không có trang nào.")
-        sample = sorted({round(i * (n - 1) / 9) for i in range(10)}) if n > 10 else range(n)
-        chars = sum(len(doc[i].get_text().strip()) for i in sample)
-        if chars < MIN_TEXT_CHARS_PER_PAGE * len(list(sample)):
-            raise BookRefused("PDF này là ảnh chụp (scan), không có chữ chọn được. "
-                              "Bản này chỉ nhận PDF có chữ chọn được.")
-        return n
+        return len(doc)
+
+
+def check_pdf(path: Path, src: str) -> tuple[int, bool]:
+    """Page count, and whether it is a scan to be read with OCR; raises BookRefused for a PDF with nothing to
+    translate or a scan that cannot be read here."""
+    pages = _open_page_count(path)
+    if not scan.lacks_text(path):
+        return pages, False
+    if not scan.is_scan(path):
+        raise BookRefused("PDF này gần như không có chữ nào, nên không có gì để dịch.")
+    try:
+        scan.check_readable(src)
+    except scan.ScanRefused as exc:
+        raise BookRefused(str(exc)) from None
+    if not scan.has_readable_text(path, src):
+        raise BookRefused(scan.NO_TEXT)
+    return pages, True
 
 
 def book_id_for(source: Path, pair: str) -> str:
@@ -146,7 +155,7 @@ class Library:
         if checked.blocked:
             raise BookRefused(" ".join(checked.reasons))
         pair = str(parsed)
-        pages = check_text_layer(source)
+        pages, scanned = check_pdf(source, parsed.src)
         book_id = book_id or book_id_for(source, pair)
         target = self._path(book_id)
         if target.is_symlink():
@@ -164,7 +173,7 @@ class Library:
             file = _slug(name) + ".pdf"
             shutil.move(source, directory / file)
             meta = {"name": Path(name).stem, "file": file, "pair": pair, "pages": pages,
-                    "settings": dict(DEFAULT_SETTINGS), "instance": uuid.uuid4().hex}
+                    "settings": dict(DEFAULT_SETTINGS), "instance": uuid.uuid4().hex, "scan": scanned}
             Entry(book_id, directory, meta).save()
             directory.rename(target)
         return self.get(book_id)

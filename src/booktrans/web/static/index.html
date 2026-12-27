@@ -334,7 +334,7 @@ function draw(){
     tabs.append(el("button",{class:S.tab===id?"on":"",disabled:need,onclick:()=>{S.tab=id;if(id==="review")S.review.sample=false;draw();if(id==="books")pollList();}},label));
   }
   const b = cur();
-  document.getElementById("current").textContent = b ? `${b.name} · ${b.pair_label||b.pair} · ${b.pages} trang` : "Chưa chọn sách";
+  document.getElementById("current").textContent = b ? `${b.name} · ${b.pair_label||b.pair} · ${b.pages} trang${b.scan?" · sách scan":""}` : "Chưa chọn sách";
   const main = document.getElementById("main"); main.replaceChildren();
   const views = {books:vBooks,translate:vTranslate,trial:vTrial,glossary:vGlossary,review:vReview,export:vExport,keys:vKeys};
   main.append(views[S.tab]());
@@ -362,6 +362,7 @@ function confirmRemove(book){
 function bookBadges(b){
   const badge = (cls,text) => el("span",{class:"badge "+cls},text);
   const j = b.job, out = [];
+  if (b.scan) out.push(badge("","sách scan"));
   if (j && (active(j) || j.state==="paused")){
     const share = j.kind==="translate" && j.stage==="Dịch" && j.total ? ` ${pct(j.done,j.total)}%` : "";
     let text;
@@ -466,7 +467,7 @@ function vBooks(){
       }},"Xoá"))));
   return el("div",{},
     el("div",{class:"card"},el("h2",{},"Mở sách PDF"),
-      el("p",{class:"muted"},"Chỉ nhận PDF có chữ chọn được. PDF ảnh chụp (scan) chưa hỗ trợ ở bản này. Nhập tên Việt, tên Anh hoặc mã ISO hai chữ; chỉ nhận tiếng Việt, chữ Latin, Hán, Nhật, Hàn."),
+      el("p",{class:"muted"},"Nhận PDF có chữ chọn được, và PDF ảnh chụp (scan) tiếng Anh trên macOS. Nhập tên Việt, tên Anh hoặc mã ISO hai chữ; chỉ nhận tiếng Việt, chữ Latin, Hán, Nhật, Hàn."),
       el("div",{class:"row"},file),
       el("div",{class:"row"},
         el("label",{},"Ngôn ngữ nguồn: ",src), el("span",{},"→"),

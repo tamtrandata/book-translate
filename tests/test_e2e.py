@@ -1,14 +1,18 @@
 """Intent: full journey on a real book PDF through real BabelDOC (captain's words: done when >=95% of
 paragraphs are replaced, no text over text, bilingual print: original page, then its translation).
 Needs BabelDOC's model files and ~1.5 GB memory; run with: pytest -m e2e"""
+import json
+
 import pymupdf
 import pytest
 
 from booktrans import book as bk
+from booktrans import cli, vision
 from booktrans.engine.babeldoc_engine import BabelDocEngine
 from booktrans.languages import parse_pair
 from booktrans.providers import DeepSeekProvider
 from booktrans.verify import find_overlaps, leftover_source_lines
+from webfixtures import scan_of
 
 pytestmark = pytest.mark.e2e
 FIXTURE = "tests/fixtures/alice-a5-p4-6.pdf"
@@ -92,3 +96,20 @@ def test_babeldoc_reports_each_of_its_stages_while_it_reads_and_builds(tmp_path)
     assert {e["stage"] for e in building if e["type"] == "progress_end"} == stages
     with pymupdf.open(out) as d:
         assert len(d) == 3
+
+
+@pytest.mark.skipif(vision.unavailable_reason("en") is not None, reason="reads pages with Apple Vision")
+def test_a_scanned_book_translates_from_the_command_line_with_no_source_left(standin, tmp_path, monkeypatch, capsys):
+    """Approved DISS-114 plan: the command line labels a scan, translates it with no source text showing through,
+    and the layout report raises no false «cut off» on a rebuilt scan page. Page 2 is stored sideways."""
+    standin.keep_words = {"Alice", "ALICE", "Rabbit", "Duchess"}
+    monkeypatch.setenv("BOOKTRANS_DEEPSEEK_URL", standin.url)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "stand-in")
+    scan = scan_of(FIXTURE, tmp_path / "alice-scan.pdf", turned=(2,))
+    assert cli.main(["translate", str(scan), "--work", str(tmp_path / "work"), "--out", str(tmp_path / "out"),
+                     "--max-usd", "1"]) == 0
+    assert "Sách scan" in capsys.readouterr().out
+    report = json.loads((tmp_path / "work" / "layout-report.json").read_text())
+    assert report["cut_off"] == [] and report["source_left"] == []
+    with pymupdf.open(tmp_path / "out" / "alice-scan.vi.pdf") as doc:
+        assert len(doc) == 3 and all(page.get_images() for page in doc)
