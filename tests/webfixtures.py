@@ -46,6 +46,24 @@ def make_scan_pdf(path):
 
 
 @one_at_a_time
+def scan_of(source, out, turned=()):
+    """`source`'s pages as a flatbed scanner saves them: pictures with no text. Pages numbered in `turned` (from 1)
+    are stored sideways with the rotation flag that shows them upright, as scanners do with a sheet fed sideways."""
+    with pymupdf.open(source) as src, pymupdf.open() as doc:
+        for number, page in enumerate(src, 1):
+            picture = page.get_pixmap(dpi=200, colorspace=pymupdf.csRGB, alpha=False)
+            if number in turned:
+                new = doc.new_page(width=page.rect.height, height=page.rect.width)
+                new.insert_image(new.rect, pixmap=picture, rotate=90)
+                new.set_rotation(90)
+            else:
+                new = doc.new_page(width=page.rect.width, height=page.rect.height)
+                new.insert_image(new.rect, pixmap=picture)
+        doc.save(out, deflate=True)
+    return out
+
+
+@one_at_a_time
 def _blocks(pdf):
     with pymupdf.open(pdf) as doc:
         return [(number, tuple(b[:4]), " ".join(b[4].split()))

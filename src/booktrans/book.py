@@ -13,7 +13,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Callable
 
-from . import contents, edits as hand_edits, figure_paint, figures as figs
+from . import contents, edits as hand_edits, figure_paint, figures as figs, scan
 from .cache import Cache
 from .control import RunControl
 from .engine.base import LayoutEngine
@@ -44,6 +44,12 @@ class Book:
     pdf: Path
     work: Path
     pair: Pair
+
+    @property
+    def text_pdf(self) -> Path:
+        """What the page text is read from: for a scan, the copy with its words written in; else the PDF itself."""
+        readable = self.work / scan.READABLE
+        return readable if readable.exists() else self.pdf
 
     @property
     def paragraphs_file(self) -> Path:
@@ -82,14 +88,22 @@ class Book:
         return Cache(self.work / "cache.sqlite")
 
 
+def ensure_readable(book: Book, log: RunLog = SILENT, control: RunControl | None = None) -> None:
+    """Read the pages of a scan, once per PDF; every step that needs the text of a page calls this first."""
+    scan.ensure_readable(book.pdf, fingerprint(book.pdf), book.work, book.pair.src, log=log,
+                         checkpoint=control.checkpoint if control else lambda: None,
+                         holding=control.holding if control else lambda: False)
+
+
 def prepare(book: Book, engine: LayoutEngine, pages: str | None = None, log: RunLog = SILENT,
-            clock: Callable[[], float] = time.monotonic) -> list[str]:
+            clock: Callable[[], float] = time.monotonic, control: RunControl | None = None) -> list[str]:
+    ensure_readable(book, log, control)
     if log is not SILENT:
         log.line(f"Đọc sách · BabelDOC · {page_count(book.pdf)} trang", "head")
     with engine_run(log, "Đọc sách", READING_STAGES, clock=clock) as run:
-        paragraphs = engine.extract(book.pdf, book.work, pages, **run.kwargs)
+        paragraphs = engine.extract(book.text_pdf, book.work, pages, **run.kwargs)
     log.line(f"Đọc xong · {len(paragraphs)} đoạn · {run.summary}")
-    pieces = engine.read_pieces(book.pdf, paragraphs)
+    pieces = engine.read_pieces(book.text_pdf, paragraphs)
     book.work.mkdir(parents=True, exist_ok=True)
     carry_edits(book, paragraphs, pieces, log)
     (book.work / "locations.json").unlink(missing_ok=True)  # kept by review.locations; stale once the paragraphs change
@@ -161,8 +175,9 @@ def is_prepared(book: Book) -> bool:
 
 
 def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: RunLog = SILENT,
-                    clock: Callable[[], float] = time.monotonic) -> list[str]:
+                    clock: Callable[[], float] = time.monotonic, control: RunControl | None = None) -> list[str]:
     """Reuse the stored paragraphs only when they came from this PDF's content and the same pages."""
+    ensure_readable(book, log, control)  # layout needs the copy of a scan even when the paragraphs are stored
     if book.paragraphs_file.exists():
         stored = json.loads(book.paragraphs_file.read_text())
         # A file written before pieces were read has none, and its paragraphs know nothing of drawn formulas.
@@ -175,7 +190,7 @@ def ensure_prepared(book: Book, engine: LayoutEngine, pages: str | None, log: Ru
                 and has_occurrences and read_is_current(book, stored)):
             log.line(f"Sách đã đọc từ trước · {len(stored['paragraphs'])} đoạn")
             return stored["paragraphs"]
-    return prepare(book, engine, pages, log, clock)
+    return prepare(book, engine, pages, log, clock, control)
 
 
 def load_paragraphs(book: Book) -> list[str]:
@@ -261,7 +276,7 @@ def read_figures(book: Book, pages: str | None = None, log: RunLog = SILENT, con
             log.step(f"Đọc chữ trong hình · trang {done}/{total}", done, total)
 
         try:
-            found = figs.read(book.pdf, book.pair.src, numbers, progress=progress,
+            found = figs.read(book.text_pdf, book.pair.src, numbers, progress=progress,
                               checkpoint=control.checkpoint if control else lambda: None,
                               holding=control.holding if control else lambda: False)
         finally:
@@ -318,12 +333,13 @@ def trial(book: Book, engine: LayoutEngine, specs: list[str], pages: str, genre:
           provider_for: Callable[[str], Provider] = make_provider,
           control: RunControl | None = None) -> list[TrialColumn]:
     """Translate `pages` with each model, side by side; the money spent counts toward the book's ceiling."""
-    paragraphs = engine.extract(book.pdf, book.work, pages)
+    ensure_readable(book, control=control)
+    paragraphs = engine.extract(book.text_pdf, book.work, pages)
     ledger = book.cache
     try:
         # Charged model by model: a trial that is stopped has still paid for the answers it got.
         columns = run_trial(paragraphs, [provider_for(s) for s in specs], book.pair, book.work, genre=genre,
-                            pieces=engine.read_pieces(book.pdf, paragraphs), control=control,
+                            pieces=engine.read_pieces(book.text_pdf, paragraphs), control=control,
                             charge=ledger.add_spend)
     finally:
         ledger.close()
@@ -387,7 +403,7 @@ def render_with_gaps(book: Book, engine: LayoutEngine, translations: dict[str, s
         count = "" if log is SILENT else f" · {page_count(book.pdf)} trang" if pages is None else f" · trang {pages}"
         log.line(f"Dựng PDF lần {builds} · BabelDOC{count}", "head")
         with engine_run(log, f"Dựng PDF lần {builds}", clock=control.clock if control else time.monotonic) as run:
-            engine.render(book.pdf, texts, out, book.work, pages, **extra, **run.kwargs)
+            engine.render(book.text_pdf, texts, out, book.work, pages, **extra, **run.kwargs)
         log.line(f"Dựng lần {builds} xong · {run.summary}")
         log.step("Dựng PDF · kiểm tra cuối dòng")
 

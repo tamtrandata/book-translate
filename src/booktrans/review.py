@@ -78,7 +78,7 @@ def locations(book: bk.Book, engine: LayoutEngine) -> list[tuple[int, tuple[floa
     if pieces and len(pieces) == len(paragraphs) and all(p.page is not None and p.box is not None for p in pieces):
         found = [(p.page, p.box) for p in pieces]
     else:
-        found = engine.locate(book.pdf, paragraphs)
+        found = engine.locate(book.text_pdf, paragraphs)
     cache.write_text(json.dumps({"pdf": fingerprint, "locations": found}))
     return found
 
